@@ -26,7 +26,8 @@ export type MediumHandle = FileSystemDirectoryHandle & PermissionHandle;
 
 type Handlers = Required<Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo'>>;
 
-export type SessionFs = KernelFs & Pick<OpfsFs, 'writeSession' | 'pread' | 'dropSpellings'>;
+export type SessionFs = KernelFs &
+  Pick<OpfsFs, 'writeSession' | 'pread' | 'dropSpellings' | 'reporting' | 'patiently'>;
 
 interface Opened {
   path: string;
@@ -138,6 +139,8 @@ async function renamed(fs: SessionFs, from: string, to: string): Promise<void> {
   if (baseOf(source) !== baseOf(target)) throw fsError('ENOTSUP', to);
 }
 
+const quiet = () => undefined;
+
 export function kernelFsHandlers(fs: SessionFs): Handlers {
   const handles = new Map<number, Opened>();
   const keys = new WeakMap<object, string>();
@@ -210,15 +213,16 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       return nextFh;
     },
     read: async (fh, offset, size) => fs.pread(handle(fh).path, offset, size),
-    async write(fh, offset, bytes) {
+    async write(fh, offset, bytes, alive = quiet) {
       const h = handle(fh);
-      h.session ??= fs.writeSession(h.path, false);
+      h.session ??= fs.reporting(alive, () => fs.writeSession(h.path, false));
       await (await h.session).write(offset, bytes);
     },
-    async release(fh) {
+    async release(fh, alive = quiet) {
       const h = handle(fh);
+      const { session } = h;
       handles.delete(fh);
-      if (h.session !== undefined) await (await h.session).close();
+      if (session !== undefined) await fs.reporting(alive, async () => (await session).close());
     },
     async createChecked(path, parentId, kind) {
       if (kind !== 'file') throw fsError('EPERM', path);
@@ -242,20 +246,28 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       inodes.gone(path);
       await fs.dropSpellings(path);
     },
-    async rename(from, to) {
-      await renamed(fs, from, to);
+    async rename(from, to, alive = quiet) {
+      await fs.reporting(alive, () => renamed(fs, from, to));
       inodes.moved(normalizePath(from), normalizePath(to));
       await fs.dropSpellings(normalizePath(from));
     },
     symlink: (target, path) => fs.symlink(target, path),
     readlink: (path) => fs.readlink(path),
-    async setattr(path, change) {
+    async setattr(path, change, alive = quiet) {
       if (change.size !== undefined) {
         const open = [...handles.values()].find(
           (h) => h.path === path && h.session !== undefined
         )?.session;
         if (open !== undefined) await (await open).truncate(change.size);
-        else await fs.truncate?.(path, change.size);
+        else {
+          const { size } = change;
+          await fs.reporting(alive, () =>
+            fs.patiently(
+              async () => Math.max(size, (await fs.stat(path)).size),
+              async () => fs.truncate?.(path, size)
+            )
+          );
+        }
       }
       if (change.mode !== undefined) await fs.chmod(path, change.mode);
       if (change.mtime !== undefined) {
