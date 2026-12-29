@@ -81,7 +81,7 @@
      src/process/process-signals.ts SignalGate.reportDispositions 9c03138b
      src/process/wasi/wasi-host.ts WasiHost.sliccImports edde55aa
      src/process/emscripten/proc.ts procImports 5d97a65c
-     src/process/process-children.ts createProcessKernel 2fdc8033
+     src/process/process-children.ts createProcessKernel 0c8b183a
 *)
 EXTENDS Naturals
 
