@@ -26,7 +26,8 @@ export type MediumHandle = FileSystemDirectoryHandle & PermissionHandle;
 
 type Handlers = Required<Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo'>>;
 
-export type SessionFs = KernelFs & Pick<OpfsFs, 'writeSession' | 'pread' | 'dropSpellings'>;
+export type SessionFs = KernelFs &
+  Pick<OpfsFs, 'writeSession' | 'pread' | 'dropSpellings' | 'whileCopying'>;
 
 interface Opened {
   path: string;
@@ -223,8 +224,8 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       inodes.gone(path);
       await fs.dropSpellings(path);
     },
-    async rename(from, to) {
-      await renamed(fs, from, to);
+    async rename(from, to, alive = () => undefined) {
+      await fs.whileCopying(alive, () => renamed(fs, from, to));
       inodes.moved(normalizePath(from), normalizePath(to));
       await fs.dropSpellings(normalizePath(from));
     },

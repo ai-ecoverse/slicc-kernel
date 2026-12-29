@@ -1,4 +1,4 @@
-export const DRIVER_PROTOCOL: readonly [number, number] = [1, 7];
+export const DRIVER_PROTOCOL: readonly [number, number] = [1, 8];
 
 export interface DriverCapabilities {
   deferredCreate?: boolean;
@@ -135,7 +135,8 @@ export interface DriverHello {
 
 export type KernelToDriver = { hello: KernelDriverHello } | DriverRequest;
 
-export type DriverToKernel = { hello: DriverHello } | DriverReply | { invalidate: string[] | true };
+export type DriverToKernel =
+  { hello: DriverHello } | DriverReply | { invalidate: string[] | true } | { alive: true };
 
 export function driverVersionError(theirs: unknown): string | undefined {
   const major = Array.isArray(theirs) ? theirs[0] : undefined;

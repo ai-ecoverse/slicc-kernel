@@ -125,6 +125,7 @@ type DirectoryIds = FileSystemDirectoryHandle & {
 };
 const S_ISGID = 0o2000;
 const READ_ATTEMPTS = 3;
+const COPY_PART = 4 * 1024 * 1024;
 
 async function swapped<T>(op: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
@@ -4812,6 +4813,7 @@ export class OpfsFs implements KernelFs {
     const entries = commit?.entries ?? rename.copiedEntries;
     const [dir, name] = await this.parent(from);
     const owns = async () => {
+      this.step();
       const [mark, record] = await this.recoveryRead([from, intent]);
       return (
         mark?.vacated === true &&
@@ -5955,6 +5957,7 @@ export class OpfsFs implements KernelFs {
     for (const [i, [rest, { before, made }]] of copied.entries()) {
       if (entries[i]?.mtimeFor !== before) continue;
       const mtimeFor = (await this.io(made.getFile())).lastModified;
+      this.step();
       await this.meta.update(path + rest, (entry) => entry && { ...entry, mtimeFor });
     }
   }
@@ -5985,6 +5988,21 @@ export class OpfsFs implements KernelFs {
   }
 
   private fileMoves = 0;
+
+  private readonly watching = new Set<() => void>();
+
+  async whileCopying<T>(step: () => void, op: () => Promise<T>): Promise<T> {
+    this.watching.add(step);
+    try {
+      return await op();
+    } finally {
+      this.watching.delete(step);
+    }
+  }
+
+  private step(): void {
+    for (const watch of this.watching) watch();
+  }
 
   private async moved(
     handle: Handle,
@@ -6064,12 +6082,16 @@ export class OpfsFs implements KernelFs {
     const made = await this.io(dir.getFileHandle(name, { create: true }));
     const writable = await this.io(made.createWritable());
     try {
-      await writable.write(file);
+      for (let at = 0; at < file.size; at += COPY_PART) {
+        await writable.write(file.size > COPY_PART ? file.slice(at, at + COPY_PART) : file);
+        this.step();
+      }
       await writable.close();
     } catch (err) {
       await writable.abort().catch(nothing);
       throw err;
     }
+    this.step();
     options.copies?.set(rest, {
       before: options.copies.get(rest)?.before ?? file.lastModified,
       made,

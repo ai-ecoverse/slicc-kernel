@@ -52,7 +52,7 @@ export interface FilesystemHandlers {
   mkdir(path: string, owner?: DriverOwner, parentId?: number | string): Promise<void>;
   rmdir(path: string): Promise<void>;
   unlink(path: string): Promise<void>;
-  rename(from: string, to: string): Promise<void>;
+  rename(from: string, to: string, alive?: () => void): Promise<void>;
   link?(from: string, to: string, expected?: DriverLinkSource): Promise<void>;
   symlink?(target: string, path: string, owner?: DriverOwner): Promise<void>;
   mkfifo?(path: string, owner?: DriverOwner): Promise<void>;
@@ -155,7 +155,8 @@ function checkedCreate(
 async function dispatch(
   h: FilesystemHandlers,
   req: DriverRequest,
-  caps: DriverCapabilities
+  caps: DriverCapabilities,
+  alive: () => void
 ): Promise<unknown> {
   switch (req.op) {
     case 'getattr':
@@ -192,7 +193,7 @@ async function dispatch(
     case 'unlink':
       return h.unlink(req.path);
     case 'rename':
-      return h.rename(req.from, req.to);
+      return h.rename(req.from, req.to, alive);
     case 'link':
       if (!h.link) throw fsError('EPERM', 'this file system has no hard links');
       if (req.expected) {
@@ -222,6 +223,8 @@ async function dispatch(
   }
 }
 
+const ALIVE_MS = 1000;
+
 export function serveFilesystem(
   port: DriverPort,
   handlers: FilesystemHandlers,
@@ -232,6 +235,13 @@ export function serveFilesystem(
   let caps: DriverCapabilities = {};
   const reply = (message: object, transfer: Transferable[] = []) =>
     port.postMessage(message, transfer);
+  let said = Number.NEGATIVE_INFINITY;
+  const alive = () => {
+    const now = performance.now();
+    if (now - said < ALIVE_MS) return;
+    said = now;
+    reply({ alive: true });
+  };
   async function hello(message: KernelDriverHello): Promise<void> {
     const refused = driverVersionError(message.protocol);
     if (refused) {
@@ -263,7 +273,7 @@ export function serveFilesystem(
       return;
     }
     if (!open) return;
-    dispatch(handlers, data, caps).then(
+    dispatch(handlers, data, caps, alive).then(
       (result) => {
         if (result instanceof Uint8Array) {
           const whole = result.byteOffset === 0 && result.byteLength === result.buffer.byteLength;
