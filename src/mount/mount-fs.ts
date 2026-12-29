@@ -3,6 +3,7 @@ import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-bytes.ts';
 import { chain } from '../fs/owners.ts';
+import { anySpelling } from '../fs/spelling.ts';
 import {
   type BoundOptions,
   type CheckedDirectory,
@@ -81,6 +82,7 @@ export interface MountDeps {
 
 interface Cached<T> {
   value: T;
+  name: string;
   expires: number;
 }
 
@@ -196,6 +198,11 @@ function linkedTo(mount: Mount, path: string): (attr: DriverAttr | undefined) =>
     return own?.kind !== 'directory' && (attr.nlink ?? 1) > 1;
   };
 }
+
+const until = (path: string, ttl: number) => ({
+  name: anySpelling(path),
+  expires: Date.now() + ttl,
+});
 
 const within = (path: string, target: string) =>
   path === target || target === '/' || path.startsWith(`${target}/`);
@@ -1043,9 +1050,9 @@ export class MountTable {
   }
 
   async commitUnder(prefix: string): Promise<void> {
-    const at = normalizePath(prefix);
+    const at = anySpelling(normalizePath(prefix));
     await Promise.all(
-      [...this.sessions.keys()].filter((p) => within(p, at)).map((p) => this.commit(p))
+      [...this.sessions.keys()].filter((p) => within(anySpelling(p), at)).map((p) => this.commit(p))
     );
   }
 
@@ -1086,13 +1093,18 @@ export class MountTable {
 
   forget(mount: Mount, path: string): void {
     mount.epoch++;
+    const name = anySpelling(path);
+    const above = parentOf(name);
     const linked = mount.caps.links ? linkedTo(mount, path) : () => false;
     for (const [key, cached] of [...mount.attrs])
-      if (within(key, path) || linked(cached.value)) mount.attrs.delete(key);
-    mount.lists.delete(path);
-    mount.lists.delete(parentOf(path));
+      if (within(cached.name, name) || linked(cached.value)) mount.attrs.delete(key);
     for (const [key, cached] of [...mount.lists])
-      if (within(key, path) || cached.value.some((e) => linked(e.attr))) mount.lists.delete(key);
+      if (
+        cached.name === above ||
+        within(cached.name, name) ||
+        cached.value.some((e) => linked(e.attr))
+      )
+        mount.lists.delete(key);
   }
 
   async getattr(mount: Mount, path: string, rel: string, settled = false): Promise<DriverAttr> {
@@ -1110,7 +1122,7 @@ export class MountTable {
         return attr;
       }
       const ttl = mount.caps.attrTtl ?? 1000;
-      if (ttl > 0) mount.attrs.set(path, { value: attr, expires: Date.now() + ttl });
+      if (ttl > 0) mount.attrs.set(path, { value: attr, ...until(path, ttl) });
       return attr;
     }
   }
@@ -1154,7 +1166,7 @@ export class MountTable {
     if (epoch === mount.epoch && value.kind === 'directory' && id !== undefined && ttl > 0) {
       mount.attrs.set(path, {
         value,
-        expires: Date.now() + ttl,
+        ...until(path, ttl),
         directoryIdentity: { dev: mount.dev, id },
       });
     }
@@ -1167,7 +1179,7 @@ export class MountTable {
     if (cached && cached.expires > Date.now()) return cached.value;
     const entries = (await mount.conn.call({ op: 'readdir', path: rel })) as DriverEntry[];
     const ttl = mount.caps.entryTtl ?? mount.caps.attrTtl ?? 1000;
-    if (ttl > 0) mount.lists.set(path, { value: entries, expires: Date.now() + ttl });
+    if (ttl > 0) mount.lists.set(path, { value: entries, ...until(path, ttl) });
     return entries;
   }
 

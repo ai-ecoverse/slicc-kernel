@@ -1,3 +1,5 @@
+import { anySpelling } from './spelling.ts';
+
 const GEN = 0;
 const RING = 1;
 const RING_SIZE = 4096;
@@ -49,9 +51,10 @@ function heldSlot(path: string): number {
 }
 
 export function changeHash(path: string): number {
+  const name = anySpelling(path);
   let h = 0x811c9dc5;
-  for (let i = 0; i < path.length; i++) {
-    h ^= path.charCodeAt(i);
+  for (let i = 0; i < name.length; i++) {
+    h ^= name.charCodeAt(i);
     h = Math.imul(h, 0x01000193);
   }
   return h === 0 ? 1 : h;

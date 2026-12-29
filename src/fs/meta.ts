@@ -1,6 +1,6 @@
 import { BatchedReads, Invalidations, type ReadBatch, type ReadResult } from './meta-reads.ts';
 import type { NprocRecord } from './nproc.ts';
-import { PathMap } from './path-map.ts';
+import { PathMap, SpelledMap } from './path-map.ts';
 import type { QuotaRecord } from './quota.ts';
 import type { CleanupEntry } from './rename-cleanup.ts';
 import { inodeOf } from './types.ts';
@@ -112,6 +112,7 @@ export interface MetaStore {
   all(): Promise<MetaEntry[]>;
   moveIfVacant?: GuardedMove;
   absent?(path: string): boolean;
+  spellings?(path: string): string[];
   removeFile?(path: string): Promise<void>;
   forgetTrees?(trees: readonly string[]): void;
   transactions?(): MetaTransactions;
@@ -197,7 +198,7 @@ export function rowsAfterMove(
 }
 
 export class MemoryMeta implements MetaStore {
-  private readonly entries = new PathMap<MetaEntry>();
+  private readonly entries = new SpelledMap<MetaEntry>();
   private readonly limit: number;
   constructor(limit = Infinity) {
     this.limit = limit;
@@ -266,6 +267,10 @@ export class MemoryMeta implements MetaStore {
 
   absent(path: string): boolean {
     return !this.entries.has(path);
+  }
+
+  spellings(path: string): string[] {
+    return this.entries.spellings(path);
   }
 
   async links(dir: string): Promise<MetaEntry[]> {

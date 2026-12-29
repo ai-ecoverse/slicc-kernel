@@ -50,7 +50,7 @@ import { noticeOf } from './notice.ts';
 import { type NprocStore, nprocStore } from './nproc.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
-import { PathMap } from './path-map.ts';
+import { SpelledMap } from './path-map.ts';
 import { PrivatePaths, PrivateRename } from './private-rename.ts';
 import { holdsProtected, isProtected } from './protect.ts';
 import { type FileOwner, type QuotaLocks, Quotas, type QuotaUsage } from './quota.ts';
@@ -78,6 +78,7 @@ import {
 } from './rename-cleanup.ts';
 import { manifestRoot, RenameManifest, storedStamps } from './rename-manifest.ts';
 import type { Room } from './room.ts';
+import { anySpelling } from './spelling.ts';
 import {
   askRoom,
   type BoundOptions,
@@ -364,6 +365,7 @@ function sidecar(meta: MetaStore): MetaStore {
         for (const { path, change } of changes) await ops.update(path, change);
       };
   if (meta.absent) ops.absent = meta.absent.bind(meta);
+  if (meta.spellings) ops.spellings = meta.spellings.bind(meta);
   if (meta.forgetTrees) ops.forgetTrees = meta.forgetTrees.bind(meta);
   if (meta.transactions) ops.transactions = meta.transactions.bind(meta);
   const { removeFile } = meta;
@@ -723,9 +725,9 @@ export class OpfsFs implements KernelFs {
   private readonly kept = new KeptRights();
   private readonly meta: MetaStore;
   readonly nproc: NprocStore;
-  private readonly dirs = new PathMap<CachedDirectory>();
-  private readonly files = new PathMap<FileSystemFileHandle>();
-  private readonly absent = new PathMap<{ at: number; op: number }>();
+  private readonly dirs = new SpelledMap<CachedDirectory>();
+  private readonly files = new SpelledMap<FileSystemFileHandle>();
+  private readonly absent = new SpelledMap<{ at: number; op: number }>();
   private readonly forgets = new Invalidations();
   private lookups = 0;
   private changes = 0;
@@ -753,6 +755,7 @@ export class OpfsFs implements KernelFs {
   readonly chmodDirectory?: KernelFs['chmodDirectory'];
   readonly bindsFiles?: true;
   private readonly objects: boolean;
+  private readonly onDisk: boolean;
   private readonly bindings = new FileBindings();
 
   constructor(
@@ -764,9 +767,11 @@ export class OpfsFs implements KernelFs {
       locks?: LockManagerLike | null;
       holdFiles?: boolean;
       room?: Room | undefined;
+      onDisk?: boolean;
     } = {}
   ) {
     this.root = root;
+    this.onDisk = options.onDisk === true;
     this.holding = options.holdFiles === true && channel !== undefined;
     this.objects = typeof (root as DirectoryIds).directoryIdAt === 'function';
     if (this.objects) {
@@ -1802,7 +1807,7 @@ export class OpfsFs implements KernelFs {
         this.calls++;
         dir = await dir.getDirectoryHandle(parts[at] as string);
         const path = `/${parts.slice(0, at + 1).join('/')}`;
-        if (this.forgets.entryStale(began, path)) continue;
+        if (this.forgets.entryStale(began, anySpelling(path))) continue;
         this.dirs.set(path, { handle: dir, observed: performance.now() });
         this.foundParent(path);
       }
@@ -1838,10 +1843,25 @@ export class OpfsFs implements KernelFs {
       observed = performance.now();
     if (cached?.handle === dir && observed - cached.observed < CHECK_MS) return true;
     this.calls++;
-    const where = await this.root.resolve(dir).catch(() => null);
-    if (where === null || `/${where.join('/')}` !== path) return false;
+    if (!(await (this.onDisk ? this.stillThere(path) : this.placedAt(path, dir)))) return false;
     this.recordObservation(path, dir, cached, observed);
     return true;
+  }
+
+  private async placedAt(path: string, dir: FileSystemDirectoryHandle): Promise<boolean> {
+    const where = await this.root.resolve(dir).catch(() => null);
+    return where !== null && `/${where.join('/')}` === path;
+  }
+
+  private async stillThere(path: string): Promise<boolean> {
+    const [above, name] = await this.parent(path);
+    const parent = above === '/' ? this.root : this.dirs.get(above)?.handle;
+    return (
+      parent?.getDirectoryHandle(name).then(
+        () => true,
+        () => false
+      ) ?? false
+    );
   }
 
   private recordObservation(
@@ -1901,10 +1921,10 @@ export class OpfsFs implements KernelFs {
 
   private forget(path: string): void {
     this.changes++;
-    this.forgets.note({ trees: [path] });
-    this.dirs.deleteTree(path);
-    this.files.deleteTree(path);
-    this.absent.deleteTree(path);
+    this.forgets.note({ trees: [anySpelling(path)] });
+    this.dirs.forgetTree(path);
+    this.files.forgetTree(path);
+    this.absent.forgetTree(path);
   }
 
   private missed(path: string): void {
@@ -1987,7 +2007,9 @@ export class OpfsFs implements KernelFs {
   }
 
   private rememberSince(path: string, began: number, handle: Handle, looked = false): Handle {
-    return this.forgets.entryStale(began, path) ? handle : this.remember(path, handle, looked);
+    return this.forgets.entryStale(began, anySpelling(path))
+      ? handle
+      : this.remember(path, handle, looked);
   }
 
   private async handleSince(path: string, began: number): Promise<Handle> {
@@ -2011,6 +2033,7 @@ export class OpfsFs implements KernelFs {
     }
     const kept = this.dirs.get(path)?.handle;
     if (kept && (await this.current(path, kept))) return kept;
+    if (kept) this.dirs.deleteTree(path);
     const gone = this.absent.get(path);
     if (gone !== undefined && this.exact === 0 && this.recent(gone, ABSENT_LOOKUPS)) {
       throw translate({ name: 'NotFoundError' }, path);
@@ -2242,6 +2265,19 @@ export class OpfsFs implements KernelFs {
     dir?: Promise<void> | undefined;
     file?: ReturnType<typeof setTimeout> | undefined;
   } = {};
+
+  async dropSpellings(path: string): Promise<void> {
+    const plain = anySpelling(path);
+    const depth = split(path).length;
+    const pending = [...this.dirTimes.keys(), ...this.fileTimes.keys()]
+      .map((at) => `/${split(at).slice(0, depth).join('/')}`)
+      .filter((at) => at !== path && anySpelling(at) === plain);
+    for (const at of new Set([...pending, ...(this.meta.spellings?.(path) ?? [])])) {
+      if (await this.real(at)) continue;
+      this.movePending(at);
+      await this.meta.remove([at]);
+    }
+  }
 
   private dropDirTime(path: string): void {
     this.dirTimes.delete(path);

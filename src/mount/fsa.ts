@@ -1,6 +1,7 @@
 import { OpfsFs, type WriteSession } from '../fs/opfs.ts';
-import { directoryRef, type FsStat, type KernelFs } from '../fs/types.ts';
-import { parentOf } from '../fs/walk.ts';
+import { anySpelling } from '../fs/spelling.ts';
+import { directoryRef, type FsStat, type KernelFs, normalizePath } from '../fs/types.ts';
+import { joinName, parentOf } from '../fs/walk.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags } from './driver.ts';
 import { mediumSlot } from './medium.ts';
 import type { DriverAttr, DriverCapabilities, DriverEntry } from './protocol.ts';
@@ -22,7 +23,7 @@ export type MediumHandle = FileSystemDirectoryHandle & PermissionHandle;
 
 type Handlers = Required<Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo'>>;
 
-export type SessionFs = KernelFs & Pick<OpfsFs, 'writeSession' | 'pread'>;
+export type SessionFs = KernelFs & Pick<OpfsFs, 'writeSession' | 'pread' | 'dropSpellings'>;
 
 interface Opened {
   path: string;
@@ -41,6 +42,71 @@ function attrOf(st: FsStat): DriverAttr {
     mode: st.mode,
     ino: st.ino,
     ...(st.pathIno && { pathIno: true as const }),
+  };
+}
+
+const baseOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+async function onePath(fs: SessionFs, a: string, b: string): Promise<boolean> {
+  const [names, others] = [a, b].map((path) => path.split('/').slice(1)) as [string[], string[]];
+  let at = '/';
+  for (const [i, name] of names.entries()) {
+    const other = others[i] as string;
+    if (name !== other) {
+      const there = await fs.readdir(at);
+      if (there.includes(name) && there.includes(other)) return false;
+    }
+    at = joinName(at, name);
+  }
+  return fs.lstat(b).then(
+    () => true,
+    () => false
+  );
+}
+
+async function respelled(fs: SessionFs, from: string, to: string): Promise<void> {
+  const [source, target] = [normalizePath(from), normalizePath(to)];
+  const [old, next] = [anySpelling(source), anySpelling(target)];
+  const above = target.split('/').slice(0, source.split('/').length).join('/');
+  if (above === source || (next !== old && !next.startsWith(`${old}/`))) return fs.rename(from, to);
+  if (!(await onePath(fs, source, above))) return fs.rename(from, to);
+  if (target !== above) throw fsError('EINVAL', to);
+  if (!(await fs.lstat(source)).isDirectory) return fs.rename(from, to);
+  if (baseOf(source) === baseOf(target)) return;
+  const aside = joinName(parentOf(source), `.${baseOf(target)}.${crypto.randomUUID()}`);
+  await fs.rename(source, aside);
+  try {
+    await fs.rename(aside, target);
+  } catch (err) {
+    await fs.rename(aside, source).catch((stuck: unknown) => {
+      console.error(`slicc-kernel: ${source} is left as ${aside}: ${String(stuck)}`);
+    });
+    throw err;
+  }
+}
+
+function inTurn(handlers: Handlers): Handlers {
+  let renaming: Promise<unknown> | undefined;
+  const waiting = Object.entries(handlers).map(([name, op]) => [
+    name,
+    async (...args: unknown[]) => {
+      while (renaming !== undefined) await renaming;
+      return (op as (...given: unknown[]) => Promise<unknown>)(...args);
+    },
+  ]);
+  const held: Handlers = Object.fromEntries(waiting);
+  return {
+    ...held,
+    async rename(from, to) {
+      if (anySpelling(normalizePath(from)) !== anySpelling(normalizePath(to)))
+        return held.rename(from, to);
+      while (renaming !== undefined) await renaming;
+      const done = handlers.rename(from, to).finally(() => {
+        renaming = undefined;
+      });
+      renaming = done.catch(() => undefined);
+      return done;
+    },
   };
 }
 
@@ -77,7 +143,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
     if (!ref || keys.get(ref) !== key) throw fsError('ESTALE', path);
     return ref;
   }
-  return {
+  return inTurn({
     async getattr(path) {
       const st = await fs.lstat(path);
       const attr = attrOf(st),
@@ -134,12 +200,17 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
       if (!(await fs.lstat(path)).isDirectory) throw fsError('ENOTDIR', path);
       if ((await fs.readdir(path)).length > 0) throw fsError('ENOTEMPTY', path);
       await fs.rm(path);
+      await fs.dropSpellings(path);
     },
     async unlink(path) {
       if ((await fs.lstat(path)).isDirectory) throw fsError('EISDIR', path);
       await fs.rm(path);
+      await fs.dropSpellings(path);
     },
-    rename: (from, to) => fs.rename(from, to),
+    async rename(from, to) {
+      await respelled(fs, from, to);
+      await fs.dropSpellings(normalizePath(from));
+    },
     symlink: (target, path) => fs.symlink(target, path),
     readlink: (path) => fs.readlink(path),
     async setattr(path, change) {
@@ -155,7 +226,7 @@ export function kernelFsHandlers(fs: SessionFs): Handlers {
         await fs.utimes(path, new Date(change.mtime), new Date(change.mtime));
       }
     },
-  };
+  });
 }
 
 export interface Medium {
@@ -175,7 +246,8 @@ export function granted(handle: PermissionHandle): Promise<boolean> {
 
 export function removableMedium(
   onLost: (handle: MediumHandle) => void,
-  open: (handle: MediumHandle) => SessionFs = (handle) => new OpfsFs(handle)
+  open: (handle: MediumHandle) => SessionFs = (handle) =>
+    new OpfsFs(handle, undefined, undefined, { onDisk: true })
 ): Medium {
   const slot = mediumSlot<MediumHandle>(
     async (err, handle) => denied(err) && !(await granted(handle)),

@@ -1,3 +1,5 @@
+import { anySpelling } from './spelling.ts';
+
 function parentOf(path: string): string | undefined {
   if (path === '/' || path === '') return undefined;
   const at = path.lastIndexOf('/');
@@ -56,7 +58,11 @@ export class PathMap<V> {
     for (let path = stack.pop(); path !== undefined; path = stack.pop()) {
       this.values.delete(path);
       const below = this.children.get(path);
-      if (below) for (const child of below) stack.push(child);
+      if (below)
+        for (const child of below) {
+          this.left(child);
+          stack.push(child);
+        }
       this.children.delete(path);
     }
     this.prune(root);
@@ -67,10 +73,19 @@ export class PathMap<V> {
     this.children.clear();
   }
 
+  protected holds(path: string): boolean {
+    return this.values.has(path) || this.children.has(path);
+  }
+
+  protected joined(_path: string): void {}
+
+  protected left(_path: string): void {}
+
   private link(path: string): void {
     for (let child = path, parent = parentOf(path); parent !== undefined; ) {
       const set = this.children.get(parent);
       if (set?.has(child)) return;
+      this.joined(child);
       if (set) set.add(child);
       else this.children.set(parent, new Set([child]));
       child = parent;
@@ -82,11 +97,45 @@ export class PathMap<V> {
     for (let child = path, parent = parentOf(path); parent !== undefined; ) {
       if (this.values.has(child) || this.children.has(child)) return;
       const set = this.children.get(parent);
-      set?.delete(child);
+      if (set?.delete(child)) this.left(child);
       if (set && set.size > 0) return;
       this.children.delete(parent);
       child = parent;
       parent = parentOf(parent);
     }
+  }
+}
+
+export class SpelledMap<V> extends PathMap<V> {
+  private readonly spelled = new Map<string, Set<string>>();
+
+  spellings(root: string): string[] {
+    const plain = anySpelling(root);
+    const known = [plain, ...(this.spelled.get(plain) ?? [])];
+    return known.filter((at) => at !== root && this.holds(at));
+  }
+
+  forgetTree(root: string): void {
+    for (const tree of [root, ...this.spellings(root)]) this.deleteTree(tree);
+  }
+
+  override clear(): void {
+    super.clear();
+    this.spelled.clear();
+  }
+
+  protected override joined(path: string): void {
+    const plain = anySpelling(path);
+    if (plain === path) return;
+    const known = this.spelled.get(plain);
+    if (known) known.add(path);
+    else this.spelled.set(plain, new Set([path]));
+  }
+
+  protected override left(path: string): void {
+    const plain = anySpelling(path);
+    const known = this.spelled.get(plain);
+    known?.delete(path);
+    if (known?.size === 0) this.spelled.delete(plain);
   }
 }

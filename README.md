@@ -285,6 +285,8 @@ It only takes effect while every kernel tab on the root was started with `holdFi
 | `hostfs` | a folder a host exports over a `MessagePort` the page serves, such as a linked slicc-cli's `--mount` folder |
 | package drivers | a package can declare its own file system type, run in a worker of its own |
 
+A picked folder can be on a disk that ignores case, as a Mac's usually does. `Topic` and `topic` are one folder there, and `mv -T Topic topic` changes only the case of its name. Plain `mv Topic topic` fails as on Linux: `topic` is already there, so `mv` tries to move the folder into itself. During the change the folder is called `.topic.<id>` for a moment, and it keeps that name if the tab closes right then. A folder that someone removes on the computer or in another tab is gone here within about two seconds.
+
 With `createKernel({ hostfs, hostfsOrigins: true })` the `hostfs` hook is also told who mounts a folder, as `origin`: a program, a client, the page or `/etc/fstab`. It can answer `{ refused: true }`, and then the folder isn't mounted and the kernel stops trying; a line of `/etc/fstab` is tried again at the next boot. The kernel keeps each origin in its own database, so a page that restores its folders gives back what `kernel.mounts()` listed:
 
 ```js
