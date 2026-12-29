@@ -40,3 +40,37 @@ for (const by of ['another tab', 'another program in the tab', 'nobody else'])
     const rounds = await remover.evaluate(async () => (await window.churn).stdout.length);
     console.log(`probe, ${by}: glob ${globs}; ls ${lists}; ${rounds * 60} removals`);
   });
+
+test('probe: listings while another tab removes files as fast as the browser can', {
+  timeout: 600_000,
+}, async (t) => {
+  const { page } = await booted(chrome, t);
+  const other = await peerTab(page);
+  await sh(page, `mkdir -p ${DIR} && cd ${DIR} && for i in {1000..1249}; do : > k$i; done`);
+  await other.evaluate(async (path) => {
+    let dir = await navigator.storage.getDirectory();
+    for (const part of path.split('/').filter(Boolean)) dir = await dir.getDirectoryHandle(part);
+    window.churning = true;
+    window.churned = 0;
+    window.churn = (async () => {
+      while (window.churning) {
+        const names = Array.from({ length: 60 }, (_, i) => `k${1000 + i * 4}x`);
+        await Promise.all(names.map((n) => dir.getFileHandle(n, { create: true })));
+        for (let i = 0; i < names.length; i += 4) {
+          await Promise.all(names.slice(i, i + 4).map((n) => dir.removeEntry(n)));
+          window.churned += 4;
+        }
+      }
+    })();
+  }, DIR);
+  const globs = short(await sh(page, GLOBS));
+  const lists = short(await sh(page, LISTS));
+  const churned = await other.evaluate(async () => {
+    window.churning = false;
+    await window.churn;
+    return window.churned;
+  });
+  console.log(
+    `probe, raw removals in another tab: glob ${globs}; ls ${lists}; ${churned} removals`
+  );
+});

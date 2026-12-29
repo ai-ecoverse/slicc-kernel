@@ -1,5 +1,6 @@
 import { devCreation, devRemoval } from '../fs/dev-removal.ts';
 import { decodeName, decodeNameAt, encodeName, invalidNameAt } from '../fs/name-bytes.ts';
+import { inodeOf } from '../fs/types.ts';
 import { STATUS_FLAGS } from '../kernel/fd-table.ts';
 import { followingCwd } from '../kernel/held-cwd.ts';
 import { hostnameOf, hostsFile } from '../kernel/net/loopback-names.ts';
@@ -116,6 +117,8 @@ function marker(deps: CloexecDeps): (fd: number, on: boolean) => void {
     if (stream) setCloseOnExec(stream, on);
   };
 }
+
+const S_IFREG = 0o100000;
 
 const PATH_FCNTL: ReadonlySet<number> = new Set([
   F_DUPFD,
@@ -298,9 +301,12 @@ function wrapperFactories(
       }, deps),
     getdents: (f) =>
       pathless((fd, ...args) => {
-        const stream = deps.fs()?.getStream(fd);
-        const lease = stream?.sliccDirectory;
-        if (!stream || !lease) return f(fd, ...args);
+        const Fs = deps.fs();
+        const stream = Fs?.getStream(fd);
+        if (!Fs || !stream) return f(fd, ...args);
+        const list = () => keepingNames(Fs, stream, () => f(fd, ...args));
+        const lease = stream.sliccDirectory;
+        if (!lease) return list();
         const { path, node } = stream;
         try {
           stream.node = lease.view(
@@ -308,7 +314,7 @@ function wrapperFactories(
             lease.current()
           ) as unknown as ProcessStream['node'];
           stream.path = '/proc/self/fd/' + fd + '/.';
-          return f(fd, ...args);
+          return list();
         } catch (err) {
           return -errnoOf(err);
         } finally {
@@ -322,6 +328,30 @@ function wrapperFactories(
     ioctl: (f) =>
       pathless(pty ? ptyIoctl(f, { fs: deps.fs, heap: deps.heap, kernel: pty }) : f, deps),
   };
+}
+
+function keepingNames(Fs: ProcessFs, stream: ProcessStream, list: () => number): number {
+  const { lookupNode } = Fs;
+  if (!lookupNode) return list();
+  const forListing: typeof lookupNode = (parent, name) => {
+    Fs.lookupNode = lookupNode;
+    try {
+      return lookupNode.call(Fs, parent, name);
+    } catch (err) {
+      const listed = (parent as object) === stream.node;
+      if (!listed || errnoOf(err) !== wasiErrno('ENOENT')) throw err;
+      const gone = { id: inodeOf(`${stream.path}/${name}`), mode: S_IFREG };
+      return gone as unknown as LiveFsNode;
+    } finally {
+      Fs.lookupNode = forListing;
+    }
+  };
+  Fs.lookupNode = forListing;
+  try {
+    return list();
+  } finally {
+    Fs.lookupNode = lookupNode;
+  }
 }
 
 function checkedPoll(original: GlueSyscall, deps: CloexecDeps): GlueSyscall {

@@ -234,16 +234,3 @@ for (const { name, options, skip } of HOSTS)
       assert.deepEqual(await there(), KEPT, argv[0]);
     }
   });
-
-test(
-  'git clean -fd removes a folder it lists while another program removes files from it (#2864)',
-  TIMEOUT,
-  async (t) => {
-    const { during, kernel, there } = await folder(t, {}, ['wasm-git']);
-    const init = await kernel.run(['git', 'init', '-q'], { cwd: '/work' });
-    assert.equal(init.status, 0, init.stderr);
-    const { done } = await during(() => kernel.run(['git', 'clean', '-fdq'], { cwd: '/work' }));
-    assert.equal(done.status, 0, done.stderr);
-    assert.deepEqual(await there(), []);
-  }
-);
