@@ -43,7 +43,7 @@
      src/kernel/process.ts WasmProcess.openPlain d3c6fb38
      src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
      src/kernel/process.ts WasmProcess.openTarget 1213a778
-     src/kernel/process.ts WasmProcess.openAt 8204340e
+     src/kernel/process.ts WasmProcess.openAt e32d5aab
      src/kernel/process.ts WasmProcess.protectOpen 4e7f09f3
      src/kernel/vfs-file.ts refuseReadonly d603aedd
      src/kernel/process.ts WasmProcess.openOrCreate 3d95375b

@@ -79,7 +79,7 @@
      src/kernel/process.ts WasmProcess.openNamed c849329e
      src/kernel/process.ts WasmProcess.openChecked 87108c11
      src/kernel/process.ts WasmProcess.openPlain d3c6fb38
-     src/kernel/process.ts WasmProcess.openAt 8204340e
+     src/kernel/process.ts WasmProcess.openAt e32d5aab
      src/kernel/process.ts WasmProcess.openOrCreate 3d95375b
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
 *)

@@ -2278,7 +2278,7 @@ export class WasmProcess {
       }
       if (req.existing && !(await present(fs, path, true))) throw new KernelError('ENOENT');
     } catch (err) {
-      await Promise.resolve(this.fds.close(fd));
+      void Promise.resolve(this.fds.close(fd)).catch(() => undefined);
       throw err;
     }
     return fd;
