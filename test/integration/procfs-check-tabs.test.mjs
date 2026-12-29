@@ -189,8 +189,8 @@ for (const [ms, check, seen] of WINDOWS) {
     appears(t, PROC, ms, { check, result: `True ${ms} ${seen}` }));
 }
 
-test('with an idle peer on the root, pnpm installing a package of many files asks the kernel at most 1.15 times as often per file as alone (#1017)', async (t) => {
-  const { page, bash } = await booted(chrome, t);
+test('with an idle peer on the root, pnpm installing a package of many files asks the kernel at most 1.1 times as often per file as alone, by a clock slow enough that the 100 ms after which it checks again hardly pass (#1017)', async (t) => {
+  const { page, bash } = await booted(chrome, t, { worker: '/notice/program-clock-worker.js' });
   for (const name of ['wasm-coreutils', 'wasm-tar', 'wasm-tls-engine', 'wasi-pnpm']) {
     await installPackage(page, name);
   }
@@ -229,13 +229,14 @@ test('with an idle peer on the root, pnpm installing a package of many files ask
     assert.deepEqual(r, ok('rc=0\n240\n'));
     return (await calls(sh)) - before;
   };
+  await programClock(page, { slow: 0.1 });
   const alone = await add(1);
   await page.evaluate(() => window.secondKernel({}));
   assert.deepEqual(await sh('cat /proc/sys/kernel/slicc_shared_root'), ok('1\n'));
   const peered = await add(2);
   console.log(`kernel calls for 240 files: alone ${alone}, with a peer ${peered}`);
   assert.ok(alone > 0, 'the kernel counts its calls');
-  assert.ok(peered <= 1.15 * alone, `alone ${alone}, with a peer ${peered}`);
+  assert.ok(peered <= 1.1 * alone, `alone ${alone}, with a peer ${peered}`);
 });
 
 for (const [ms, check, seen] of WINDOWS) {

@@ -1,4 +1,4 @@
-const sab = new SharedArrayBuffer(16);
+const sab = new SharedArrayBuffer(24);
 const state = new Float64Array(sab);
 const clock = `(() => {
   const real = performance.now.bind(performance);
@@ -8,7 +8,11 @@ const clock = `(() => {
     state = new Float64Array(e.data.programClock);
     e.stopImmediatePropagation();
   });
-  performance.now = () => (state && state[0] === 1 ? state[1] - performance.timeOrigin : real());
+  performance.now = () => {
+    if (!state || state[0] === 0) return real();
+    const [, at, rate] = state;
+    return at + (performance.timeOrigin + real() - at) * rate - performance.timeOrigin;
+  };
 })();
 `;
 const open = XMLHttpRequest.prototype.open;
@@ -43,8 +47,9 @@ self.Worker = class extends Real {
 };
 const control = new BroadcastChannel('notice-caches-program-clock');
 control.onmessage = ({ data }) => {
-  if (data.freeze) {
+  if (data.freeze || data.slow) {
     state[1] = performance.timeOrigin + performance.now();
+    state[2] = data.slow ?? 0;
     state[0] = 1;
   }
   if (data.advance) state[1] += data.advance;
