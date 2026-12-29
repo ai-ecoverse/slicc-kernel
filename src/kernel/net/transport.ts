@@ -51,6 +51,16 @@ export interface RealmTransportTraits {
   exit?: RealmTransportExit;
   [trait: string]: unknown;
 }
+export function unfollowed(redirect?: RealmRedirectPolicy): boolean {
+  return redirect !== undefined && redirect !== 'follow';
+}
+export function handsRedirects(traits: RealmTransportTraits): boolean {
+  const hops = traits.redirectHops as unknown;
+  return traits.manualRedirects === true && (hops === undefined || hops === false);
+}
+export function stopsAtRedirects(traits: RealmTransportTraits): boolean {
+  return traits.redirectPolicy === true || handsRedirects(traits);
+}
 export interface RealmWebSocketRequest {
   url: string;
   protocols: string[];
