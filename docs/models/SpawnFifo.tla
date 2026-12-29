@@ -57,7 +57,7 @@
    src/kernel/process.ts WasmProcess.openVfs f040ed38
    src/kernel/process.ts WasmProcess.spawnFrame 66a5ff7b
    src/kernel/process.ts WasmProcess.die 9e26e954
-   src/kernel/spawn-setup.ts SpawnLane.step bdbe6869
+   src/kernel/spawn-setup.ts SpawnLane.step ad69ab89
    src/kernel/spawn-setup.ts SpawnLane.close 2e964af3
    src/kernel/fifo.ts FifoTable.bind 0ea009f5
    src/kernel/fifo.ts FifoTable.entry 8c3cb79c

@@ -1158,11 +1158,11 @@ export class WasiHost {
       },
       fd_owner: (fd: number, out: number) => {
         if (!this.o.fs.owners) throw new WasiError('ENOTSUP');
-        owner(fdOwned(this.ref(fd)), out);
+        owner(fdOwned(this.statRef(fd)), out);
       },
       fd_filestat_owner: (fd: number, statOut: number, out: number) => {
         if (!this.o.fs.owners) throw new WasiError('ENOTSUP');
-        const ref = this.ref(fd);
+        const ref = this.statRef(fd);
         this.writeFilestat(statOut, this.refStat(ref));
         owner(fdOwned(ref), out);
       },
@@ -1250,6 +1250,7 @@ export class WasiHost {
           stat?: SyncFsBridgeStat;
         }
       ).stat;
+    if (ref.entry.type === 'dir') return this.fds.directoryStat(ref.fd);
     if (ref.entry.type === 'file' && ref.entry.file.buffer.isOrphan())
       return ref.entry.file.buffer.bound;
     return this.o.fs.stat(this.refPath(ref));
@@ -2195,14 +2196,19 @@ export class WasiHost {
     v.setBigUint64(ptr + 56, f.ctimeNs ?? f.mtimeNs, true);
   }
 
+  private statRef(fd: number): FdRef {
+    const entry = this.fds.find(fd);
+    return entry?.type === 'dir' ? { fd, entry, kind: undefined } : this.ref(fd);
+  }
+
   private fdFilestat(fd: number): Filestat {
-    return this.refStat(this.ref(fd));
+    return this.refStat(this.statRef(fd));
   }
 
   private refStat(ref: FdRef): Filestat {
     const { entry: e, fd, kind } = ref;
     const vfs = kind === 'file' ? (ref.vfs = this.kernelStat(fd, true)) : undefined;
-    if (e.type === 'dir') return filestatOf(e.path, e.detached ?? this.o.fs.stat(e.path));
+    if (e.type === 'dir') return filestatOf(e.path, this.fds.directoryStat(fd));
     if (e.type === 'file') return this.localFilestat(e.file);
     if (vfs?.times)
       return filestatOf(vfs.path ?? '', {

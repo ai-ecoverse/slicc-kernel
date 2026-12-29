@@ -59,6 +59,7 @@ export interface FsStat {
   ctime: Date;
   ino: number;
   pathIno?: true;
+  directoryKey?: string;
   fid?: string;
   nlink?: number;
   dev?: number;
@@ -221,6 +222,7 @@ export interface KernelFs {
     named?: DirectoryEntry
   ): Promise<string | undefined>;
   chmodIdentified?(path: string, mode: number, expected: CheckedDirectory): Promise<boolean>;
+  statDirectory?(ref: object): Promise<FsStat | undefined>;
   bindsDirectory?(path: string): boolean;
   chmodsByPath?(path: string): boolean;
   readonly bindsFiles?: true;

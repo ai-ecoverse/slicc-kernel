@@ -439,6 +439,7 @@ export type WasiEntry =
       path: string;
       held?: true;
       heldId?: string;
+      heldKey?: string | undefined;
       detached?: SyncFsBridgeStat;
       pathOnly?: true;
 

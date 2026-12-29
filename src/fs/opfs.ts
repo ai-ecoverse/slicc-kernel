@@ -119,6 +119,7 @@ const BOUND_ATTEMPTS = 8;
 
 type DirectoryIds = FileSystemDirectoryHandle & {
   directoryIdAt?(path: string): string | undefined;
+  readonly freeDirectoryIds?: boolean;
 };
 const S_ISGID = 0o2000;
 const READ_ATTEMPTS = 3;
@@ -751,6 +752,7 @@ export class OpfsFs implements KernelFs {
   readonly rootName: string | undefined;
   private readonly renamePrefix: string;
   readonly chmodDirectory?: KernelFs['chmodDirectory'];
+  readonly statDirectory?: KernelFs['statDirectory'];
   readonly bindsFiles?: true;
   private readonly objects: boolean;
   private readonly bindings = new FileBindings();
@@ -771,6 +773,7 @@ export class OpfsFs implements KernelFs {
     this.objects = typeof (root as DirectoryIds).directoryIdAt === 'function';
     if (this.objects) {
       this.chmodDirectory = this.chmodBound;
+      this.statDirectory = this.statBound;
       this.bindsFiles = true;
     }
     this.privateRename = channel === undefined ? new PrivateRename() : undefined;
@@ -2496,6 +2499,9 @@ export class OpfsFs implements KernelFs {
         this.refForDirectory.set(found.handle, token);
         st[directoryRef] = token;
       }
+      const root = this.root as DirectoryIds;
+      const key = root.freeDirectoryIds ? root.directoryIdAt?.(found.path) : undefined;
+      if (key !== undefined) st.directoryKey = key;
     } else if (this.objects && found.handle?.kind === 'file') {
       const ref = await this.bindings.refOf(found.handle as FileSystemFileHandle);
       if (ref) st[fileRef] = ref;
@@ -6102,6 +6108,14 @@ export class OpfsFs implements KernelFs {
     });
     if (replaced) throw fsError('ENOENT', path);
     return true;
+  }
+
+  private async statBound(ref: object): Promise<FsStat | undefined> {
+    const held = this.directoryRefs.get(ref);
+    if (!held) return undefined;
+    const where = await this.io(this.root.resolve(held.handle)).catch(() => null);
+    if (!where) return undefined;
+    return this.describe({ path: normalizePath(`/${where.join('/')}`), handle: held.handle });
   }
 
   private async chmodBound(

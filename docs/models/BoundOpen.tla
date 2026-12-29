@@ -41,7 +41,7 @@
 
    Code (compared with this model; `npm run models -- --stamp BoundOpen` after comparing
    again):
-     src/fs/opfs.ts OpfsFs.describe f4799cab
+     src/fs/opfs.ts OpfsFs.describe 5ce25a48
      src/fs/opfs.ts OpfsFs.boundAt 4ea613d2
      src/fs/opfs.ts OpfsFs.staled c0fa7a21
      src/fs/opfs.ts OpfsFs.boundWrite 8082770a

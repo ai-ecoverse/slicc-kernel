@@ -176,6 +176,7 @@ export interface SyncFsBridgeStat {
   atimeMs?: number;
   ctimeMs?: number;
   ino?: number;
+  directoryKey?: string;
   fid?: string;
   escape?: string;
   nlink?: number;
@@ -191,6 +192,16 @@ export interface SyncFsBridgeStat {
   uid?: number;
   gid?: number;
   gen?: number;
+}
+
+export function sameDirectory(
+  known: { id?: string | undefined; key?: string | undefined },
+  st: Pick<SyncFsBridgeStat, 'isDirectory' | 'dev' | 'ino' | 'directoryKey'>
+): boolean {
+  if (!st.isDirectory) return false;
+  if (known.key !== undefined && st.directoryKey !== undefined)
+    return known.key === st.directoryKey;
+  return known.id === `${st.dev ?? 0}:${st.ino}`;
 }
 
 export type SyncFsCreated = SyncFsBridgeStat & { seen?: number; hidden?: number };
@@ -389,6 +400,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     ...(typeof s.atimeMs === 'number' ? { atimeMs: s.atimeMs } : {}),
     ...(typeof s.ctimeMs === 'number' ? { ctimeMs: s.ctimeMs } : {}),
     ...(typeof s.ino === 'number' ? { ino: s.ino } : {}),
+    ...(typeof s.directoryKey === 'string' ? { directoryKey: s.directoryKey } : {}),
     ...(typeof s.fid === 'string' ? { fid: s.fid } : {}),
     ...(typeof s.nlink === 'number' ? { nlink: s.nlink } : {}),
     ...(typeof s.dev === 'number' ? { dev: s.dev } : {}),

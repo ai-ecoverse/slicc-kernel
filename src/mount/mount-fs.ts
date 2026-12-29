@@ -635,6 +635,9 @@ function statOf(attr: DriverAttr, path: string, mount: Mount): FsStat {
     ctime: mtime,
     ino: attr.ino ?? inodeOf(path),
     ...((attr.ino === undefined || attr.pathIno) && { pathIno: true as const }),
+    ...(attr.kind === 'directory' &&
+      mount.caps.checkedChmod &&
+      attr.directoryKey !== undefined && { directoryKey: attr.directoryKey }),
     ...(!inodeless(mount, attr) && attr.nlink !== undefined ? { nlink: attr.nlink } : {}),
     dev: mount.dev,
     ...(readonly(mount) || attr.readonly === true ? { readonly: true } : {}),
@@ -1247,6 +1250,10 @@ class MountFs implements KernelFs {
 
   bindsDirectory(path: string): boolean {
     return this.base.chmodDirectory !== undefined || this.at(path) !== undefined;
+  }
+
+  async statDirectory(ref: object): Promise<FsStat | undefined> {
+    return directoryRefs.has(ref) ? undefined : this.base.statDirectory?.(ref);
   }
 
   chmodsByPath(path: string): boolean {

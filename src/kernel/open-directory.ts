@@ -1,6 +1,7 @@
 import { type Guard, heldChmodMode, heldRetimable } from '../fs/dac.ts';
 import { mayChown } from '../fs/owners.ts';
 import { directoryRef, type FsStat, fsError } from '../fs/types.ts';
+import { sameDirectory } from '../realm/sync-fs-wire.ts';
 import type { Cred } from './cred.ts';
 import { DIRECTORY_RETRIES, type HeldDirectory } from './held-cwd.ts';
 import type { WasmSyscall } from './process.ts';
@@ -21,6 +22,7 @@ export class OpenDirectory implements HeldDirectory {
   readonly id: string;
   readonly ref: object | undefined;
   readonly ino: number | undefined;
+  readonly key: string | undefined;
   private saved: FsStat | undefined;
   private readonly lookup: (path: string) => Promise<FsStat>;
 
@@ -33,6 +35,7 @@ export class OpenDirectory implements HeldDirectory {
     this.id = typeof st === 'string' ? st : `${st.dev ?? 0}:${st.ino}`;
     this.ref = typeof st === 'string' ? undefined : (st[directoryRef] ?? undefined);
     this.ino = typeof st === 'string' ? undefined : st.ino;
+    this.key = typeof st === 'string' ? undefined : st.directoryKey;
     if (typeof st !== 'string') this.saved = { ...st };
     this.lookup = lookup;
   }
@@ -56,6 +59,32 @@ export class OpenDirectory implements HeldDirectory {
         return this.saved;
       }
       throw fsError('ENOENT', path);
+    }
+    throw fsError('EAGAIN', this.meta.dir);
+  }
+
+  private names(st: FsStat): boolean {
+    if (sameDirectory(this, st)) return true;
+    const unknown = st.dev !== undefined && st.pathIno === true && st.directoryKey === undefined;
+    return st.isDirectory && unknown;
+  }
+
+  async describe(
+    follow: (ref: object) => Promise<FsStat | undefined> = async () => undefined
+  ): Promise<FsStat> {
+    for (let i = 0; i < DIRECTORY_RETRIES; i++) {
+      if (this.meta.detached) return this.stat();
+      const path = this.meta.dir;
+      const found = await this.lookup(path).catch((err: unknown) => {
+        const code = (err as { code?: string })?.code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') throw err;
+        return undefined;
+      });
+      if (path !== this.meta.dir || this.meta.detached) continue;
+      if (found && this.names(found)) return found;
+      const moved = this.ref && (await follow(this.ref));
+      if (moved) return moved;
+      if (path === this.meta.dir && !this.meta.detached) throw fsError('ENOENT', path);
     }
     throw fsError('EAGAIN', this.meta.dir);
   }

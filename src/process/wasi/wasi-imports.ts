@@ -1,5 +1,9 @@
 import type { Cred } from '../../kernel/cred.ts';
-import type { SyncFsPosixBridge, SyncFsResult } from '../../realm/sync-fs-wire.ts';
+import type {
+  SyncFsBridgeStat,
+  SyncFsPosixBridge,
+  SyncFsResult,
+} from '../../realm/sync-fs-wire.ts';
 import { E, FDFLAGS, OFLAGS, RIGHTS, wasiErrnoOf } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import type { WasiHost } from './wasi-host.ts';
@@ -192,6 +196,15 @@ export function importsContext({
     const cred = call({ op: 'proc-cred' }) as Cred;
     return { uid: cred.euid, gid: cred.egid };
   };
+  const described = (path: string, s: SyncFsBridgeStat, size = s.size): FdStat => ({
+    kind: s.isDirectory ? 'dir' : 'file',
+    path,
+    mode: s.mode ?? (s.isDirectory ? 0o40755 : 0o100644),
+    ...(s.uid !== undefined && s.gid !== undefined ? { uid: s.uid, gid: s.gid } : live()),
+    size,
+    ...(s.ino !== undefined ? { ino: s.ino } : {}),
+    ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs } : {}),
+  });
   const fds: ImportsContext['fds'] = {
     open(path, o = {}) {
       const abs = host.fds.resolve(3, path);
@@ -219,6 +232,8 @@ export function importsContext({
       host.fds.close(fd);
     },
     fstat(fd) {
+      const dir = host.fds.find(fd);
+      if (dir?.type === 'dir') return described(dir.path, host.fds.directoryStat(fd));
       const e = host.fds.get(fd);
       const { path, size } = sizedOf(fd);
       if (path === undefined) {
@@ -226,16 +241,7 @@ export function importsContext({
         return { kind, mode: kind === 'device' ? 0o20666 : 0o10600, ...live(), size: 0 };
       }
       if (size === undefined) host.fds.flushPath(path);
-      const s = fs.stat(path);
-      return {
-        kind: s.isDirectory ? 'dir' : 'file',
-        path,
-        mode: s.mode ?? (s.isDirectory ? 0o40755 : 0o100644),
-        ...(s.uid !== undefined && s.gid !== undefined ? { uid: s.uid, gid: s.gid } : live()),
-        size: size ?? s.size,
-        ...(s.ino !== undefined ? { ino: s.ino } : {}),
-        ...(s.mtimeMs !== undefined ? { mtimeMs: s.mtimeMs } : {}),
-      };
+      return described(path, fs.stat(path), size);
     },
     fchmod(fd, mode) {
       fs.chmod(requirePath(fd), mode);
