@@ -25,6 +25,32 @@ const MOUNT = '/mnt/m';
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const skipped = ({ blocking }) => (blocking && !JSPI ? 'JSPI unavailable' : false);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ROUND_MS = 30_000;
+const ROUNDS_ROW_MS = 720_000;
+
+async function within(started, where, calls) {
+  const open = new Set(Object.keys(calls));
+  const all = Promise.all(
+    Object.entries(calls).map(async ([call, work]) => {
+      const end = await work;
+      open.delete(call);
+      return end;
+    })
+  );
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => {
+        reject(
+          new Error(`${where}: not ended after ${ROUND_MS / 1000} s: ${[...open].join(', ')}`)
+        );
+      },
+      started + ROUND_MS - performance.now()
+    );
+  });
+  return Promise.race([all, late]).finally(() => clearTimeout(timer));
+}
+
 const code = (work) =>
   work.then(
     () => 'ok',
@@ -115,37 +141,47 @@ for (const [name, options] of MODES) {
     }
   );
 
-  test(
-    `renames in opposite directions, in a ring and against a recursive remove all end, ${name}`,
-    row,
-    async (t) => {
-      const { fs, sh } = await booted(t, options);
-      for (const base of [ROOT, MOUNT]) {
-        const at = (path) => `${base}/${path}`;
-        const ended = [];
-        for (let round = 0; round < 10; round++) {
-          await sh('rm -rf r; mkdir -p r/a/d r/b r/c; touch r/a/f r/b/f r/c/f r/a/d/f', base);
-          const moves = [
+  test(`renames in opposite directions, in a ring and against a recursive remove all end, ${name}`, {
+    ...row,
+    timeout: ROUNDS_ROW_MS,
+  }, async (t) => {
+    const { fs, sh } = await booted(t, options);
+    for (const base of [ROOT, MOUNT]) {
+      const at = (path) => `${base}/${path}`;
+      const ended = [];
+      for (let round = 0; round < 10; round++) {
+        const where = `${base}, round ${round + 1} of 10`;
+        const started = performance.now();
+        const setup = 'rm -rf r; mkdir -p r/a/d r/b r/c; touch r/a/f r/b/f r/c/f r/a/d/f';
+        await within(started, where, { [setup]: sh(setup, base) });
+        const calls = Object.fromEntries(
+          [
             ['r/a/f', 'r/b/f'],
             ['r/b/f', 'r/a/f'],
             ['r/b/f', 'r/c/f'],
             ['r/c/f', 'r/a/f'],
             ['r/a/d', 'r/b/d'],
             ['r/b', 'r/a/b'],
-          ].map(([from, to]) => code(fs.rename(at(from), at(to))));
-          const shell = sh('mv r/b/f r/a/g; mv r/a/g r/b/h; rm -rf r/a', base).then(() => 'ok');
-          ended.push(...(await Promise.all([...moves, code(fs.rm(at('r/a'), true)), shell])));
-        }
-        assert.equal(ended.length, 80);
-        assert.deepEqual(
-          ended.filter((end) => !['ok', 'ENOENT'].includes(end)),
-          [],
-          base
+          ].map(([from, to]) => [`rename ${from} ${to}`, code(fs.rename(at(from), at(to)))])
         );
-        assert.equal(await sh('rm -rf r && mkdir r && rmdir r && echo free', base), 'free');
+        const shell = 'mv r/b/f r/a/g; mv r/a/g r/b/h; rm -rf r/a';
+        calls[shell] = sh(shell, base).then(() => 'ok');
+        calls['remove r/a'] = code(fs.rm(at('r/a'), true));
+        ended.push(...(await within(started, where, calls)));
       }
+      assert.equal(ended.length, 80);
+      assert.deepEqual(
+        ended.filter((end) => !['ok', 'ENOENT'].includes(end)),
+        [],
+        base
+      );
+      const last = 'rm -rf r && mkdir r && rmdir r && echo free';
+      const after = { [last]: sh(last, base) };
+      assert.deepEqual(await within(performance.now(), `${base}, after the rounds`, after), [
+        'free',
+      ]);
     }
-  );
+  });
 
   test(`a program killed inside a rename leaves the names free, ${name}`, row, async (t) => {
     const { client, fs, hooks, sh } = await booted(t, options);
