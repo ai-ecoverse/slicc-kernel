@@ -77,6 +77,7 @@ async function running(kernel, uid) {
 
 const LOOP = ['bash', '-c', "trap '' TERM HUP INT; echo up; while :; do :; done"];
 const FORKS = ['bash', '-c', 'echo up; while :; do (sleep 0.01) & wait $!; done'];
+const STARTS = 20;
 
 for (const [host, options] of [
   ['', {}],
@@ -129,17 +130,26 @@ test('programs that start while their user is removed do not outlive it', {
   const { kernel } = await boot(t);
   const { uid } = await kernel.users.add({ name: 'cone' });
   const runs = [];
-  let removed = false;
-  const removing = (async () => {
-    await new Promise((resolve) => setTimeout(resolve, 60));
+  const up = Promise.withResolvers();
+  const start = () =>
+    runs.push(
+      kernel
+        .run(['jsloop'], { cwd: '/', user: 'cone', onStdout: up.resolve })
+        .catch((err) => err.code)
+    );
+  let state = 'starting';
+  const removing = up.promise.then(async () => {
+    state = 'removing';
+    start();
     await kernel.users.remove('cone');
-    removed = true;
-  })();
-  while (!removed) {
-    runs.push(kernel.run(['sleep', '600'], { cwd: '/', user: 'cone' }).catch((err) => err.code));
+    state = 'removed';
+  });
+  while (state !== 'removed') {
+    if (state === 'removing' || runs.length < STARTS) start();
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
   await removing;
+  assert.deepEqual(await running(kernel, uid), []);
   const ends = await Promise.all(runs);
   assert.ok(ends.some((end) => end.signal === 'SIGKILL'));
   for (const end of ends)
