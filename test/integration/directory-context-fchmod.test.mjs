@@ -92,7 +92,7 @@ for (const [name, extra, options, skip] of ROUTES)
 
 for (const [name, extra, options, skip] of ROUTES)
   for (const users of ['off', 'enforce'])
-    test(`${name}, users ${users === 'off' ? 'off' : 'on'}: ctx.fds.fchmod on an opened directory of a hostfs folder with checkedChmod is ENOENT, and changes nothing, once the host made it again with the same inode (#3036)`, {
+    test(`${name}, users ${users === 'off' ? 'off' : 'on'}: ctx.fds.fchmod on an opened directory and on the cwd preopen of a hostfs folder with checkedChmod is ENOENT, and changes nothing, once the host made it again with the same inode (#3036, #2726)`, {
       timeout: 120_000,
       skip,
     }, async (t) => {
@@ -102,15 +102,19 @@ for (const [name, extra, options, skip] of ROUTES)
       const { kernel, fs } = await booted(t, extra, { users, ...options, hostfs });
       for (const dir of ['/mnt', '/mnt/m']) await fs.mkdir(dir);
       host.make('d');
-      host.chmod('d', 0o755);
       await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/m' });
       t.after(() => setTestSyscallHook(undefined));
-      setTestSyscallHook(({ op }) => {
-        if (op !== 'fd-chmod') return;
-        setTestSyscallHook(undefined);
-        host.remake('d');
-        host.chmod('d', 0o750);
-      });
-      const r = await kernel.run(['fchmods', '/mnt/m', 'open', 'still'], { cwd: '/' });
-      assert.deepEqual([r.stdout.split(' ')[0], r.stderr, host.mode('d')], ['ENOENT', '', '750']);
+      for (const how of ['open', 'cwd']) {
+        host.chmod('d', 0o755);
+        setTestSyscallHook(async ({ op }) => {
+          if (op !== 'fd-chmod') return;
+          setTestSyscallHook(undefined);
+          host.remake('d');
+          await kernel.chmod('/mnt/m/d', 0o750);
+        });
+        const cwd = how === 'cwd' ? '/mnt/m/d' : '/';
+        const r = await kernel.run(['fchmods', '/mnt/m', how, 'still'], { cwd });
+        const answer = r.stdout.split(' ')[0];
+        assert.deepEqual([answer, r.stderr, host.mode('d')], ['ENOENT', '', '750'], how);
+      }
     });

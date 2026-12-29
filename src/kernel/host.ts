@@ -55,6 +55,7 @@ import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
   type CwdAnswer,
+  type CwdRoute,
   type HeldOptions,
   heldHooks,
   heldInit,
@@ -132,7 +133,7 @@ export interface SpawnWasmOptions {
   cwdUp?: HeldOptions['cwdUp'];
   atDirectory?: HeldOptions['atDirectory'];
   directoryParent?: HeldOptions['directoryParent'];
-  cwdRoute?: () => { root: string; id: string } | null;
+  cwdRoute?: () => CwdRoute | null;
   cwdChdir?: ChangeDirectory;
   ignored?: number;
   dispositions?: Dispositions | undefined;

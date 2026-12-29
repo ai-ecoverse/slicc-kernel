@@ -172,6 +172,32 @@ async function driverMount(
   };
 }
 
+function counted(handlers) {
+  const calls = [];
+  for (const op of ['getattr', 'readdir', 'setattr']) {
+    const run = handlers[op];
+    handlers[op] = async (path, ...args) => {
+      calls.push(`${op} ${path}`);
+      return run(path, ...args);
+    };
+  }
+  return calls;
+}
+
+function keyed(handlers) {
+  const calls = counted(handlers);
+  const { getattr, setattr } = handlers;
+  handlers.getattr = async (...args) => {
+    const attr = await getattr(...args);
+    return attr.kind === 'directory' ? { ...attr, directoryKey: `key of ${attr.ino}` } : attr;
+  };
+  handlers.setattr = async (path, { directoryId, ...change }, ...more) => {
+    const ino = directoryId === undefined ? {} : { directoryId: Number(directoryId.slice(7)) };
+    return setattr(path, { ...change, ...ino }, ...more);
+  };
+  return calls;
+}
+
 function atChmod(change) {
   setTestSyscallHook(async (call) => {
     if (call.op !== 'fd-chmod') return;
@@ -187,12 +213,12 @@ function regranting(host, kernel) {
       grants++;
       return host.grant();
     },
-    again: async () => {
+    again: async (target = '/mnt/m') => {
       const before = grants;
       host.connection(before - 1).drop();
       for (const deadline = Date.now() + 20_000; Date.now() < deadline; await sleep(10)) {
         await kernel()
-          .readFile('/mnt/m/d/none')
+          .readFile(`${target}/d/none`)
           .catch(() => {});
         if (host.calls.some(({ connection }) => connection >= before)) return;
       }
@@ -266,7 +292,7 @@ for (const [route, extra, options, skip] of ROUTES) {
   });
 
   for (const numbered of [true, false])
-    test(`${route}: on a hostfs folder whose directories have a directoryKey ${numbered ? 'and an inode, fd_chmod changes the directory, also at its new name,' : 'but no inode, fd_chmod changes an open directory, is ENOTSUP on the cwd preopen,'} and never changes one that took its name (#2726)`, {
+    test(`${route}: on a hostfs folder whose directories have a directoryKey ${numbered ? 'and an inode, fd_chmod changes the directory, also at its new name,' : 'but no inode, fd_chmod changes the directory'} and never changes one that took its name (#2726)`, {
       ...TIMEOUT,
       skip,
     }, async (t) => {
@@ -318,20 +344,10 @@ for (const [route, extra, options, skip] of ROUTES) {
         late: ['ENOENT', 'd 777', 'd-old 755'],
         moved: numbered ? ['ok', '701', false] : lost,
       };
-      const unknown = {
-        still: ['ENOTSUP', '755'],
-        replaced: ['ENOTSUP', '755', '777'],
-        late: ['ENOTSUP', 'd 755'],
-        moved: lost,
-      };
-      assert.deepEqual(got, {
-        [PREOPEN]: numbered ? opened : unknown,
-        [UNTRACKED]: opened,
-        [HELD]: opened,
-      });
+      assert.deepEqual(got, each(opened));
     });
 
-  test(`${route}: on a hostfs folder with checkedChmod, fd_chmod of an open directory leaves alone one made again with the same inode, and fd_chmod goes by the inode once the folder was granted again, and is ENOTSUP then without inodes (#2726)`, {
+  test(`${route}: on a hostfs folder with checkedChmod, fd_chmod of an open directory or a preopen leaves alone one made again with the same inode, goes by the inode once the folder was granted again, and is ENOTSUP then without inodes (#2726)`, {
     ...TIMEOUT,
     skip,
   }, async (t) => {
@@ -341,39 +357,77 @@ for (const [route, extra, options, skip] of ROUTES) {
       t.after(() => host.close());
       const { hostfs, again } = regranting(host, () => kernel);
       const { kernel, run } = await booted(t, extra, { ...options, hostfs });
+      await kernel.writeFile('/vol/.keep', '');
       const changes = {
-        remade: async () => host.remake('d'),
+        remade: async (dir, target) => {
+          host.remake(dir);
+          await kernel.chmod(`${target}/${dir}`, 0o777);
+        },
         again,
-        replaced: async () => {
-          host.replace('d');
-          await again();
+        replaced: async (dir, target) => {
+          host.replace(dir);
+          await again(target);
         },
       };
-      for (const kind of numbered ? KINDS : [UNTRACKED, HELD])
+      for (const kind of [...KINDS, TOP])
         for (const [what, change] of Object.entries(changes)) {
-          if (kind === PREOPEN && what === 'remade') continue;
+          const [target, dir] = kind === TOP ? ['/vol', ''] : ['/mnt/m', 'd'];
           for (const name of host.list('')) host.remove(name);
           host.make('d');
-          host.chmod('d', 0o755);
-          await kernel.mount({ type: 'hostfs', source: 'project', target: '/mnt/m' });
-          atChmod(change);
+          host.chmod(dir, 0o755);
+          await kernel.mount({ type: 'hostfs', source: 'project', target });
+          atChmod(() => (what === 'again' ? again(target) : change(dir, target)));
           const answer = await run(kind);
-          const modes = host.list('').map((name) => `${name} ${host.mode(name)}`);
+          const names = kind === TOP ? [''] : host.list('');
+          const modes = names.map((name) => `${name || 'top'} ${host.mode(name)}`);
           got[`${kind}, ${numbered ? 'inodes' : 'no inodes'}, ${what}`] = [answer, ...modes];
-          await kernel.umount('/mnt/m');
+          await kernel.umount(target);
         }
     }
     const wanted = {};
+    for (const [what, answer, mode] of [
+      ['inodes, remade', 'ENOENT', 777],
+      ['inodes, again', 'ok', 701],
+      ['inodes, replaced', 'ENOENT', 777],
+      ['no inodes, remade', 'ENOENT', 777],
+      ['no inodes, again', 'ENOTSUP', 755],
+      ['no inodes, replaced', 'ENOTSUP', 777],
+    ])
+      wanted[`${TOP}, ${what}`] = [answer, `top ${mode}`];
     for (const kind of KINDS) {
       wanted[`${kind}, inodes, again`] = ['ok', 'd 701'];
       wanted[`${kind}, inodes, replaced`] = ['ENOENT', 'd 777', 'd-old 755'];
-      if (kind === PREOPEN) continue;
       wanted[`${kind}, inodes, remade`] = ['ENOENT', 'd 777'];
       wanted[`${kind}, no inodes, remade`] = ['ENOENT', 'd 777'];
       wanted[`${kind}, no inodes, again`] = ['ENOTSUP', 'd 755'];
       wanted[`${kind}, no inodes, replaced`] = ['ENOTSUP', 'd 777', 'd-old 755'];
     }
     assert.deepEqual(got, wanted);
+  });
+
+  test(`${route}: a directoryKey costs no lookup in the driver, neither when a program starts nor for fd_chmod (#2726)`, {
+    ...TIMEOUT,
+    skip,
+  }, async (t) => {
+    const { kernel, run } = await booted(t, extra, options);
+    await kernel.writeFile('/vol/.keep', '');
+    const got = { keyed: {}, unkeyed: {} };
+    for (const how of Object.keys(got))
+      for (const kind of [...KINDS, TOP]) {
+        const target = kind === TOP ? '/vol' : '/mnt/m';
+        const mount = await driverMount(t, kernel, target);
+        const calls = how === 'keyed' ? keyed(mount.handlers) : counted(mount.handlers);
+        await mount.fresh();
+        let started;
+        atChmod(async () => {
+          started = calls.length;
+        });
+        calls.length = 0;
+        assert.equal(await run(kind), 'ok', `${kind}, ${how}`);
+        got[how][kind] = [calls.slice(0, started), calls.slice(started)];
+        await kernel.umount(target);
+      }
+    assert.deepEqual(got.keyed, got.unkeyed);
   });
 
   test(`${route}: on a linked folder with checkedChmod, fd_chmod works after the program gave the directory an older time than it was made at (#2726)`, {
@@ -492,7 +546,7 @@ for (const [name, options, skip] of EMSCRIPTEN)
         );
       const changes = {
         remade: async (dir) => host.remake(dir),
-        again,
+        again: async () => again(),
         replaced: async (dir) => {
           host.replace(dir);
           await again();
@@ -508,12 +562,16 @@ for (const [name, options, skip] of EMSCRIPTEN)
           return [answer, ...modes.filter((line) => !line.startsWith('go '))];
         };
         const label = `${numbered ? 'inodes' : 'no inodes'}, ${what}`;
-        got[`chmod, ${label}`] = await mounted(async () => {
-          atChmod(() => change('d'));
-          const script = 'mkdir -m 755 d; exec 3< d; chmod -v 701 /dev/fd/3';
-          const r = await kernel.run(['bash', '-c', script], { cwd: '/mnt/m' });
-          return `${r.stdout}${r.stderr}`;
-        });
+        for (const [how, opens] of [
+          ['chmod', 'exec 3< d'],
+          ['chmod of the cwd', 'cd d; exec 3< .'],
+        ])
+          got[`${how}, ${label}`] = await mounted(async () => {
+            atChmod(() => change('d'));
+            const script = `mkdir -m 755 d; ${opens}; chmod -v 701 /dev/fd/3`;
+            const r = await kernel.run(['bash', '-c', script], { cwd: '/mnt/m' });
+            return `${r.stdout}${r.stderr}`;
+          });
         got[`fchmod, ${label}`] = await mounted(async () => {
           const ready = Promise.withResolvers();
           const holder = kernel.run(['fdtail', 'peer-dir-metadata'], {
@@ -533,6 +591,11 @@ for (const [name, options, skip] of EMSCRIPTEN)
     const gone = got['chmod, inodes, remade'][0];
     assert.match(gone, /No such file or directory$/m);
     const unknown = "neither symbolic link '/dev/fd/3' nor referent has been changed";
+    for (const label of Object.keys(got).filter((name) => name.startsWith('chmod, '))) {
+      const cwd = label.replace('chmod', 'chmod of the cwd');
+      assert.deepEqual(got[cwd], got[label], cwd);
+      delete got[cwd];
+    }
     assert.deepEqual(got, {
       'chmod, inodes, remade': [gone, 'd 777'],
       'fchmod, inodes, remade': [4, 'before 777'],

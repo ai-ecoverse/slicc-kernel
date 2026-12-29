@@ -1,7 +1,7 @@
 import { type Guard, heldChmodMode, heldRetimable } from '../fs/dac.ts';
 import { mayChown } from '../fs/owners.ts';
 import { directoryRef, type FsStat, fsError } from '../fs/types.ts';
-import { sameDirectory, sameKey } from '../realm/sync-fs-wire.ts';
+import { boundKeyOf, sameDirectory, sameKey } from '../realm/sync-fs-wire.ts';
 import type { Cred } from './cred.ts';
 import { DIRECTORY_RETRIES, type HeldDirectory } from './held-cwd.ts';
 import type { WasmSyscall } from './process.ts';
@@ -17,27 +17,41 @@ export interface DirectoryLocation {
   detached?: true;
 }
 
+export interface KnownDirectory {
+  known: string;
+  key?: string | undefined;
+}
+
 export class OpenDirectory implements HeldDirectory {
   readonly meta: DirectoryLocation;
   readonly id: string;
-  readonly ref: object | undefined;
-  readonly ino: number | undefined;
+  readonly ref?: object | undefined;
+  readonly ino?: number | undefined;
   readonly key: string | undefined;
   private saved: FsStat | undefined;
   private readonly lookup: (path: string) => Promise<FsStat>;
 
   constructor(
     meta: DirectoryLocation,
-    st: FsStat | string,
+    st: FsStat | KnownDirectory,
     lookup: (path: string) => Promise<FsStat>
   ) {
     this.meta = meta;
-    this.id = typeof st === 'string' ? st : `${st.dev ?? 0}:${st.ino}`;
-    this.ref = typeof st === 'string' ? undefined : (st[directoryRef] ?? undefined);
-    this.ino = typeof st === 'string' ? undefined : st.ino;
-    this.key = typeof st === 'string' ? undefined : st.directoryKey;
-    if (typeof st !== 'string') this.saved = { ...st };
     this.lookup = lookup;
+    if ('known' in st) {
+      this.id = st.known;
+      this.key = st.key;
+      return;
+    }
+    this.id = `${st.dev ?? 0}:${st.ino}`;
+    this.ref = st[directoryRef] ?? undefined;
+    this.ino = st.ino;
+    this.key = boundKeyOf(st);
+    this.saved = { ...st };
+  }
+
+  keyed(st: FsStat): boolean | undefined {
+    return sameKey(this.key, boundKeyOf(st));
   }
 
   async stat(): Promise<FsStat> {

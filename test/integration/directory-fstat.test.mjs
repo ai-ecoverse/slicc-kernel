@@ -203,7 +203,7 @@ for (const [route, extra, options, how] of ROUTES) {
           await fresh();
           got[step][kind] = await run(kind, ROOT, step);
         }
-      for (const kind of [UNTRACKED, HELD]) {
+      for (const kind of KINDS) {
         await fresh();
         got.outside[kind] = await run(kind, ROOT, 'outside', replace);
       }
@@ -217,7 +217,7 @@ for (const [route, extra, options, how] of ROUTES) {
         none: each(OPEN),
         move: each(OPEN),
         remove: each(REMOVED),
-        outside: { [UNTRACKED]: found, [HELD]: found },
+        outside: { [PREOPEN]: OTHER, [UNTRACKED]: found, [HELD]: found },
       });
     }
   );
@@ -281,22 +281,24 @@ for (const [route, extra, options, how] of ROUTES) {
         },
       });
       const { kernel, fs, prepare } = await booted(t, extra, { ...options, meta });
-      const mount = await driverMount(kernel, {});
-      await mount.fresh();
       await fs.mkdir(`${ROOT}/d`);
       const got = {};
-      for (const kind of KINDS)
-        for (const base of [ROOT, MOUNT]) {
-          const counts = [];
-          for (const times of [0, 1, 5]) {
-            const go = await prepare(kind, base, 'none', times);
-            reads = 0;
-            mount.calls.length = 0;
-            await go().catch(() => {});
-            counts.push(base === ROOT ? reads : mount.calls.length);
-          }
-          got[`${kind} on ${base}`] = counts.map((n) => n - counts[0]);
+      const costs = async (mount, bases) => {
+        await mount.fresh();
+        for (const kind of KINDS) for (const base of bases) await cost(mount, kind, base);
+      };
+      const cost = async (mount, kind, base) => {
+        const counts = [];
+        for (const times of [0, 1, 5]) {
+          const go = await prepare(kind, base, 'none', times);
+          reads = 0;
+          mount.calls.length = 0;
+          await go().catch(() => {});
+          counts.push(base === ROOT ? reads : mount.calls.length);
         }
+        got[`${kind} on ${base}`] = counts.map((n) => n - counts[0]);
+      };
+      await costs(await driverMount(kernel, {}), [ROOT, MOUNT]);
       const first = options.users === 'off' ? 1 : 2;
       const free = {
         [`${UNTRACKED} on ${ROOT}`]: [0, 0, 0],
@@ -311,13 +313,20 @@ for (const [route, extra, options, how] of ROUTES) {
         ...free,
         ...paid(HELD, options.users === 'off' ? 0 : first),
       });
+      const checked = [];
+      for (const keys of [false, true]) {
+        await kernel.umount(MOUNT);
+        await costs(await driverMount(kernel, { checkedChmod: true, keys }), [MOUNT]);
+        checked.push({ ...got });
+      }
+      assert.deepEqual(checked[1], checked[0]);
     }
   );
 }
 
 for (const [route, extra, options, how] of ROUTES)
   test(
-    `${route}: on a hostfs folder whose directories have a directoryKey but no inode, fstat of an open directory describes that one, also at its new name, and never another that took its name (#2837)`,
+    `${route}: on a hostfs folder whose directories have a directoryKey but no inode, fstat of an open directory or the cwd preopen describes that one, also at its new name, and never another that took its name (#2837)`,
     how,
     async (t) => {
       const host = memoryHost(serveHostfsPort, { binds: true });
@@ -336,7 +345,7 @@ for (const [route, extra, options, how] of ROUTES)
         mounted = true;
       };
       const got = {};
-      for (const kind of [UNTRACKED, HELD]) {
+      for (const kind of KINDS) {
         got[kind] = [];
         for (const [step, change] of [
           ['none'],
@@ -355,7 +364,7 @@ for (const [route, extra, options, how] of ROUTES)
         }
       }
       const answers = [OPEN, ['another inode', '711', 'nlink 1'], REMOVED, OTHER];
-      assert.deepEqual(got, { [UNTRACKED]: answers, [HELD]: answers });
+      assert.deepEqual(got, each(answers));
     }
   );
 
@@ -572,7 +581,7 @@ for (const [name, options, skip] of EMSCRIPTEN)
       });
     });
 
-async function driverMount(kernel, { checkedChmod = false, inodes = true }) {
+async function driverMount(kernel, { checkedChmod = false, inodes = true, keys = false }) {
   const handlers = tmpfs();
   handlers.mount = undefined;
   const calls = [];
@@ -580,6 +589,7 @@ async function driverMount(kernel, { checkedChmod = false, inodes = true }) {
   handlers.getattr = async (path) => {
     calls.push(`getattr ${path}`);
     const { ino, ...attr } = await getattr(path);
+    if (keys && attr.kind === 'directory') attr.directoryKey = `key of ${ino}`;
     return inodes ? { ...attr, ino } : attr;
   };
   const { readdir } = handlers;

@@ -1,7 +1,7 @@
 import { RENAME_WAIT_SHARED_MS } from '../fs/changes.ts';
 import { directoryRef, type FsStat, fsError } from '../fs/types.ts';
 import { parentOf } from '../fs/walk.ts';
-import type { SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
+import { boundKeyOf, type SyncFsBridgeStat } from '../realm/sync-fs-wire.ts';
 import { HeldIndex } from './held-index.ts';
 import type { DirectoryLocation } from './open-directory.ts';
 import type { HeldCwdInit } from './protocol.ts';
@@ -26,6 +26,18 @@ export interface CwdAnswer {
   path?: string;
 }
 
+export interface CwdRoute {
+  root: string;
+  id: string;
+  key?: string;
+}
+
+interface Found {
+  id: string;
+  key: string | undefined;
+  generated: boolean;
+}
+
 interface TrackedDirectory {
   meta: DirectoryLocation;
   id: string;
@@ -38,6 +50,7 @@ interface TrackedDirectory {
 interface Held {
   path: string;
   ino: string | number | undefined;
+  key?: string | undefined;
   refs: number;
   dead: boolean;
   verified: number;
@@ -64,6 +77,7 @@ const under = (path: string, changed: string): boolean =>
 export interface HeldDirectory {
   meta: DirectoryLocation;
   id: string;
+  readonly key?: string | undefined;
   stat(): Promise<FsStat>;
   readonly snapshot?: FsStat | undefined;
 }
@@ -118,22 +132,21 @@ export class CwdTable {
     const found = await this.identify(path).catch(() => undefined);
     const slot = this.holdKnown(path, found?.id);
     const held = this.location(slot);
+    this.rekey(slot, found?.key);
     if (held && found?.generated) held.generated = true;
     if (held && !found && this.virtual.has(path)) held.virtual = true;
     return slot;
   }
 
-  private async identify(path: string): Promise<{ id: string; generated: boolean }> {
+  private async identify(path: string): Promise<Found> {
     const st = await this.statOf(path);
     if (!st.isDirectory) throw fsError('ENOTDIR', path);
-    return { id: `${st.dev ?? 0}:${st.ino}`, generated: st[directoryRef] === null };
+    const generated = st[directoryRef] === null;
+    return { id: `${st.dev ?? 0}:${st.ino}`, key: boundKeyOf(st), generated };
   }
 
-  private idAt(path: string): Promise<string | undefined> {
-    return this.identify(path).then(
-      ({ id }) => id,
-      () => undefined
-    );
+  private foundAt(path: string): Promise<Found | undefined> {
+    return this.identify(path).catch(() => undefined);
   }
 
   async noticeGenerated(slot: number | undefined): Promise<void> {
@@ -143,8 +156,8 @@ export class CwdTable {
     if (found?.generated && found.id === held.ino) held.generated = true;
   }
 
-  private isStill(held: Held, id: string): boolean {
-    if (held.generated) held.ino = id;
+  private isStill(held: Held, { id, key }: Found): boolean {
+    if (held.generated) Object.assign(held, { ino: id, key });
     return held.ino === id;
   }
 
@@ -163,9 +176,15 @@ export class CwdTable {
     return slot;
   }
 
+  private rekey(slot: number, key: string | undefined): void {
+    const held = this.held.get(slot);
+    if (held && key !== undefined) held.key = key;
+  }
+
   holdDirectory(dir: HeldDirectory): number {
     const dead = dir.meta.detached === true;
     const slot = this.holdKnown(dir.meta.dir, dir.id, dead, dir.snapshot);
+    this.rekey(slot, dir.key);
     if (dead) {
       const tracked = this.tracked.get(dir.meta);
       this.inheritParent(slot, tracked?.id === dir.id ? tracked.parent : undefined);
@@ -228,8 +247,7 @@ export class CwdTable {
           return;
         }
         const found = await this.identify(path);
-        if (check().path !== path || !this.isStill(current, found.id))
-          throw fsError('ENOENT', path);
+        if (check().path !== path || !this.isStill(current, found)) throw fsError('ENOENT', path);
       },
     };
   }
@@ -267,7 +285,7 @@ export class CwdTable {
     if (!held) return;
     const found = await this.identify(held.path).catch(() => undefined);
     if (!found || held.dead || held !== this.location(slot)) return;
-    if (generation === Atomics.load(this.view, slot)) this.isStill(held, found.id);
+    if (generation === Atomics.load(this.view, slot)) this.isStill(held, found);
   }
 
   heldPaths(root: string): string[] {
@@ -470,6 +488,7 @@ export class CwdTable {
       (p, st) => {
         const { dir, detached } = p.meta;
         const slot = this.holdKnown(dir, p.id, detached, detached ? st : undefined);
+        this.rekey(slot, boundKeyOf(st));
         this.inheritParent(slot, p.parent);
         return enter(slot, dir);
       },
@@ -526,7 +545,7 @@ export class CwdTable {
     for (let i = 0; i < DIRECTORY_RETRIES; i++) {
       const path = parent.meta.dir;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
-      const id = await this.idAt(path);
+      const id = (await this.foundAt(path))?.id;
       if (path !== parent.meta.dir) continue;
       if (parent.meta.detached || this.location(slot) !== h) throw fsError('ENOENT', '..');
       if (id !== parent.id) {
@@ -604,11 +623,11 @@ export class CwdTable {
       const gen = Atomics.load(this.view, slot);
       if (!held) return { gen, alive: slot === UNTRACKED };
       if (held.dead) return { gen, alive: false };
-      const id = held.virtual ? undefined : await this.idAt(held.path);
-      const stands = held.virtual ? await this.virtual.stands(held.path) : id !== undefined;
+      const found = held.virtual ? undefined : await this.foundAt(held.path);
+      const stands = held.virtual ? await this.virtual.stands(held.path) : found !== undefined;
       if (this.held.get(slot) !== held) throw fsError('EAGAIN', 'working directory changed');
       if (gen !== Atomics.load(this.view, slot)) continue;
-      if (!stands || (id !== undefined && held.ino !== undefined && !this.isStill(held, id)))
+      if (!stands || (found && held.ino !== undefined && !this.isStill(held, found)))
         throw fsError('ENOENT', held.path);
       held.verified = gen;
       return { gen, alive: true, path: held.path };
@@ -715,7 +734,7 @@ export interface HeldOptions {
   cwdSlot?: number;
   cwdState?: { seen: number; dead: boolean };
   cwdCheck?: () => Promise<CwdAnswer>;
-  cwdRoute?: () => { root: string; id: string } | null;
+  cwdRoute?: () => CwdRoute | null;
   directoryParent?: (
     dir: HeldDirectory,
     search: (st: FsStat) => void,
