@@ -116,15 +116,6 @@ for (const [name, make] of Object.entries(FOLLOWERS)) {
     assert.deepEqual([plain.status, plain.body], [200, 'first']);
   });
 
-  test(`redirect: 'manual' over ${name} hands over the 302 and sends nothing on`, {
-    timeout: 30000,
-  }, async (t) => {
-    const { run, origin, second, target } = await setUp(t);
-    const answer = await run(`${origin}/hop`, 'manual');
-    assert.deepEqual([answer.status, answer.location, answer.redirected], [302, target, false]);
-    assert.deepEqual(second.hits, []);
-  });
-
   test(`redirect: 'follow' over ${name} is the default and follows`, {
     timeout: 30000,
   }, async (t) => {
@@ -139,6 +130,27 @@ for (const [name, make] of Object.entries(FOLLOWERS)) {
     ]);
   });
 }
+
+test("redirect: 'manual' over nodeTransport hands over the 302 and sends nothing on", {
+  timeout: 30000,
+}, async (t) => {
+  const { origin, second, target } = await twoHosts(t, 'host.slicc.internal');
+  const run = await programOn(t, nodeTransport({ hostLoopback: true }));
+  const answer = await run(`${origin}/hop`, 'manual');
+  assert.deepEqual([answer.status, answer.location, answer.redirected], [302, target, false]);
+  assert.deepEqual(second.hits, []);
+});
+
+test("redirect: 'manual' over a transport that takes a policy but follows is ENOTSUP before anything is sent", {
+  timeout: 30000,
+}, async (t) => {
+  const { origin, first, second } = await twoHosts(t, '127.0.0.1');
+  const run = await programOn(t, fetchTransport());
+  const failure = await run(`${origin}/hop`, 'manual');
+  assert.equal(failure.code, 'ENOTSUP');
+  assert.match(failure.cause, /redirect: manual/);
+  assert.deepEqual([first.hits, second.hits], [[], []]);
+});
 
 test("the kernel's own loopback stops at a redirect whatever the transport can do", {
   timeout: 30000,
@@ -202,18 +214,29 @@ test('a transport that hands redirects over takes both without a policy', {
   );
 });
 
-test('a transport that takes a policy gets it, and one that also reports hops stops too', {
+test('a transport that takes a policy gets it for error only', { timeout: 30000 }, async (t) => {
+  const { seen, transport } = recorded({ redirectPolicy: true });
+  const run = await programOn(t, transport);
+  for (const mode of ['error', 'manual', 'follow']) await run('https://first.test/', mode);
+  assert.deepEqual(
+    seen.map((r) => r.redirect),
+    ['error', undefined]
+  );
+});
+
+test('a transport that takes a policy and reports hops gets error, and replays a hop for manual', {
   timeout: 30000,
 }, async (t) => {
-  for (const traits of [{ redirectPolicy: true }, { redirectPolicy: true, redirectHops: true }]) {
-    const { seen, transport } = recorded(traits);
-    const run = await programOn(t, transport);
-    for (const mode of ['error', 'manual', 'follow']) await run('https://first.test/', mode);
-    assert.deepEqual(
-      seen.map((r) => r.redirect),
-      ['error', 'manual', undefined]
-    );
-  }
+  const { seen, transport } = recorded({ redirectPolicy: true, redirectHops: true }, (request) =>
+    request.redirect ? {} : FOLLOWED.redirects
+  );
+  const run = await programOn(t, transport);
+  assert.equal((await run('https://first.test/', 'error')).status, 200);
+  assert.equal((await run('https://first.test/', 'manual')).status, 302);
+  assert.deepEqual(
+    seen.map((r) => r.redirect),
+    ['error', undefined]
+  );
 });
 
 const FOLLOWED = {
@@ -241,32 +264,18 @@ for (const [field, followed] of Object.entries(FOLLOWED)) {
       },
     }));
     const run = await programOn(t, transport);
-    for (const mode of ['error', 'manual']) {
-      const failure = await run('https://first.test/', mode);
-      assert.equal(failure.message, 'fetch failed');
-      assert.equal(failure.code, 'EPROTO');
-    }
-    assert.equal(cancelled, 2);
+    const failure = await run('https://first.test/', 'error');
+    assert.equal(failure.message, 'fetch failed');
+    assert.equal(failure.code, 'EPROTO');
+    assert.equal(cancelled, 1);
   });
 }
 
-test("an opaque redirect is a browser's opaque response for manual, and an error for error", {
-  timeout: 30000,
-}, async (t) => {
+test('an opaque redirect is an error for error', { timeout: 30000 }, async (t) => {
   const { transport } = recorded({ redirectPolicy: true }, () => ({
     status: 0,
-    statusText: '',
     opaqueRedirect: true,
   }));
   const run = await programOn(t, transport);
-  assert.deepEqual(await run('https://first.test/#part', 'manual'), {
-    type: 'opaqueredirect',
-    status: 0,
-    ok: false,
-    redirected: false,
-    url: 'https://first.test/',
-    location: null,
-    body: '',
-  });
   assert.equal((await run('https://first.test/', 'error')).cause, 'unexpected redirect');
 });

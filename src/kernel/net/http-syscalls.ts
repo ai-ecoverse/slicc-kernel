@@ -8,12 +8,10 @@ import {
   FORBIDDEN_HEADER,
   type HeaderList,
   handsRedirects,
-  type RealmRedirectPolicy,
   type RealmTransport,
   type RealmTransportRequest,
   type RealmTransportResponse,
-  takesRedirect,
-  unfollowed,
+  stopsAtRedirects,
 } from './transport.ts';
 import { WS_OPS, WsHandles, type WsSyscall } from './ws-syscalls.ts';
 
@@ -23,7 +21,7 @@ export interface HttpRequestBody {
   headers: HeaderList;
   body?: Uint8Array;
   stream?: boolean;
-  redirect?: RealmRedirectPolicy;
+  redirect?: 'error';
 }
 
 export type HttpSyscall =
@@ -239,27 +237,25 @@ export class HttpHandles {
     return caller;
   }
 
-  private async outside(
-    asked: RealmTransportRequest,
-    redirect: RealmRedirectPolicy = 'follow'
-  ): Promise<RealmTransportResponse> {
+  private async unredirected(asked: RealmTransportRequest): Promise<RealmTransportResponse> {
     const { traits } = this.transport;
-    if (!takesRedirect(traits, redirect)) {
-      throw Object.assign(new Error(`this transport can't take redirect: ${redirect}`), {
+    if (!stopsAtRedirects(traits)) {
+      throw Object.assign(new Error("this transport can't take redirect: error"), {
         code: 'ENOTSUP',
         status: 502,
         detail: 'transport',
       });
     }
-    const asks = traits.redirectPolicy === true && !handsRedirects(traits);
-    if (!unfollowed(redirect) || !(asks || handsRedirects(traits))) return this.send(asked);
-    const response = await this.send(asks ? { ...asked, redirect } : asked);
+    const response = await this.send(
+      handsRedirects(traits) ? asked : { ...asked, redirect: 'error' }
+    );
     if (response.redirected || response.redirects?.length) {
       await response.cancel().catch(() => undefined);
-      throw Object.assign(
-        new Error(`this transport followed a redirect despite redirect: ${redirect}`),
-        { code: 'EPROTO', status: 502, detail: 'transport' }
-      );
+      throw Object.assign(new Error('this transport followed a redirect despite redirect: error'), {
+        code: 'EPROTO',
+        status: 502,
+        detail: 'transport',
+      });
     }
     return response;
   }
@@ -283,7 +279,7 @@ export class HttpHandles {
       };
       const response =
         port === undefined
-          ? await this.outside(request, req.redirect)
+          ? await (req.redirect === 'error' ? this.unredirected(request) : this.send(request))
           : await (this.local as KernelLoopback).fetch(request, port);
       entry.body = response.body[Symbol.asyncIterator]();
       entry.cancel = () => response.cancel();

@@ -3,8 +3,7 @@ import { isKernelLoopbackHost } from '../../kernel/net/loopback-names.ts';
 import {
   type HeaderList,
   type RealmTransportTraits,
-  takesRedirect,
-  unfollowed,
+  stopsAtRedirects,
 } from '../../kernel/net/transport.ts';
 import { JsCallError, type JsKernel } from './js-kernel.ts';
 
@@ -16,7 +15,7 @@ interface Hop {
   headers: [string, string][];
   body: Uint8Array | undefined;
   stream?: ReadableStream<Uint8Array>;
-  redirect?: RequestRedirect;
+  redirect?: 'error';
 }
 
 const CHUNK = 64 * 1024;
@@ -261,31 +260,14 @@ function withMeta(response: Response, url: string, redirected: boolean): Respons
   return response;
 }
 
-function opaqueRedirect(url: string): Response {
-  const response = new Response(null);
-  for (const [name, value] of Object.entries({
-    type: 'opaqueredirect',
-    status: 0,
-    ok: false,
-    url,
-    clone: () => opaqueRedirect(url),
-  }))
-    Object.defineProperty(response, name, { value });
-  return response;
-}
-
 function movedTo(head: HttpHead): string | undefined {
   if (!REDIRECTS.has(head.status)) return undefined;
   return head.headers.find(([name]) => name.toLowerCase() === 'location')?.[1];
 }
 
-function stopped(request: Request, head: HttpHead): Response | undefined {
-  const opaque = head.opaqueRedirect === true;
-  if (request.redirect === 'error' && (opaque || movedTo(head) !== undefined)) {
-    throw failed(new Error('unexpected redirect'));
-  }
-  if (request.redirect !== 'manual' || !opaque) return undefined;
-  return opaqueRedirect(withoutFragment(new URL(request.url)));
+function refusesRedirect(traits: FetchTraits, redirect: RequestRedirect): boolean {
+  if (redirect === 'manual') return !traits.manualRedirects;
+  return redirect === 'error' && !stopsAtRedirects(traits);
 }
 
 function firstHop(
@@ -300,7 +282,7 @@ function firstHop(
     method: request.method,
     headers: inOrder(request.headers, init?.headers),
     body,
-    ...(unfollowed(request.redirect) ? { redirect: request.redirect } : {}),
+    ...(request.redirect === 'error' ? { redirect: 'error' } : {}),
     ...(streamed && request.body ? { stream: request.body } : {}),
   };
 }
@@ -540,16 +522,11 @@ export function fetchOp(kernel: JsKernel) {
 
   const sendOnce = async (request: Request, hop: Hop, known: FetchTraits): Promise<Response> => {
     const head = await send(hop, request.signal);
-    let response: Response | undefined;
-    try {
-      response = stopped(request, head);
-    } catch (err) {
+    if (request.redirect === 'error' && (head.opaqueRedirect || movedTo(head) !== undefined)) {
       await close(head.handle);
-      throw err;
+      throw failed(new Error('unexpected redirect'));
     }
-    if (!response) return respond(head, hop.method, false, known.encodedBodies, request);
-    await close(head.handle);
-    return response;
+    return respond(head, hop.method, head.redirected === true, known.encodedBodies, request);
   };
 
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -560,7 +537,7 @@ export function fetchOp(kernel: JsKernel) {
     if (protocol === 'data:') return dataResponse(request);
     checkUrl(request.url);
     let known = await traitsAt(request.url);
-    if (!takesRedirect(known, request.redirect)) {
+    if (refusesRedirect(known, request.redirect)) {
       throw failed(new JsCallError('ENOTSUP', `redirect: ${request.redirect}`));
     }
     const url = withoutFragment(new URL(request.url));
@@ -570,7 +547,7 @@ export function fetchOp(kernel: JsKernel) {
       return withMeta(plain(413, `request body over ${known.maxRequestBody} bytes`), url, false);
     }
     let hop = firstHop(request, init, url, bytes, streamed);
-    if (unfollowed(request.redirect)) return sendOnce(request, hop, known);
+    if (request.redirect !== 'follow') return sendOnce(request, hop, known);
     for (let hops = 0; ; hops++) {
       const head = await send(hop, signal);
       const location = known.manualRedirects ? movedTo(head) : undefined;

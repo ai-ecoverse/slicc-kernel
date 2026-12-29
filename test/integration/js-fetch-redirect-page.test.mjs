@@ -8,8 +8,7 @@ const chrome = await launch();
 after(() => chrome.close());
 
 const PROGRAM = `const shown = async (r) => ({
-  type: r.type, status: r.status, statusText: r.statusText, ok: r.ok, redirected: r.redirected,
-  url: r.url, headers: [...r.headers], body: await r.text(),
+  status: r.status, redirected: r.redirected, body: await r.text(),
 });
 export default async function main(ctx) {
   const [url, redirect] = ctx.argv.slice(1);
@@ -32,7 +31,7 @@ async function listen(t, answer) {
   return { hits, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
-test("in Chrome, a program's redirect: 'error' and 'manual' stop at the first host as the page's fetch does, and 'follow' goes on", async (t) => {
+test("in Chrome, a program's redirect: 'error' stops at the first host, 'manual' is refused before anything is sent, and 'follow' goes on", async (t) => {
   const second = await listen(t, (_req, res, cors) => res.writeHead(200, cors).end('second'));
   const first = await listen(t, (_req, res, cors) =>
     res.writeHead(302, { ...cors, location: `${second.origin}/final` }).end()
@@ -52,26 +51,13 @@ test("in Chrome, a program's redirect: 'error' and 'manual' stop at the first ho
     assert.equal(status, 0, stderr);
     return JSON.parse(stdout);
   };
-  const native = await kernel.page.evaluate(async (target) => {
-    const r = await fetch(target, { redirect: 'manual' });
-    return {
-      type: r.type,
-      status: r.status,
-      statusText: r.statusText,
-      ok: r.ok,
-      redirected: r.redirected,
-      headers: [...r.headers],
-      body: await r.text(),
-    };
-  }, `${first.origin}/hop`);
-  const { url: shownUrl, ...manual } = await run('manual');
-  assert.equal(manual.type, 'opaqueredirect');
-  assert.deepEqual(manual, native);
-  assert.equal(shownUrl, url);
+  const manual = await run('manual');
+  assert.deepEqual([manual.message, manual.code], ['fetch failed', 'ENOTSUP']);
+  assert.deepEqual(first.hits, []);
   const failure = await run('error');
   assert.deepEqual([failure.name, failure.message], ['TypeError', 'fetch failed']);
   assert.notEqual(failure.code, 'ENOTSUP');
-  assert.equal(first.hits.length, 3);
+  assert.equal(first.hits.length, 1);
   assert.deepEqual(second.hits, []);
   const followed = await run('follow');
   assert.deepEqual([followed.status, followed.redirected, followed.body], [200, true, 'second']);

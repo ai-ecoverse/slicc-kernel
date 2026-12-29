@@ -58,12 +58,8 @@ export function handsRedirects(traits: RealmTransportTraits): boolean {
   const hops = traits.redirectHops as unknown;
   return traits.manualRedirects === true && (hops === undefined || hops === false);
 }
-export function takesRedirect(
-  traits: RealmTransportTraits,
-  redirect: RealmRedirectPolicy
-): boolean {
-  if (traits.redirectPolicy === true || handsRedirects(traits)) return true;
-  return redirect !== 'error' && (redirect === 'follow' || traits.manualRedirects);
+export function stopsAtRedirects(traits: RealmTransportTraits): boolean {
+  return traits.redirectPolicy === true || handsRedirects(traits);
 }
 export interface RealmWebSocketRequest {
   url: string;
