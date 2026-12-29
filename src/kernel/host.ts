@@ -23,6 +23,7 @@ import {
   type BlockedMask,
   callAbort,
   loadBlocked,
+  PENDING_WORDS,
   SAB_DEFAULT_WINDOW_BYTES,
   SAB_HEADER_BYTES,
   SAB_HEADER_I32,
@@ -826,6 +827,8 @@ export function processOptions(
       Atomics.or(header, SAB_I_TIMERS, 1 << which);
       headerNotified(header, SAB_I_TIMERS, 1 << which);
     },
+    takePending: () =>
+      PENDING_WORDS.reduce((all, word) => all | Atomics.exchange(header, word, 0), 0),
     hasPending: () => unblocked(header) !== 0 || Atomics.load(header, SAB_I_TIMERS) !== 0,
     raise: hooks.raise,
     threadKill: hooks.threadKill,

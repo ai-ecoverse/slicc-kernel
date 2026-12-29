@@ -101,7 +101,8 @@ export class SignalGate {
         try {
           for (;;) {
             const result = this.raw.call(req, timeoutMs, label);
-            this.deliver();
+            if (result.ok && req.op === 'proc-spawn' && req.exec && !this.process) this.replaced();
+            else this.deliver();
             if (
               result.ok ||
               result.errno !== 'EINTR' ||
@@ -121,6 +122,10 @@ export class SignalGate {
         }
       },
     };
+  }
+
+  private replaced(): void {
+    for (const word of PENDING_WORDS) Atomics.store(this.header, word, 0);
   }
 
   release(): void {

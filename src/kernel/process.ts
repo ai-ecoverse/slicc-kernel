@@ -165,6 +165,7 @@ import {
   SIG,
   type SigInfo,
   sigbit,
+  signalsIn,
 } from './signals.ts';
 import { KernelSocket, LoopbackNet } from './socket.ts';
 import { socketNames } from './socket-nodes.ts';
@@ -938,6 +939,8 @@ export interface WasmProcessOptions {
 
   pendingBits?: (first?: boolean) => number;
 
+  takePending?: () => number;
+
   blockedBits?: () => number;
 
   dl?: DlState;
@@ -1268,9 +1271,20 @@ export class WasmProcess {
     );
     if (deathSignal !== undefined) this.onDeath(pgid === 0 || session ? -pid : pid, deathSignal);
     if (!exec) return pid;
-    if (this.killed) void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
-    else this.adoptExec(pid);
+    if (this.killed || this.dying || this.exited)
+      void Promise.allSettled([this.options.kill?.(pid, SIG.KILL)]);
+    else {
+      this.adoptExec(pid);
+      this.passPending(pid);
+    }
     return pid;
+  }
+
+  private passPending(pid: number): void {
+    for (const sig of signalsIn(this.options.takePending?.() ?? 0)) {
+      const info = this.takeSigInfo(sig, MAIN_TID) ?? undefined;
+      void Promise.allSettled([this.options.kill?.(pid, sig, info)]);
+    }
   }
 
   spawnFrame(attrs: SpawnAttributes, cwd: string): SpawnFrame {
