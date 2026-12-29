@@ -47,6 +47,7 @@ import { joinName } from '../fs/walk.ts';
 import type { AtRoot, MountedFileExtent } from '../mount/mount-fs.ts';
 import type { MountCall } from '../mount/syscall.ts';
 import { inBinfmtMisc, inProc, ProcTree, procAlias } from '../process/wasi/wasi-procfs.ts';
+import { MAIN_TID } from '../process/wasi/wasi-threads.ts';
 import type { LinkRecord } from '../process/wasi/wasix-linker.ts';
 import { statJson, toErrno } from '../realm/sync-fs-dispatch.ts';
 import type { SourceCheck } from '../realm/sync-fs-token-registry.ts';
@@ -910,7 +911,7 @@ export interface WasmProcessOptions {
 
   umount?: (target: string, flags: number) => Promise<void>;
 
-  onPending?: (sig: number) => void;
+  onPending?: (sig: number, first?: boolean) => void;
 
   onTimer?: (which: number) => void;
 
@@ -932,13 +933,13 @@ export interface WasmProcessOptions {
 
   settling?: () => boolean;
 
-  pendingBits?: () => number;
+  pendingBits?: (first?: boolean) => number;
 
   blockedBits?: () => number;
 
   dl?: DlState;
 
-  raise?: (sig: number, info?: SigInfo) => void;
+  raise?: (sig: number, info?: SigInfo, first?: boolean) => void;
 
   exitNow?: (status: number) => void;
   watches?: WatchSource | undefined;
@@ -1102,20 +1103,25 @@ export class WasmProcess {
 
   private readonly sigInfos = new Map<string, SigInfo>();
 
-  signal(sig: number, info?: SigInfo): SignalOutcome {
-    const pending = ((this.options.pendingBits?.() ?? 0) & sigbit(sig)) !== 0;
-    const outcome = this.signalOutcome(sig, info);
-    if (outcome === 'deliver' && !(pending && this.sigInfos.has(`0:${sig}`))) {
-      this.sigInfos.set(`0:${sig}`, info ?? KERNEL_SIGINFO);
-    }
+  signal(sig: number, info?: SigInfo, first = false): SignalOutcome {
+    const pending = this.isPending(sig, first);
+    const outcome = this.signalOutcome(sig, info, first);
+    if (outcome !== 'deliver') return outcome;
+    const key = `${first ? MAIN_TID : 0}:${sig}`;
+    if (!pending || !this.sigInfos.has(key)) this.sigInfos.set(key, info ?? KERNEL_SIGINFO);
+    if (!first && !this.isPending(sig, true)) this.sigInfos.delete(`${MAIN_TID}:${sig}`);
     return outcome;
+  }
+
+  private isPending(sig: number, first?: boolean): boolean {
+    return ((this.options.pendingBits?.(first) ?? 0) & sigbit(sig)) !== 0;
   }
 
   private async threadKill(tid: number, sig: number): Promise<void> {
     const info = await this.threadSender(sig);
     if ((await this.options.threadAlive?.(tid)) === false) throw new KernelError('ESRCH');
     if (this.options.threadKill?.(tid, sig)) this.sigInfos.set(`${tid}:${sig}`, info);
-    else this.options.raise?.(sig, info);
+    else this.options.raise?.(sig, info, tid === MAIN_TID && !!this.options.blockedBits);
   }
 
   private async threadSender(sig: number): Promise<SigInfo> {
@@ -1147,7 +1153,7 @@ export class WasmProcess {
     return null;
   }
 
-  private signalOutcome(sig: number, info?: SigInfo): SignalOutcome {
+  private signalOutcome(sig: number, info: SigInfo | undefined, first: boolean): SignalOutcome {
     if (this.execChild !== undefined) {
       if (sig === SIG.CONT) this.cont();
       void Promise.resolve(this.options.kill?.(this.execChild, sig, info)).catch(() => undefined);
@@ -1165,17 +1171,15 @@ export class WasmProcess {
     if (sig === SIG.STOP) return this.stop(sig);
     const bit = sigbit(sig);
     if (this.ignores(bit)) return 'ignore';
-    if (((this.options.blockedBits?.() ?? 0) & bit) !== 0 && this.routeBlocked(sig, bit)) {
-      return 'deliver';
-    }
+    if (this.routeBlocked(sig, bit, first)) return 'deliver';
     if (!(this.caught & bit)) {
       const action = defaultAction(sig);
       return action === 'stop' ? this.stop(sig) : action;
     }
-    if (((this.options.pendingBits?.() ?? 0) & bit) !== 0) {
+    if (this.isPending(sig)) {
       if (STUCK_ESCAPES.has(sig) && this.pendingAt.get(sig) === this.calls) return 'terminate';
     } else this.pendingAt.set(sig, this.calls);
-    this.options.onPending?.(sig);
+    this.options.onPending?.(sig, first);
     if (this.options.jobs?.keyboard && KEYBOARD.has(sig) && this.waiting.size === 0)
       this.owed = true;
     const blocked = this.interrupt;
@@ -1184,7 +1188,12 @@ export class WasmProcess {
     return 'deliver';
   }
 
-  private routeBlocked(sig: number, bit: number): boolean {
+  private routeBlocked(sig: number, bit: number, first: boolean): boolean {
+    if (((this.options.blockedBits?.() ?? 0) & bit) === 0) return false;
+    if (first) {
+      this.options.onPending?.(sig, true);
+      return true;
+    }
     const caught = (this.caught & bit) !== 0;
     const awaited = (this.awaited & bit) !== 0;
     const tid = awaited ? undefined : this.options.certainThread?.(sig, caught);

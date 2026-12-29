@@ -1,0 +1,12 @@
+{
+  "name": "sigfirst",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "sigfirst": {
+        "wasm": "bin/sigfirst.wasm"
+      }
+    }
+  }
+}

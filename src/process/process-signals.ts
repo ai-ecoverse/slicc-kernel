@@ -2,12 +2,13 @@ import { SIG, sigbit, signalsIn } from '../kernel/signals.ts';
 import { DEPARTED_PARENT, type SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SyncSabTransport } from '../realm/sync-sab-bridge.ts';
 import {
+  PENDING_WORDS,
   SAB_I_BLOCKED,
   SAB_I_KILLED,
-  SAB_I_SIGNALS,
   SAB_I_TAKES,
   SAB_I_TIMERS,
   takeShared,
+  threadPending,
 } from '../realm/sync-sab-wire.ts';
 
 export interface SignalMasks {
@@ -191,7 +192,7 @@ export class SignalGate {
     if (!own) this.share();
     const header = this.header;
     const pending =
-      (Atomics.load(header, SAB_I_SIGNALS) & ~Atomics.load(header, SAB_I_BLOCKED)) |
+      (threadPending(header) & ~Atomics.load(header, SAB_I_BLOCKED)) |
       Atomics.load(header, SAB_I_TIMERS) |
       Atomics.load(header, SAB_I_KILLED);
     if (pending === 0) return false;
@@ -219,10 +220,12 @@ export class SignalGate {
     }
     const timers = Atomics.exchange(this.header, SAB_I_TIMERS, 0);
     const blocked = Atomics.load(this.header, SAB_I_BLOCKED);
-    const pending =
+    const taken = PENDING_WORDS.map((word) =>
       blocked === 0
-        ? Atomics.exchange(this.header, SAB_I_SIGNALS, 0)
-        : Atomics.and(this.header, SAB_I_SIGNALS, blocked) & ~blocked;
+        ? Atomics.exchange(this.header, word, 0)
+        : Atomics.and(this.header, word, blocked) & ~blocked
+    );
+    const pending = taken.reduce((all, bits) => all | bits, 0);
 
     if (this.depth <= 1) this.lastDelivered = pending | (timers & 1 ? sigbit(SIG.ALRM) : 0);
     if (pending !== 0 || timers !== 0) this.delivered++;
@@ -230,6 +233,6 @@ export class SignalGate {
     for (let which = 0; which < 3; which++) {
       if (timers & (1 << which)) this.hooks.timer?.(which);
     }
-    for (const sig of signalsIn(pending)) this.hooks.raise(sig);
+    for (const bits of taken) for (const sig of signalsIn(bits)) this.hooks.raise(sig);
   }
 }

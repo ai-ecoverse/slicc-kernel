@@ -103,11 +103,11 @@
      src/kernel/thread-table.ts ThreadTable.set a95dc9b6
      src/kernel/thread-table.ts ThreadTable.alive 127eb4d3
      src/kernel/thread-table.ts ThreadTable.started 36439477
-     src/kernel/process.ts WasmProcess.threadKill 71a6d246
+     src/kernel/process.ts WasmProcess.threadKill 1ae4bcf0
      src/kernel/host.ts threadHooks 13cc264c
      src/kernel/host.ts killThread 693f6ddb
      src/process/process-signals.ts SignalGate.release 1a69de18
-     src/process/process-signals.ts SignalGate.deliver 985c70d3
+     src/process/process-signals.ts SignalGate.deliver b9a6d28c
      src/process/wasi/wasi-runtime.ts kernelOf 7dc8b786
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
      src/process/wasi/wasi-runtime.ts runWasiThread 457b5351

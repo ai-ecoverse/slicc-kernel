@@ -65,16 +65,16 @@
    again):
      src/process/wasi/wasi-runtime.ts loopCheck 256e2996
      src/async/jspi.ts breathe 24573fcb
-     src/process/process-signals.ts SignalGate.interrupt e139f778
+     src/process/process-signals.ts SignalGate.interrupt 90e108c3
      src/process/process-signals.ts SignalGate.report e8eaf78e
-     src/process/process-signals.ts SignalGate.deliver 985c70d3
+     src/process/process-signals.ts SignalGate.deliver b9a6d28c
      src/process/process-signals.ts SignalGate.constructor b0c481ac
      src/process/process-signals.ts SignalGate.release 1a69de18
      src/kernel/process.ts WasmProcess.dispose ce4e4207
      src/process/wasi/wasi-signals.ts WasiSignals.restore 913726da
      src/process/process-runtime.ts runWithFlush e7b58feb
      src/process/emscripten/fork.ts EmFork.child d5551ce0
-     src/process/wasi/wasi-sigmask.ts WasiSigmask.set 0e8915cf
+     src/process/wasi/wasi-sigmask.ts WasiSigmask.set 95fa775c
      src/process/wasi/loop-checks.ts Code.open 0e208e26
      src/process/wasi/loop-checks.ts Code.close ccb9d3d6
      src/kernel/host.ts killThread 693f6ddb

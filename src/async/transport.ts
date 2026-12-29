@@ -11,6 +11,7 @@ import {
   SAB_I_AWAITED,
   SAB_I_BLOCKED,
   SAB_I_BLOCKED_HI,
+  SAB_I_FIRST,
   SAB_I_KILLED,
   SAB_I_MEMORY,
   SAB_I_SIGNALS,
@@ -187,6 +188,7 @@ class Mirrors {
   private apply(m: MirrorUpdate): void {
     const { header } = this;
     if (m.signals) Atomics.or(header, SAB_I_SIGNALS, m.signals);
+    if (m.first) Atomics.or(header, SAB_I_FIRST, m.first);
     if (m.timers) Atomics.or(header, SAB_I_TIMERS, m.timers);
     Atomics.store(header, SAB_I_KILLED, m.killed);
     Atomics.store(header, SAB_I_ASYNC, m.async);
@@ -268,6 +270,7 @@ class Mirrors {
       n,
       seen: this.applied,
       signals: Atomics.load(header, SAB_I_SIGNALS),
+      first: Atomics.load(header, SAB_I_FIRST),
       timers: Atomics.load(header, SAB_I_TIMERS),
       blocked: [Atomics.load(header, SAB_I_BLOCKED), Atomics.load(header, SAB_I_BLOCKED_HI)],
       memory: Atomics.load(header, SAB_I_MEMORY),

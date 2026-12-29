@@ -1,6 +1,7 @@
 import { kernelSignalWord, libcSignalWord, SIG, sigbit } from '../../kernel/signals.ts';
 import {
   type BlockedMask,
+  PENDING_WORDS,
   SAB_I_BLOCKED,
   SAB_I_BLOCKED_HI,
   SAB_I_KILLED,
@@ -8,6 +9,7 @@ import {
   SAB_I_STOP,
   storeBlocked,
   takeShared,
+  threadPending,
 } from '../../realm/sync-sab-wire.ts';
 import { E } from './wasi-abi.ts';
 
@@ -77,7 +79,7 @@ export class WasiSigmask {
     storeBlocked(this.header, [now, this.hi]);
     this.published?.();
     this.adopt();
-    if ((Atomics.load(this.header, SAB_I_SIGNALS) & ~now) !== 0) this.deliver();
+    if ((threadPending(this.header) & ~now) !== 0) this.deliver();
     return E.SUCCESS;
   }
 
@@ -99,7 +101,7 @@ export class WasiSigmask {
   private unblocked(): boolean {
     this.adopt();
     const now = Atomics.load(this.header, SAB_I_BLOCKED);
-    return (Atomics.load(this.header, SAB_I_SIGNALS) & ~now) !== 0;
+    return (threadPending(this.header) & ~now) !== 0;
   }
 
   deliverUnblocked(): boolean {
@@ -127,8 +129,8 @@ export class WasiSigmask {
   }
 
   discard(sig: number): void {
-    Atomics.and(this.header, SAB_I_SIGNALS, ~sigbit(sig));
-    if (this.process) Atomics.and(this.process, SAB_I_SIGNALS, ~sigbit(sig));
+    for (const header of this.process ? [this.header, this.process] : [this.header])
+      for (const word of PENDING_WORDS) Atomics.and(header, word, ~sigbit(sig));
   }
 
   sigwait(
@@ -193,13 +195,18 @@ export class WasiSigmask {
   }
 
   private take(set: number): number {
-    for (const header of this.process ? [this.header, this.process] : [this.header]) {
-      const ready = Atomics.load(header, SAB_I_SIGNALS) & set;
-      if (ready === 0) continue;
-      const bit = ready & -ready;
-      if ((Atomics.and(header, SAB_I_SIGNALS, ~bit) & bit) !== 0) return 31 - Math.clz32(bit);
+    for (const word of PENDING_WORDS) {
+      const sig = this.takeFrom(this.header, word, set);
+      if (sig !== 0) return sig;
     }
-    return 0;
+    return this.process ? this.takeFrom(this.process, SAB_I_SIGNALS, set) : 0;
+  }
+
+  private takeFrom(header: Int32Array, word: number, set: number): number {
+    const ready = Atomics.load(header, word) & set;
+    if (ready === 0) return 0;
+    const bit = ready & -ready;
+    return (Atomics.and(header, word, ~bit) & bit) !== 0 ? 31 - Math.clz32(bit) : 0;
   }
 
   private interrupted(): boolean {
@@ -214,7 +221,7 @@ export class WasiSigmask {
   }
 
   pending(): number {
-    const own = Atomics.load(this.header, SAB_I_SIGNALS);
+    const own = threadPending(this.header);
     return libcBits(own | (this.process ? Atomics.load(this.process, SAB_I_SIGNALS) : 0));
   }
 }
