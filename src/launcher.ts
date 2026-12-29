@@ -95,7 +95,7 @@ import type {
   Peers,
   UsersMode,
 } from './fs/types.ts';
-import { fsError, normalizePath, writeNew } from './fs/types.ts';
+import { crossedLink, fsError, normalizePath, writeNew } from './fs/types.ts';
 import {
   DIRECTORY_NAMESPACE,
   type KeptFile,
@@ -313,6 +313,7 @@ import {
   type ApproveHook,
   changedFile,
   requestedText,
+  SECURE_PATH,
   Sudo,
   type SudoCall,
   type SudoCaller,
@@ -573,6 +574,7 @@ interface Planned {
   cwdBinding?: ReturnType<CwdTable['binding']>;
   execBinding?: ReturnType<CwdTable['binding']>;
   defaults?: Record<string, string>;
+  vars?: Record<string, string> | undefined;
   replan?: Replan;
   rights?: Rights | undefined;
   recheck?: ((planned: Planned) => Promise<void>) | undefined;
@@ -1152,15 +1154,46 @@ function plainEnv(words: string[]): boolean {
   return next === '-S' || (!next.startsWith('-') && !next.includes('='));
 }
 
-function shebangCommand(words: string[]): { interp: string | undefined; args: string[] } {
-  if (!plainEnv(words)) {
+interface Shebang {
+  interp: string | undefined;
+  args: string[];
+  searched?: true;
+  real?: true;
+  vars?: Record<string, string>;
+}
+
+interface InterpreterLine {
+  interp: string;
+  called: string;
+  args: string[];
+  vars: Record<string, string> | undefined;
+  elsewhere: string[];
+}
+
+function shebangCommand(words: string[]): Shebang {
+  const through = (real?: true): Shebang => {
     const arg = words.slice(1).join(' ');
-    return { interp: words[0], args: arg ? [arg] : [] };
-  }
+    return { interp: words[0], args: arg ? [arg] : [], ...(real && { real }) };
+  };
+  if (!plainEnv(words)) return through();
   const split = words[1] === '-S';
-  const [interp, ...rest] = words.slice(split ? 2 : 1);
+  const rest = words.slice(split ? 2 : 1);
+  const vars: Record<string, string> = {};
+  while (split && (rest[0]?.indexOf('=') ?? 0) > 0) {
+    const word = rest.shift() as string;
+    const at = word.indexOf('=');
+    if (/["'\\$#]/.test(word)) return through(true);
+    vars[word.slice(0, at)] = word.slice(at + 1);
+  }
+  const interp = rest.shift();
+  if (split && interp?.startsWith('-')) return through(true);
   const arg = rest.join(' ');
-  return { interp, args: split ? rest : arg ? [arg] : [] };
+  return {
+    interp,
+    args: split ? rest : arg ? [arg] : [],
+    ...(interp && !interp.includes('/') && { searched: true as const }),
+    ...(Object.keys(vars).length > 0 && { vars }),
+  };
 }
 
 function interpreter(head: Uint8Array): string {
@@ -2454,8 +2487,75 @@ export class Launcher {
     }
   }
 
+  private async interpreterLine(
+    words: string[],
+    cwd: string,
+    who: Parameters<Launcher['onEnvPath']>[2]
+  ): Promise<InterpreterLine | undefined> {
+    const line = shebangCommand(words);
+    const { interp: called, args } = line;
+    if (!called || (line.real && who.reads)) return undefined;
+    const vars = line.vars ? { ...who.vars, ...line.vars } : who.vars;
+    const interp = line.searched ? await this.onEnvPath(called, cwd, { ...who, vars }) : called;
+    return { interp, called, args, vars, elsewhere: interp === called ? [] : [interp] };
+  }
+
+  private async onEnvPath(
+    name: string,
+    cwd: string,
+    who: {
+      scope: string;
+      reader?: Readonly<Cred> | undefined;
+      reads?: SudoReads | undefined;
+      pid?: number | undefined;
+      folders?: Folders | undefined;
+      env?: Readonly<Record<string, string>> | undefined;
+      vars?: Record<string, string> | undefined;
+    }
+  ): Promise<string> {
+    const { scope, reads } = who;
+    const path = who.vars?.PATH ?? who.env?.PATH ?? '/bin:/usr/bin';
+    let refused = false;
+    for (const dir of path.split(':')) {
+      const file = dir === '' ? `./${name}` : `${dir.replace(/\/+$/, '')}/${name}`;
+      if (overPath(file)) continue;
+      const command = await this.commandAt(file, scope, reads);
+      if (command) return command === (await this.commandAt(name, scope, reads)) ? name : file;
+      const may = await this.mayRun(askedPath(cwd, file), who);
+      if (may) return file;
+      refused ||= may === false;
+    }
+    if (refused && !(await this.commandAt(name, scope, reads))) throw fsError('EACCES', name);
+    return name;
+  }
+
+  private async mayRun(
+    path: string,
+    {
+      reader,
+      reads,
+      pid = 0,
+      folders,
+    }: {
+      reader?: Readonly<Cred> | undefined;
+      reads?: SudoReads | undefined;
+      pid?: number | undefined;
+      folders?: Folders | undefined;
+    }
+  ): Promise<boolean | undefined> {
+    const missing = (err: unknown) => codeOf(err) === 'ENOENT' && !crossedLink(err);
+    if (await this.base.stat(path).then(() => false, missing)) return undefined;
+    const fs = shownFs(reads ? this.sudoFs(reads) : this.fs, folders);
+    const st = await fs.stat(path).catch(() => undefined);
+    if (!st) return undefined;
+    if (!st.isFile || (st.mode & 0o111) === 0) return false;
+    if (!reader || !this.dac?.enforcing) return true;
+    const walked = await access(fs, reader, path, X_OK, { links: this.links.get(pid) });
+    return !walked.missing && walked.denied === undefined;
+  }
+
   private async interpreterTarget(
-    interp: string,
+    { interp, called: name }: InterpreterLine,
     { file, parentHops }: ExecFile,
     cwd: string,
     scope: string,
@@ -2464,7 +2564,7 @@ export class Launcher {
     const own = interp.includes('/')
       ? await reads?.behindOpenLink(askedPath(cwd, interp))
       : undefined;
-    const called = own ?? interp;
+    const called = own ?? name;
     const found = await this.resolve(file, called, cwd, scope, reads, parentHops, own);
     return { found, called };
   }
@@ -2482,6 +2582,8 @@ export class Launcher {
       rootWalk?: ExecRootWalk | undefined;
       relative?: (() => void) | undefined;
       folders?: Folders | undefined;
+      env?: Readonly<Record<string, string>> | undefined;
+      vars?: Record<string, string> | undefined;
     },
     command: Command | undefined,
     depth = 0
@@ -2495,11 +2597,12 @@ export class Launcher {
     const words = await this.interpreterWords(head, script, { ...who, argv: [...argv, file] });
     if (!words) return undefined;
     if (depth > MAX_INTERPRETERS) throw fsError('ELOOP', file);
-    const { interp, args } = shebangCommand(words.words);
+    const line = await this.interpreterLine(words.words, cwd, who);
+    if (!line) return undefined;
+    const { interp, args, vars, elsewhere } = line;
     const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
-    if (!interp) return undefined;
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
-    who.reads?.interpreters.push([script, ...words.words, String(words.kept.length)]);
+    who.reads?.interpreters.push([script, ...words.words, String(words.kept.length), ...elsewhere]);
     const entry = await this.interpreterFile(
       interp,
       cwd,
@@ -2511,7 +2614,7 @@ export class Launcher {
     );
     if (!entry) return undefined;
     const { file: walked, parentHops } = entry;
-    const { found, called } = await this.interpreterTarget(interp, entry, cwd, scope, who.reads);
+    const { found, called } = await this.interpreterTarget(line, entry, cwd, scope, who.reads);
     if (!found) {
       const next = await this.scriptCommand(walked, cwd, scope, who.reads, parentHops);
       if (!next && !walked.includes('/')) return undefined;
@@ -2519,7 +2622,7 @@ export class Launcher {
         walked,
         [called, ...passed],
         cwd,
-        { ...who, argv0: undefined },
+        { ...who, argv0: undefined, vars },
         next,
         depth + 1
       );
@@ -2549,6 +2652,7 @@ export class Launcher {
       sources: [script],
       ...(command?.bin ? { bins: [script] } : {}),
       ...(words.binfmts.length > 0 ? { binfmts: words.binfmts } : {}),
+      vars,
       asked: named,
     };
   }
@@ -2568,7 +2672,9 @@ export class Launcher {
       parentHops,
       rootWalk,
       folders,
+      env = reads?.env,
     }: {
+      env?: Readonly<Record<string, string>> | undefined;
       folders?: Folders | undefined;
       rootWalk?: ExecRootWalk | undefined;
       parentHops?: number;
@@ -2606,7 +2712,7 @@ export class Launcher {
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
     if (!command && !file.startsWith('/')) relative?.();
-    const who = { scope, reader, reads, pid, rootWalk, relative, folders, ...given };
+    const who = { scope, reader, reads, pid, rootWalk, relative, folders, env, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script) await this.stampChain(reads, script, cwd);
     return { planned: script && { ...script, script: true }, ...examined };
@@ -2622,12 +2728,13 @@ export class Launcher {
 
   private async stampChain(reads: SudoReads, plan: Planned, cwd: string): Promise<void> {
     let target: unknown = plan.target;
+    const env = plan.vars ? { ...reads.env, ...plan.vars } : reads.env;
     if (plan.target.env) {
       const fs = this.sudoFs(reads);
       const defaults = await planDefaults(
         plan.target.env,
-        { ...reads.env, HOSTNAME: this.hostname, cwd },
-        reads.env,
+        { ...env, HOSTNAME: this.hostname, cwd },
+        env,
         (path) => fs.exists(path),
         plan.target.unset
       );
@@ -2774,6 +2881,7 @@ export class Launcher {
       reads,
       pid: ppid,
       folders,
+      env: req.env,
     });
     if (!(await this.planShown({ ...req, file }, plan, folders))) throw new SpawnError('ENOENT');
     const rights = await this.mayExec(cred, { ...req, file, pid: ppid, folders }, plan, gen, reads);
@@ -3198,6 +3306,7 @@ export class Launcher {
       pid,
       parentHops,
       rootWalk,
+      env: reads.env ?? { PATH: SECURE_PATH },
     });
     const files = planned && (await this.backingOf(planned, file, cwd));
     rootWalk.check(this.mounts.rootVersion);
@@ -3761,11 +3870,14 @@ export class Launcher {
     req: Omit<StartRequest, 'program' | 'argv0' | 'args'>,
     seen: Record<string, string>
   ): Promise<LoadedProgram> {
-    const env = {
-      ...(asked.defaults ?? expandDefaults(asked.target.env, seen, req.env, asked.target.unset)),
+    const given = { ...req.env, ...asked.vars };
+    const env: Record<string, string> = {
+      ...(asked.defaults ??
+        expandDefaults(asked.target.env, { ...seen, ...asked.vars }, given, asked.target.unset)),
       ...req.env,
     };
     for (const key of asked.target.unset ?? []) delete env[key];
+    Object.assign(env, asked.vars);
     delete env[TICKET_ENV];
     const own = env.HOSTNAME;
     if (asked.target.abi === 'wasi') env.HOSTNAME = this.hostname;
@@ -6540,7 +6652,8 @@ export class Launcher {
     tags?: readonly string[],
     base?: number,
     missing: CwdMissing = 'create',
-    folders?: Folders
+    folders?: Folders,
+    envIn: (cwd: string) => Record<string, string> = () => ({})
   ) {
     const tag = tags?.[0];
     if (!this.swaps.active) this.resetCatalogs();
@@ -6593,6 +6706,7 @@ export class Launcher {
         parentHops,
         rootWalk,
         folders,
+        env: envIn(cwd),
       });
       if (!(await this.planShown({ file, cwd }, found, folders))) return undefined;
       const who = { file, cwd, pid: 0, tag, folders };
@@ -6617,7 +6731,8 @@ export class Launcher {
       tags,
       tagged.tagBase,
       missing,
-      tagged.withheld?.folders
+      tagged.withheld?.folders,
+      (at) => this.environment(at, options.env, account, options.session)
     );
     if (tooLong) throw new SpawnError('ENAMETOOLONG');
     if (!planned) throw new Error(`${file}: command not found`);
@@ -6682,7 +6797,8 @@ export class Launcher {
       tags,
       tagged.tagBase,
       missing,
-      tagged.withheld?.folders
+      tagged.withheld?.folders,
+      (at) => this.environment(at, options.env, account, options.session, options.login)
     );
     const env = this.environment(cwd, options.env, account, options.session, options.login);
     const out: Uint8Array[] = [];

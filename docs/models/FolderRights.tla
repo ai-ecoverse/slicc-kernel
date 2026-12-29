@@ -93,7 +93,9 @@
               if some of them are gone (FixWhole, sentWhole), if somebody has made something at N
               (FixInside, untouched) or if there is something at O (FixTaken): then N stays as it is, for
               good. A start that is refused leaves the rows at O, though nothing is there (FixWaits). So
-              does one with other tabs. An older kernel's start (saved = "older") removes them or some of them.
+              does one with other tabs, and no tab that looks at N finishes it, as one does for a file
+              (takeOver, FileRights): sent names no tab. An older kernel's start (saved = "older") removes
+              O's rows or some of them.
    Returned: if none of that has come between, the folder is as before or renamed, once no row has sent.
    Chosen: no start undoes the mode or owner that root gave it.
 
@@ -146,12 +148,12 @@
      src/fs/opfs.ts OpfsFs.replayIntent a8996dec
      src/fs/opfs.ts OpfsFs.placeFor 6cd157fe
      src/fs/opfs.ts OpfsFs.rowsFirst cc00d673
-     src/fs/opfs.ts OpfsFs.moveTo a47e8043
+     src/fs/opfs.ts OpfsFs.moveTo 1663f574
      src/fs/opfs.ts OpfsFs.handRights f0089700
      src/fs/opfs.ts OpfsFs.handFolder 9c315771
      src/fs/opfs.ts OpfsFs.moveBack b14c82b6
      src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
-     src/fs/opfs.ts OpfsFs.finishArrival b28d758c
+     src/fs/opfs.ts OpfsFs.finishArrival da74da77
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
      src/fs/opfs.ts OpfsFs.giveRights fb1edcc1

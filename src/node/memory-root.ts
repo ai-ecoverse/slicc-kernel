@@ -36,6 +36,13 @@ const isParams = (data: unknown): data is WriteParams =>
   ['write', 'seek', 'truncate'].includes((data as { type?: unknown } | null)?.type as string) &&
   !(data instanceof Blob);
 
+let hole: Blob | undefined;
+
+function zeros(length: number): Blob {
+  hole ??= new Blob([new Uint8Array(CHUNK)]);
+  return length === CHUNK ? hole : hole.slice(0, length);
+}
+
 class Chunks {
   blobs: Blob[];
   size: number;
@@ -46,9 +53,9 @@ class Chunks {
   }
 
   private pad(index: number, length: number): void {
-    const blob = this.blobs[index] ?? new Blob([]);
-    if (blob.size < length)
-      this.blobs[index] = new Blob([blob, new Uint8Array(length - blob.size)]);
+    const blob = this.blobs[index];
+    if (!blob) this.blobs[index] = zeros(length);
+    else if (blob.size < length) this.blobs[index] = new Blob([blob, zeros(length - blob.size)]);
   }
 
   private grow(end: number): void {

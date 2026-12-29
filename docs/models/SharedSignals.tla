@@ -52,7 +52,7 @@
    Code (compared with this model; `npm run models -- --stamp SharedSignals` after comparing
    again):
      src/kernel/process.ts WasmProcess.routeBlocked e0efd911
-     src/kernel/process.ts WasmProcess.signalOutcome 24fc86ab
+     src/kernel/process.ts WasmProcess.signalOutcome e8360fee
      src/kernel/process.ts WasmProcess.threadKill 1ae4bcf0
      src/kernel/host.ts notifiers 4d9c5c08
      src/kernel/host.ts takes 6b60cdf0

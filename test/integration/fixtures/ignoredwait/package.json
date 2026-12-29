@@ -1,0 +1,12 @@
+{
+  "name": "ignoredwait",
+  "private": true,
+  "slicc": {
+    "abi": "wasi",
+    "commands": {
+      "ignoredwait": {
+        "wasm": "bin/ignoredwait.wasm"
+      }
+    }
+  }
+}

@@ -133,7 +133,7 @@
    does Boots with three tabs, two of them joining (1.7 M states, 3.2 GB).
 
    Code (compared with this model; `npm run models -- --stamp RemoteWatch` after comparing again):
-     src/fs/remote.ts RemoteWatch.constructor 77c47c07
+     src/fs/remote.ts RemoteWatch.constructor e64e223a
      src/fs/remote.ts RemoteWatch.post 4ece7309
      src/fs/remote.ts RemoteWatch.send 1d4426ff
      src/fs/remote.ts RemoteWatch.join 563a8bc9
