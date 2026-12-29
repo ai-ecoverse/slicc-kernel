@@ -6,12 +6,13 @@ const fail = (name) => {
 const never = () => new Promise(() => {});
 const parentOf = (path) => path.slice(0, path.lastIndexOf('/'));
 const baseOf = (path) => path.slice(path.lastIndexOf('/') + 1);
+const NODE_TRIALS = '/.slicc-room-';
 const DEAD = Symbol('the tab has ended');
 
 export function webkitDisk(shared = sharedLocks()) {
   const nodes = new Map([['', { kind: 'directory' }]]);
   const open = new Map();
-  const counts = { createWritable: 0 };
+  const streams = [];
   let clock = Date.now();
 
   const has = (path, kind) => nodes.get(path)?.kind === kind;
@@ -148,7 +149,7 @@ export function webkitDisk(shared = sharedLocks()) {
       createSyncAccessHandle: () =>
         call('createSyncAccessHandle', made.path(), () => access(made.path())),
       createWritable: async () => {
-        counts.createWritable++;
+        streams.push(made.path());
         throw new Error('createWritable() leaves a copy on the disk');
       },
     });
@@ -209,7 +210,7 @@ export function webkitDisk(shared = sharedLocks()) {
   }
 
   return {
-    counts,
+    streams: () => streams.filter((path) => !path.startsWith(NODE_TRIALS)),
     tab,
     names: (dir = '') => under(dir).filter((at) => has(at, 'file')),
     text: (path) => {

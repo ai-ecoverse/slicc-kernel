@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { createNodeKernel } from '../../dist/node.js';
 import { setTestRootChannel } from '../../dist/testing.js';
@@ -53,7 +57,7 @@ test('every kind of write on the root leaves nothing behind, and no stream is op
   assert.equal(text(await fs.readFileBuffer('/d/copy')), LARGE);
   assert.deepEqual(disk.names('/d'), ['/d/copy', '/d/new'].sort());
   assert.deepEqual(disk.names(HIDDEN), []);
-  assert.equal(disk.counts.createWritable, 0);
+  assert.deepEqual(disk.streams(), []);
   assert.equal(await fs.holdWrite('/d/new'), undefined);
   assert.ok(tab.state.names.includes('move'));
 });
@@ -202,7 +206,7 @@ test('a folder whose files have to be copied by a rename is there whole, and no 
   assert.equal(disk.text('/new/large'), LARGE);
   assert.deepEqual(disk.names('/old'), []);
   assert.deepEqual(disk.names(HIDDEN), []);
-  assert.equal(disk.counts.createWritable, 0);
+  assert.deepEqual(disk.streams(), []);
 });
 
 test('a root that no other tab can share takes the same turns', async () => {
@@ -276,10 +280,9 @@ test('the next start removes what an ended tab left, and never what a living one
   await kernel.terminate();
 });
 
-async function createKernelOn(disk, options = {}) {
+async function createKernelOn(disk, options = {}, tab = disk.tab()) {
   globalThis.FileSystemSyncAccessHandle = class {};
   setTestRootChannel(`slicc-kernel-dirs:webkit-${crypto.randomUUID()}`);
-  const tab = disk.tab();
   try {
     return await createNodeKernel({ root: tab.root, ranged: true, ...options });
   } finally {
@@ -353,5 +356,46 @@ for (const [host, options] of HOSTS)
       assert.equal(disk.text('/tmp/copy'), 'from');
     }
     assert.deepEqual(disk.names(HIDDEN), []);
-    assert.equal(disk.counts.createWritable, 0);
+    assert.deepEqual(disk.streams(), []);
   });
+
+const FILES = 300;
+
+async function packed() {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-webkit-'));
+  await mkdir(join(dir, 'package'));
+  await writeFile(join(dir, 'package/package.json'), '{"name":"many","version":"1.0.0"}');
+  for (let i = 0; i < FILES; i++) await writeFile(join(dir, `package/f${i}.js`), `// ${i}\n`);
+  execFileSync('tar', ['czf', join(dir, 'm.tgz'), '-C', dir, 'package']);
+  const bytes = await readFile(join(dir, 'm.tgz'));
+  await rm(dir, { recursive: true, force: true });
+  return bytes;
+}
+
+test(
+  'pnpm installs a package without a stream, and does not move each file into place',
+  TIMEOUT,
+  async () => {
+    const disk = webkitDisk();
+    const tab = disk.tab();
+    const kernel = await createKernelOn(disk, {}, tab);
+    running.push(kernel);
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-tls-engine', 'wasi-pnpm'])
+      await install(kernel, name);
+    await kernel.writeFile('/srv/m.tgz', await packed());
+    tab.state.names.length = 0;
+    const add =
+      'mkdir -p /home/a && cd /home/a && echo {} > package.json && pnpm add file:/srv/m.tgz';
+    const r = await kernel.run(['bash', '-c', add], { cwd: '/' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const count = (step) => tab.state.names.filter((name) => name === step).length;
+    const found = await kernel.run(['bash', '-c', 'cat node_modules/many/f*.js | wc -l'], {
+      cwd: '/home/a',
+    });
+    assert.equal(found.stdout.trim(), String(FILES));
+    assert.deepEqual(disk.names(HIDDEN), []);
+    assert.deepEqual(disk.streams(), []);
+    const steps = { makes: count('make'), writes: count('write'), moves: count('move') };
+    assert.ok(steps.moves < FILES / 3, JSON.stringify(steps));
+  }
+);

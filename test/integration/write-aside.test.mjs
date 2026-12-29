@@ -50,7 +50,7 @@ for (const [what, old, text, aside] of CASES) {
     assert.deepEqual(disk.names(), ['/d/f']);
     assert.equal(tab.state.names.includes('move'), aside);
     assert.equal(tab.state.names.filter((name) => name === 'write').length, text ? 1 : 0);
-    assert.equal(disk.counts.createWritable, 0);
+    assert.deepEqual(disk.streams(), []);
   });
 
   test(`${what}: a tab that ends at any step leaves the old file or the new one (#3093)`, async () => {
