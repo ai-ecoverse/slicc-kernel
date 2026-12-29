@@ -1,3 +1,3 @@
 import { hunt } from './hunt.mjs';
 
-hunt('users-remove, 3 at a time, 8', { side: 3 });
+hunt('8: two CPUs', { side: 2, pick: true, cpus: '0,1' });

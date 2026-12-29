@@ -1,3 +1,3 @@
 import { hunt } from './hunt.mjs';
 
-hunt('users-remove, 1 at a time, 3', { side: 1 });
+hunt('3: as in CI, with load', { side: 2, pick: true, load: 1 });
