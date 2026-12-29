@@ -60,7 +60,7 @@ const CHANGES = {
   getFile: () => false,
 };
 
-export async function watchedDisk(options) {
+export async function watchedDisk({ order = (names) => names, ...options } = {}) {
   const disk = diskFolder(options);
   const file = Object.getPrototypeOf(await disk.handle.getFileHandle('probe', { create: true }));
   await disk.handle.removeEntry('probe');
@@ -73,7 +73,8 @@ export async function watchedDisk(options) {
     if (op === 'values')
       proto[op] = async function* () {
         await step(op, this.path, false);
-        yield* own.call(this);
+        const children = new Map((await Array.fromAsync(own.call(this))).map((c) => [c.name, c]));
+        for (const name of order([...children.keys()])) yield children.get(name);
       };
     else
       proto[op] = async function (...args) {
@@ -161,10 +162,29 @@ export function tab(disk, tabs, store) {
 }
 
 const TREE = { '/1': 'one', '/sub/2': 'two' };
+const WIDE = { ...TREE, '/3': 'three', '/4': 'four' };
+
+export const ORDERS = {
+  'as they were made': () => (names) => names,
+  'in reverse': () => (names) => names.toReversed(),
+  'in mixed order': () => (names) => [
+    ...names.slice(1, 2),
+    ...names.slice(2).reverse(),
+    ...names.slice(0, 1),
+  ],
+  'in another order every time': () => {
+    let listings = 0;
+    return (names) => {
+      const from = ++listings % names.length;
+      const turned = [...names.slice(from), ...names.slice(0, from)];
+      return listings % 2 ? turned : turned.reverse();
+    };
+  },
+};
 
 export const SHAPES = {
-  'a folder': { from: '/a', to: '/b', files: TREE },
-  'a folder onto an empty one': { from: '/a', to: '/b', files: TREE, onto: {} },
+  'a folder': { from: '/a', to: '/b', files: TREE, wide: WIDE },
+  'a folder onto an empty one': { from: '/a', to: '/b', files: TREE, wide: WIDE, onto: {} },
   'a file without a native move': { from: '/a', to: '/b', files: { '': 'one' } },
   'a file over another one, without a native move': {
     from: '/a',
@@ -172,11 +192,17 @@ export const SHAPES = {
     files: { '': 'one' },
     onto: 'other',
   },
-  'the case of a folder': { from: '/Topic', to: '/topic', files: TREE, few: { '/1': 'one' } },
+  'the case of a folder': {
+    from: '/Topic',
+    to: '/topic',
+    files: TREE,
+    wide: WIDE,
+    few: { '/1': 'one' },
+  },
 };
 
-export async function prepared({ from, to, files, onto }) {
-  const disk = await watchedDisk({ moves: false });
+export async function prepared({ from, to, files, onto }, order = 'as they were made') {
+  const disk = await watchedDisk({ moves: false, order: ORDERS[order]() });
   const store = memoryStore();
   const tabs = lockTabs();
   const { fs, close } = tab(disk, tabs, store);

@@ -9,6 +9,7 @@ import {
   MINE,
   memoryStore,
   mountedAgain,
+  ORDERS,
   prepared,
   renameCut,
   SHAPES,
@@ -29,51 +30,45 @@ function silent(t) {
 }
 
 for (const [what, shape] of Object.entries(SHAPES)) {
-  test(
-    `a rename of ${what} in a picked folder that is cut off at any step is finished or undone when the folder is mounted again, also when that is cut off too (#3007)`,
-    TIMEOUT,
-    async (t) => {
-      const said = silent(t);
-      const whole = await prepared(shape);
-      const before = whole.disk.tree();
-      assert.equal(await renameCut(whole, Infinity), 'done');
-      const after = whole.disk.tree();
-      assert.deepEqual(await whole.store.list(), []);
-      const ends = { undone: 0, finished: 0 };
-      let cut = 0;
-      for (let done = false; !done; cut++) {
-        for (let twice = 0; ; twice++) {
-          const it = await prepared(shape);
-          done = (await renameCut(it, cut)) === 'done';
-          if (done) break;
-          const stop = cutAt(it.disk, it.store, twice);
-          const second = tab(it.disk, it.tabs, stop.store);
-          const how = await Promise.race([
-            second.fs.getattr(it.to).then(
-              () => 'over',
-              () => 'over'
-            ),
-            stop.over,
-          ]);
-          it.disk.step = undefined;
-          second.close();
-          const { left } = await mountedAgain(it);
-          const tree = it.disk.tree();
-          const end = JSON.stringify(tree) === JSON.stringify(before) ? 'undone' : 'finished';
-          assert.deepEqual(tree, end === 'undone' ? before : after, `cut at ${cut}, then ${twice}`);
-          assert.deepEqual(
-            [left(), await it.store.list()],
-            [[], []],
-            `cut at ${cut}, then ${twice}`
-          );
-          ends[end]++;
-          if (how === 'over') break;
+  for (const order of shape.wide ? Object.keys(ORDERS) : ['as they were made'])
+    test(
+      `a rename of ${what} in a picked folder that is cut off at any step is finished or undone when the folder is mounted again, also when that is cut off too, with the files listed ${order} (#3007)`,
+      TIMEOUT,
+      async (t) => {
+        const said = silent(t);
+        const wide = { ...shape, files: shape.wide ?? shape.files };
+        const whole = await prepared(wide, order);
+        const before = whole.disk.tree();
+        assert.equal(await renameCut(whole, Infinity), 'done');
+        const after = whole.disk.tree();
+        assert.deepEqual(await whole.store.list(), []);
+        const ends = { undone: 0, finished: 0 };
+        let cut = 0;
+        for (let done = false; !done; cut++) {
+          for (let twice = 0; ; twice++) {
+            const it = await prepared(wide, order);
+            done = (await renameCut(it, cut)) === 'done';
+            if (done) break;
+            const stop = cutAt(it.disk, it.store, twice);
+            const second = tab(it.disk, it.tabs, stop.store);
+            const over = () => 'over';
+            const how = await Promise.race([second.fs.getattr(it.to).then(over, over), stop.over]);
+            it.disk.step = undefined;
+            second.close();
+            const { left } = await mountedAgain(it);
+            const tree = it.disk.tree();
+            const end = JSON.stringify(tree) === JSON.stringify(before) ? 'undone' : 'finished';
+            const at = `cut at ${cut}, then ${twice}`;
+            assert.deepEqual(tree, end === 'undone' ? before : after, at);
+            assert.deepEqual([left(), await it.store.list()], [[], []], at);
+            ends[end]++;
+            if (how === 'over') break;
+          }
         }
+        assert.ok(cut > 4 && ends.undone > 0 && ends.finished > 0, JSON.stringify({ cut, ends }));
+        assert.deepEqual(said, []);
       }
-      assert.ok(cut > 4 && ends.undone > 0 && ends.finished > 0, JSON.stringify({ cut, ends }));
-      assert.deepEqual(said, []);
-    }
-  );
+    );
 
   test(
     `whatever somebody else changes while a cut-off rename of ${what} is finished or undone, no file and no change is lost (#3007)`,
@@ -83,11 +78,11 @@ for (const [what, shape] of Object.entries(SHAPES)) {
       const seen = { runs: 0, left: 0, tooLate: 0 };
       const small = { ...shape, files: shape.few ?? shape.files };
       for (let cut = 0; ; cut++) {
-        const probe = await prepared(small);
+        const probe = await prepared(small, 'in another order every time');
         if ((await renameCut(probe, cut)) === 'done') break;
         for (const change of changesOf(probe))
           for (let at = 0, steps = 0; at <= steps; at++) {
-            const it = await prepared(small);
+            const it = await prepared(small, 'in another order every time');
             await renameCut(it, cut);
             const { needed, found, tooLate, left, records, ...more } = await changedMeanwhile(
               it,

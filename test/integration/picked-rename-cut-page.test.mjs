@@ -11,7 +11,7 @@ after(() => chrome.close());
 
 const FILES = { '1.md': 'one', '2.md': 'two', '3.md': 'three' };
 const TARGET = '/mnt/kb';
-const worker = (step, name) => `/cut-rename-worker.js?step=${step}&name=${name}`;
+const stopAfterOne = (step) => `/cut-rename-worker.js?step=${step}&after=1`;
 
 const folder = (page, name) =>
   page.evaluate(async (dir) => {
@@ -43,14 +43,28 @@ async function renaming(t, held, until) {
   return { page, source };
 }
 
-const copying = async () =>
-  (await window.opfs.exists('picked/b/2.md')) && (await window.opfs.read('picked/b/2.md')) === '';
+const copying = async () => {
+  if (!(await window.opfs.exists('picked/b'))) return false;
+  const names = await window.opfs.list('picked/b');
+  const texts = await Promise.all(names.map((name) => window.opfs.read(`picked/b/${name}`)));
+  return names.length === 2 && texts.filter((text) => text === '').length === 1;
+};
 const removing = async () =>
-  (await window.opfs.exists('picked/b/3.md')) && !(await window.opfs.exists('picked/a/1.md'));
+  (await window.opfs.exists('picked/b')) &&
+  (await window.opfs.list('picked/b')).length === 3 &&
+  (await window.opfs.list('picked/a')).length === 2;
+
+async function half(page) {
+  const copy = await folder(page, 'b');
+  const [empty] = Object.keys(copy).filter((name) => copy[name] === '');
+  const [whole] = Object.keys(copy).filter((name) => copy[name] !== '');
+  assert.deepEqual(copy, { [empty]: '', [whole]: FILES[whole] });
+  return { empty, whole };
+}
 
 for (const [when, held, until, gone, whole] of [
-  ['while it copies is undone', worker('write', '2.md'), copying, 'b', 'a'],
-  ['while it removes the old folder is finished', worker('remove', '2.md'), removing, 'a', 'b'],
+  ['while it copies is undone', stopAfterOne('write'), copying, 'b', 'a'],
+  ['while it removes the old folder is finished', stopAfterOne('remove'), removing, 'a', 'b'],
 ])
   test(`Chrome: a folder rename in a picked folder that a reload cuts off ${when} when the folder is mounted again (#3007)`, async (t) => {
     const { page, source } = await renaming(t, held, until);
@@ -70,15 +84,16 @@ for (const [when, held, until, gone, whole] of [
   });
 
 test('Chrome: a cut-off folder rename whose copy somebody changed leaves both folders, and kernel.mounts() names them (#3007)', async (t) => {
-  const { page, source } = await renaming(t, worker('write', '2.md'), copying);
+  const { page, source } = await renaming(t, stopAfterOne('write'), copying);
   await page.reload();
   await page.until(() => typeof window.boot === 'function');
-  await page.evaluate(() => window.opfs.write('picked/b/1.md', 'changed'));
+  const { empty, whole } = await half(page);
+  await page.evaluate((name) => window.opfs.write(`picked/b/${name}`, 'changed'), whole);
   await page.evaluate(() => window.boot());
   await mount(page, source);
-  assert.equal((await bash(page, `cat ${TARGET}/b/1.md`)).stdout, 'changed');
+  assert.equal((await bash(page, `cat ${TARGET}/b/${whole}`)).stdout, 'changed');
   assert.deepEqual(await folder(page, 'a'), FILES);
-  assert.deepEqual(await folder(page, 'b'), { '1.md': 'changed', '2.md': '' });
+  assert.deepEqual(await folder(page, 'b'), { [whole]: 'changed', [empty]: '' });
   const mounts = await page.evaluate(() => window.kernel.mounts());
   assert.deepEqual(mounts.find(({ target }) => target === TARGET).leftRenames, [
     { from: `${TARGET}/a`, to: `${TARGET}/b`, left: [`${TARGET}/a`, `${TARGET}/b`] },
@@ -86,7 +101,7 @@ test('Chrome: a cut-off folder rename whose copy somebody changed leaves both fo
 });
 
 test('Chrome: a second tab leaves a folder rename alone that another tab still does, and undoes it once that tab is gone (#3007)', async (t) => {
-  const { page } = await renaming(t, worker('write', '2.md'), copying);
+  const { page } = await renaming(t, stopAfterOne('write'), copying);
   const other = await page.tab();
   await other.goto('/');
   await other.until(() => typeof window.boot === 'function');
@@ -95,7 +110,7 @@ test('Chrome: a second tab leaves a folder rename alone that another tab still d
   await other.evaluate(() => window.insertPending(0));
   const busy = await bash(other, `cat ${TARGET}/a/1.md`);
   assert.match(busy.stderr, /Device or resource busy|Resource busy/);
-  assert.deepEqual(await folder(other, 'b'), { '1.md': 'one', '2.md': '' });
+  await half(other);
   await page.close();
   await other.until(async () => !(await window.opfs.exists('picked/b')));
   assert.equal((await bash(other, `cat ${TARGET}/a/*`)).stdout, 'onetwothree');

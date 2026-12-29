@@ -86,10 +86,11 @@
    after its page is gone (ontofile); and the swap file a crash of the whole browser leaves in the
    new folder: it has no source, so both folders stay.
 
-   Bounds: two files, one rename, MaxCrashes stops, MaxEdits edits, TwoTabs a second tab that
-   mounts the folder at any time. The largest here is PickedRenameCaseTabs (1.6 M states, 8 s).
-   PickedRenameTabs with 3 and 2 holds too (4.3 M states, 21 s), and PickedRenameCase with 4 and 2
-   (7.2 M states, 35 s): run those by hand after changing the model.
+   Bounds: two files, which every pass over a folder takes in any order (at holds those still to do),
+   one rename, MaxCrashes stops, MaxEdits edits, TwoTabs a second tab that mounts the folder at any
+   time. The largest here is PickedRenameCase (4.7 M states, 18 s). PickedRenameCaseTabs with 2 and 1
+   holds too (20 M states, 111 s), and PickedRenameTabs with 3 and 2 (27 M states, 143 s): run those
+   by hand after changing the model.
 
    Code (compared with this model; `npm run models -- --stamp PickedRename` after comparing again):
      src/fs/opfs.ts OpfsFs.recordedCopy 4886272e
@@ -110,7 +111,7 @@
      src/mount/picked-rename.ts cleared cd2e0f7b
      src/mount/picked-rename.ts remove e61c19fd
 *)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals, Sequences
 
 CONSTANTS Shape, TwoTabs, MaxCrashes, MaxEdits, Window,
           FixFirst, FixPhase, FixSame, FixStamp, FixCounterpart, FixClobber, FixSecond,
@@ -121,6 +122,7 @@ Folder == Shape \in {"folder", "ontofolder", "case"}
 Onto == Shape \in {"ontofolder", "ontofile"}
 N == IF Folder THEN 2 ELSE 1
 Files == 1..N
+Orders == IF N = 1 THEN {<<1>>} ELSE {<<1, 2>>, <<2, 1>>}
 Places == IF Shape = "case" THEN {"a", "t"} ELSE {"a", "b"}
 Legs == IF Shape = "case" THEN 2 ELSE 1
 Src(l) == IF l = 1 THEN "a" ELSE "t"
@@ -160,7 +162,7 @@ Init == /\ dir = [q \in Places |-> q = "a" \/ ~Folder \/ Shape = "ontofolder"]
         /\ pc = [p \in Tabs |-> IF p = "one" THEN "start" ELSE IF TwoTabs THEN "off" ELSE "idle"]
         /\ role = [p \in Tabs |-> IF p = "one" THEN "live" ELSE "recover"]
         /\ leg = [p \in Tabs |-> 1]
-        /\ at = [p \in Tabs |-> 1]
+        /\ at = [p \in Tabs |-> <<>>]
         /\ man = [p \in Tabs |-> NoStamps]
         /\ seen = [p \in Tabs |-> [f \in Files |-> <<0, 0>>]]
         /\ held = [p \in Tabs |-> None]
@@ -174,8 +176,8 @@ Init == /\ dir = [q \in Places |-> q = "a" \/ ~Folder \/ Shape = "ontofolder"]
 
 S(p) == Src(leg[p])
 D(p) == Dst(leg[p])
-From(p) == disk[S(p)][at[p]]
-To(p) == disk[D(p)][at[p]]
+From(p) == disk[S(p)][Head(at[p])]
+To(p) == disk[D(p)][Head(at[p])]
 Other(q) == CHOOSE o \in Places : o # q
 Bare(q) == \A f \in Files : ~There(disk[q][f])
 Busy(q, f) == FileLocks /\ \E l \in late : l.q = q /\ l.f = f
@@ -186,8 +188,8 @@ Loses(q, f) == LET c == disk[q][f]
                   /\ ~There(o) \/ o.v = Empty \/ c.v \notin o.on
 
 Goto(p, where) == pc' = [pc EXCEPT ![p] = where]
-Step(p) == at' = [at EXCEPT ![p] = @ + 1]
-First(p) == at' = [at EXCEPT ![p] = 1]
+Step(p) == at' = [at EXCEPT ![p] = Tail(@)]
+First(p) == \E order \in Orders : at' = [at EXCEPT ![p] = order]
 Unlock(p) == lock' = IF lock = p THEN "free" ELSE lock
 
 Take(p) == /\ pc[p] = "start"
@@ -213,14 +215,15 @@ MakeDir(p) == /\ pc[p] = "mkdir"
               /\ UNCHANGED <<disk, clock, late, rec, lock, role, leg, seen, held, read,
                              seenOutside, lost, left, result>>
 
-Create(p) == /\ pc[p] = "copy" /\ at[p] \in Files
+Create(p) == /\ pc[p] = "copy" /\ at[p] # <<>>
              /\ IF ~There(From(p))
                   THEN /\ Step(p)
                        /\ UNCHANGED <<pc, disk, clock, man, held>>
-                  ELSE /\ man' = [man EXCEPT ![p][at[p]] = From(p).s]
+                  ELSE /\ man' = [man EXCEPT ![p][Head(at[p])] = From(p).s]
                        /\ held' = [held EXCEPT ![p] = From(p)]
                        /\ IF There(To(p)) THEN UNCHANGED <<disk, clock>>
-                            ELSE /\ disk' = [disk EXCEPT ![D(p)][at[p]] = File(Empty, clock, {})]
+                            ELSE /\ disk' = [disk EXCEPT ![D(p)][Head(at[p])] =
+                                                File(Empty, clock, {})]
                                  /\ clock' = clock + 1
                        /\ Goto(p, "close")
                        /\ UNCHANGED at
@@ -230,7 +233,7 @@ Create(p) == /\ pc[p] = "copy" /\ at[p] \in Files
 Free(p) == role[p] = "live" \/ ~FixClobber \/ (There(To(p)) /\ To(p).v = Empty)
 
 Write(p) == /\ lost' = (lost \/ To(p).v >= FirstEdit)
-            /\ disk' = [disk EXCEPT ![D(p)][at[p]] = File(held[p].v, clock, held[p].on)]
+            /\ disk' = [disk EXCEPT ![D(p)][Head(at[p])] = File(held[p].v, clock, held[p].on)]
             /\ clock' = clock + 1
             /\ Step(p)
             /\ Goto(p, "copy")
@@ -246,23 +249,23 @@ Close(p) == /\ pc[p] \in {"close", "write"}
             /\ UNCHANGED <<dir, spelling, late, rec, lock, role, leg, man, seen, held, read, kept,
                            seenOutside, left, result>>
 
-Copied(p) == /\ pc[p] = "copy" /\ at[p] = N + 1
+Copied(p) == /\ pc[p] = "copy" /\ at[p] = <<>>
              /\ rec' = IF FixPhase THEN Removing(leg[p], man[p]) ELSE rec
              /\ First(p)
              /\ Goto(p, "remove")
              /\ UNCHANGED <<world, lock, role, leg, man, seen, held, read, kept, seenOutside, lost,
                             left, result>>
 
-Mine(p) == (role[p] = "live" \/ FixStamp) => From(p).s = man[p][at[p]]
+Mine(p) == (role[p] = "live" \/ FixStamp) => From(p).s = man[p][Head(at[p])]
 Safe(p) == (role[p] = "recover" /\ FixCounterpart)
              => There(To(p)) /\ (To(p).v = Empty => From(p).v = Empty)
-Removes(p) == pc[p] = "remove" /\ at[p] \in Files /\ There(From(p)) /\ Mine(p) /\ Safe(p)
+Removes(p) == pc[p] = "remove" /\ at[p] # <<>> /\ There(From(p)) /\ Mine(p) /\ Safe(p)
 
-Remove(p) == /\ pc[p] = "remove" /\ at[p] \in Files
-             /\ ~Busy(S(p), at[p])
+Remove(p) == /\ pc[p] = "remove" /\ at[p] # <<>>
+             /\ ~Busy(S(p), Head(at[p]))
              /\ IF Removes(p)
-                  THEN /\ lost' = (lost \/ Loses(S(p), at[p]))
-                       /\ disk' = [disk EXCEPT ![S(p)][at[p]] = None]
+                  THEN /\ lost' = (lost \/ Loses(S(p), Head(at[p])))
+                       /\ disk' = [disk EXCEPT ![S(p)][Head(at[p])] = None]
                        /\ UNCHANGED kept
                   ELSE /\ kept' = [kept EXCEPT ![p] = @ \/ There(From(p))]
                        /\ UNCHANGED <<disk, lost>>
@@ -270,7 +273,7 @@ Remove(p) == /\ pc[p] = "remove" /\ at[p] \in Files
              /\ UNCHANGED <<dir, spelling, clock, late, rec, lock, pc, role, leg, man, seen, held,
                             read, seenOutside, left, result>>
 
-RemoveDir(p) == /\ pc[p] = "remove" /\ at[p] = N + 1
+RemoveDir(p) == /\ pc[p] = "remove" /\ at[p] = <<>>
                 /\ IF kept[p] \/ ~Bare(S(p))
                      THEN /\ Goto(p, "leave")
                           /\ UNCHANGED dir
@@ -323,7 +326,7 @@ Recover(p) == /\ pc[p] = "lock"
 Same(p) == There(From(p)) /\ (To(p).v = From(p).v \/ To(p).v = Empty)
 
 Check(p) == /\ pc[p] = "check"
-            /\ IF at[p] = N + 1 THEN First(p) /\ Goto(p, "undo") /\ UNCHANGED <<seen, man>>
+            /\ IF at[p] = <<>> THEN First(p) /\ Goto(p, "undo") /\ UNCHANGED <<seen, man>>
                ELSE IF Shape = "ontofile"
                  THEN /\ IF There(From(p)) /\ There(To(p)) /\ To(p).v = From(p).v
                            THEN /\ man' = [man EXCEPT ![p][1] = From(p).s]
@@ -332,29 +335,29 @@ Check(p) == /\ pc[p] = "check"
                            ELSE Goto(p, "drop") /\ UNCHANGED <<man, at>>
                       /\ UNCHANGED seen
                ELSE IF ~There(To(p)) \/ ~FixSame \/ Same(p)
-                 THEN /\ seen' = [seen EXCEPT ![p][at[p]] = <<From(p).s, To(p).s>>]
+                 THEN /\ seen' = [seen EXCEPT ![p][Head(at[p])] = <<From(p).s, To(p).s>>]
                       /\ Step(p)
                       /\ UNCHANGED <<pc, man>>
                  ELSE Goto(p, "leave") /\ UNCHANGED <<at, seen, man>>
             /\ UNCHANGED <<world, rec, lock, role, leg, held, read, kept, seenOutside, lost, left,
                            result>>
 
-AsSeen(p) == ~FixSame \/ seen[p][at[p]] = <<From(p).s, To(p).s>>
-Undoes(p) == pc[p] = "undo" /\ at[p] \in Files /\ There(To(p)) /\ AsSeen(p)
+AsSeen(p) == ~FixSame \/ seen[p][Head(at[p])] = <<From(p).s, To(p).s>>
+Undoes(p) == pc[p] = "undo" /\ at[p] # <<>> /\ There(To(p)) /\ AsSeen(p)
 
-Undo(p) == /\ pc[p] = "undo" /\ at[p] \in Files
-           /\ ~Busy(D(p), at[p])
+Undo(p) == /\ pc[p] = "undo" /\ at[p] # <<>>
+           /\ ~Busy(D(p), Head(at[p]))
            /\ IF ~There(To(p)) THEN Step(p) /\ UNCHANGED <<pc, disk, lost>>
               ELSE IF Undoes(p)
-                THEN /\ lost' = (lost \/ Loses(D(p), at[p]))
-                     /\ disk' = [disk EXCEPT ![D(p)][at[p]] = None]
+                THEN /\ lost' = (lost \/ Loses(D(p), Head(at[p])))
+                     /\ disk' = [disk EXCEPT ![D(p)][Head(at[p])] = None]
                      /\ Step(p)
                      /\ UNCHANGED pc
                 ELSE First(p) /\ Goto(p, "check") /\ UNCHANGED <<disk, lost>>
            /\ UNCHANGED <<dir, spelling, clock, late, rec, lock, role, leg, man, seen, held, read,
                           kept, seenOutside, left, result>>
 
-UndoDir(p) == /\ pc[p] = "undo" /\ at[p] = N + 1
+UndoDir(p) == /\ pc[p] = "undo" /\ at[p] = <<>>
               /\ IF ~Bare(D(p)) THEN First(p) /\ Goto(p, "check") /\ UNCHANGED dir
                  ELSE /\ dir' = IF Folder /\ ~Onto THEN [dir EXCEPT ![D(p)] = FALSE] ELSE dir
                       /\ Goto(p, IF leg[p] = 1 THEN "drop" ELSE "mkdir")
@@ -363,9 +366,9 @@ UndoDir(p) == /\ pc[p] = "undo" /\ at[p] = N + 1
                              read, kept, seenOutside, lost, left, result>>
 
 Pending(p) == IF pc[p] \in {"close", "write"}
-                THEN {[op |-> "close", q |-> D(p), f |-> at[p], c |-> held[p]]}
-              ELSE IF Removes(p) THEN {[op |-> "remove", q |-> S(p), f |-> at[p], c |-> None]}
-              ELSE IF Undoes(p) THEN {[op |-> "remove", q |-> D(p), f |-> at[p], c |-> None]}
+                THEN {[op |-> "close", q |-> D(p), f |-> Head(at[p]), c |-> held[p]]}
+              ELSE IF Removes(p) THEN {[op |-> "remove", q |-> S(p), f |-> Head(at[p]), c |-> None]}
+              ELSE IF Undoes(p) THEN {[op |-> "remove", q |-> D(p), f |-> Head(at[p]), c |-> None]}
               ELSE {}
 
 Crash(p) == /\ crashes < MaxCrashes
@@ -417,7 +420,7 @@ Spec == /\ Init /\ [][Next]_vars
 TypeOK == /\ spelling \in {"old", "new"}
           /\ rec.phase \in {"none", "copy", "remove"}
           /\ lock \in Tabs \cup {"free"}
-          /\ \A p \in Tabs : at[p] \in 1..(N + 1) /\ leg[p] \in 1..Legs
+          /\ \A p \in Tabs : at[p] \in Orders \cup {<<2>>, <<1>>, <<>>} /\ leg[p] \in 1..Legs
 
 NoLoss == ~lost
 
