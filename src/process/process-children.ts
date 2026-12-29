@@ -417,8 +417,8 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
     const unflushed = afterFlush(deps.beforeSpawn);
     if (unflushed < 0) return unflushed;
     const promote = deps.stdioPromoter?.();
-    const stdio = [0, 1, 2].map((n) => slot(fds[n] ?? -1, n, promote));
     const inherit = deps.inherit?.(actions) ?? [];
+    const stdio = [0, 1, 2].map((n) => slot(fds[n] ?? -1, n, promote));
     const req = {
       op: 'proc-spawn' as const,
       file,
