@@ -1,4 +1,5 @@
 import { type DetachedInode, detachedInode } from '../fs/detached-inode.ts';
+import { begunOn, type ReadRun } from '../fs/replaced.ts';
 import type { InheritedSlot } from '../kernel/children.ts';
 import {
   type DeviceAccess,
@@ -38,6 +39,8 @@ interface LiveNodeBag {
     stat?: Partial<DetachedInode> & { ino?: number };
     ranged?: {
       pinnedVersion?: string;
+      readonly opened: string | undefined;
+      readonly replaced: number;
       size(): number;
       read(at: number, length: number): Uint8Array;
     };
@@ -59,8 +62,10 @@ function orphanContents(stream: ProcessStream): Uint8Array | undefined {
 
 function heldOf(
   live: LiveNodeBag['live'],
-  handle: number | undefined
+  handle: number | undefined,
+  run: ReadRun | undefined
 ): {
+  begun?: string;
   pin?: { version: string; size: number };
   handle?: number;
   ino?: number;
@@ -71,6 +76,7 @@ function heldOf(
   const ino = live?.stat?.ino;
   return {
     ...(pin ? { pin } : {}),
+    ...begunOn(run, ranged),
     ...(handle !== undefined ? { handle } : {}),
     ...(handle !== undefined && ino !== undefined ? { ino } : {}),
   };
@@ -118,7 +124,12 @@ export function vfsPromoter(
         : first.map((s) => {
             if (!(s.flags & O_PATH))
               (s.stream_ops.sliccFlush ?? s.stream_ops.fsync)?.call(s.stream_ops, s);
-            return sys.openVfs(path, s.flags, s.position, heldOf(state, s.sliccHold?.handle));
+            return sys.openVfs(
+              path,
+              s.flags,
+              s.position,
+              heldOf(state, s.sliccHold?.handle, (s.shared as { sliccRun?: ReadRun }).sliccRun)
+            );
           });
     for (const [i, group] of aliases.entries())
       for (const s of group) {

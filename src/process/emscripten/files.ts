@@ -553,7 +553,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (reopened !== undefined) return reopened;
   if (procFdDir(ctx, path) || path === '/dev/fd') {
     if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) throw new EmError(EM.ISDIR);
-    const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0);
+    const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0, 0);
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }
@@ -764,8 +764,21 @@ function setTimes(
   follow: boolean,
   now: boolean
 ): void {
-  const fs = ctx.host.o.fs;
   ctx.host.fds.flushPath(path);
+  ctx.host.devChange(path, follow, { atimeMs: atime, mtimeMs: mtime, now }, () =>
+    fileTimes(ctx, path, atime, mtime, follow, now)
+  );
+}
+
+function fileTimes(
+  ctx: EmContext,
+  path: string,
+  atime: number | null,
+  mtime: number | null,
+  follow: boolean,
+  now: boolean
+): void {
+  const fs = ctx.host.o.fs;
   let a = atime;
   let m = mtime;
   if (a === null || m === null) {
@@ -932,7 +945,9 @@ function chown(ctx: EmContext, path: string, uid: number, gid: number, follow: b
   const fs = ctx.host.o.fs;
   if (!fs.chown) throw new EmError(EM.NOSYS);
   const id = (v: number) => (v >>> 0 === 0xffffffff ? undefined : v >>> 0);
-  fs.chown.call(fs, path, id(uid), id(gid), follow);
+  const own = fs.chown;
+  const ids = { uid: id(uid), gid: id(gid) };
+  ctx.host.devChange(path, follow, ids, () => own.call(fs, path, ids.uid, ids.gid, follow));
 }
 
 function chmodReference(ctx: EmContext, fd: number, mode: number): void {
@@ -956,7 +971,9 @@ function chmodReference(ctx: EmContext, fd: number, mode: number): void {
 
 function kernelMetadataFd(ctx: EmContext, fd: number, e: WasiEntry): boolean {
   if (e.type === 'dir') return e.held === true && !e.pathOnly;
-  return e.type === 'kernel' && !e.pathOnly && ctx.host.fds.kind(fd, e) === 'file';
+  if (e.type === 'device') return true;
+  const kind = e.type === 'kernel' && !e.pathOnly ? ctx.host.fds.kind(fd, e) : undefined;
+  return kind === 'file' || kind === 'tty';
 }
 
 function chmodPath(
@@ -978,8 +995,11 @@ function chmodPath(
     } else chmodFd(ctx, alias, mode);
     return;
   }
-  if (!follow && fs.lstat(path).isSymbolicLink) throw new EmError(EM.NOTSUP);
-  fs.chmod(follow ? physicalPath(fs, path) : path, mode & 0o7777);
+  if (!follow && !inDev(path) && fs.lstat(path).isSymbolicLink) throw new EmError(EM.NOTSUP);
+  const bits = mode & 0o7777;
+  ctx.host.devChange(path, follow, { mode: bits }, () =>
+    fs.chmod(follow ? physicalPath(fs, path) : path, bits)
+  );
 }
 
 function chmodFd(ctx: EmContext, fd: number, mode: number): void {

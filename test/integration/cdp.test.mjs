@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { launch } from './chrome.mjs';
 import { booted, installPackage } from './kernel.mjs';
+
+const ANSWER_MS = 5000;
 
 const port = await new Promise((resolve) => {
   const server = createServer().listen(0, '127.0.0.1', () => {
@@ -13,8 +16,26 @@ const port = await new Promise((resolve) => {
 });
 const chrome = await launch([`--remote-debugging-port=${port}`]);
 after(() => chrome.close());
-const browser = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json())
-  .webSocketDebuggerUrl;
+const browser = await debuggerUrl(`http://127.0.0.1:${port}/json/version`);
+
+async function debuggerUrl(url) {
+  const end = Date.now() + ANSWER_MS;
+  for (;;) {
+    let got;
+    try {
+      const answer = await fetch(url, { signal: AbortSignal.timeout(ANSWER_MS) });
+      const text = await answer.text();
+      got = `${answer.status} ${JSON.stringify(text)}`;
+      const { webSocketDebuggerUrl } = JSON.parse(text);
+      if (webSocketDebuggerUrl) return webSocketDebuggerUrl;
+    } catch (err) {
+      got ??= String(err.cause ?? err);
+    }
+    if (Date.now() > end)
+      throw new Error(`Chrome gave no whole answer at ${url}, the last: ${got}`);
+    await sleep(50);
+  }
+}
 
 function relay(page, opened = []) {
   const sockets = new Map();

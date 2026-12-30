@@ -130,11 +130,13 @@ async function cut(state, after) {
     return go.promise;
   };
   let moved = false;
+  let ended = false;
   const { move } = file;
   file.move = async (...args) => {
     if (!after) await stop();
     await move.apply(file, args);
     moved = true;
+    if (ended) await never();
   };
   const renaming = await tab(
     guarded(meta, (name) => {
@@ -145,7 +147,11 @@ async function cut(state, after) {
   done.catch(() => {});
   await reached.promise;
   state.moved = () => moved;
-  return { ...renaming, done, go: go.resolve, fail: go.reject };
+  const end = () => {
+    ended = true;
+    return renaming.end();
+  };
+  return { ...renaming, end, done, go: go.resolve, fail: go.reject };
 }
 
 async function settled(fs, state, after) {
@@ -191,6 +197,309 @@ for (const [when, after] of CUTS)
         await settled(fs, state, after);
         await settled(witness.fs, state, after);
       });
+
+const LOOKS = [
+  ['a tab that was open', true, true],
+  ['a tab that starts while another one is open', true, false],
+  ['the next tab', false, false],
+];
+
+for (const [who, among, early] of LOOKS)
+  for (const each of [REPLACES[0], REPLACES[3], ...cases(OTHERS.slice(0, 1))])
+    test(`${each.name}: ${who} finishes the rename of a tab that ended, though the browser moves the file only while it looks`, async (t) => {
+      const state = await prepared(t, each);
+      const witness = among ? await state.tab() : undefined;
+      const open = early ? await state.tab() : undefined;
+      const renaming = await cut(state, false);
+      await renaming.end();
+      void setTimeout(60).then(renaming.go);
+      const { fs } = open ?? (await state.tab());
+      await fs.lstat(TO).catch(() => {});
+      await fs.ancestry(TO);
+      await heard();
+      await settled(fs, state, true);
+      if (witness) await settled(witness.fs, state, true);
+    });
+
+for (const [what, act, left] of [
+  ['removes the file', (fs) => fs.rm(TO), undefined],
+  ['renames another file there', (fs) => fs.rename('/srv/other', TO), 'other'],
+])
+  test(`a tab that ${what} without a look at it finishes the rename of a tab that ended first, so the file that comes late has its record`, async (t) => {
+    for (const each of REPLACES) {
+      const state = await prepared(t, each);
+      const { fs } = await state.tab();
+      await fs.writeFile('/srv/other', 'other', { ...CAROL, mode: 0o640 });
+      const renaming = await cut(state, false);
+      await renaming.end();
+      void setTimeout(60).then(renaming.go);
+      await act(fs);
+      await heard();
+      const now = left && show({ ...CAROL, mode: 0o640 });
+      assert.equal(await rights(fs, TO), now, each.name);
+      if (left) assert.equal(await fs.readFile(TO), left);
+      assert.equal(await fs.exists(FROM), false);
+    }
+  });
+
+const LATER = 5000;
+const looked = async ({ meta }) => {
+  const [row] = (await meta.all()).filter(({ late }) => late);
+  assert.ok(row, 'the kernel looks again');
+  await meta.update(row.path, () => ({ ...row, late: { ...row.late, at: row.late.at - LATER } }));
+};
+
+const LATE = {
+  'the tab that took it back': async (state, first) => {
+    await setTimeout(LATER + 300);
+    return first.fs;
+  },
+  'the next start': async (state, first) => {
+    await first.end();
+    return (await state.tab()).fs;
+  },
+  'a tab that starts beside another one': async (state, first, witness) => {
+    await first.end();
+    const { fs } = await state.tab();
+    await heard();
+    assert.equal(await witness.fs.readFile(TO), SENT);
+    return fs;
+  },
+};
+
+for (const [who, look] of Object.entries(LATE))
+  test(`${who} looks again, and finishes a rename that the browser did after it was taken back`, async (t) => {
+    await Promise.all(
+      CASES.map(async (each) => {
+        const state = await prepared(t, each);
+        const witness = who.includes('beside') ? await state.tab() : undefined;
+        const first = await state.tab();
+        const renaming = await cut(state, false);
+        await renaming.end();
+        await first.fs.ancestry(TO);
+        await settled(first.fs, state, false);
+        renaming.go();
+        await heard();
+        const fs = await look(state, first, witness);
+        await settled(fs, state, true);
+        const rows = await state.meta.all();
+        assert.ok(!rows.some((row) => row.late), each.name);
+      })
+    );
+  });
+
+const LATE_MAKES = {
+  'a file': [(fs) => fs.writeFile(TO, 'alice', { ...ALICE, mode: 0o600 }), 'getFileHandle', '644'],
+  'an exclusive file': [
+    (fs) => fs.createExclusive(TO, { ...ALICE, mode: 0o600 }),
+    'getFileHandle',
+    '644',
+  ],
+  'a folder': [
+    (fs) => fs.mkdir(TO, { owner: { ...ALICE, mode: 0o700 } }),
+    'getDirectoryHandle',
+    '755',
+  ],
+};
+const bobs = (fs, path) => fs.writeFile(path, 'bob', { ...BOB, mode: 0o600 });
+const THERE = {
+  nobody: async () => {},
+  'nobody any more, as bob has removed his file': async (fs) => {
+    await bobs(fs, TO);
+    await fs.rm(TO);
+  },
+  'nobody any more, as bob has renamed his file': async (fs) => {
+    await bobs(fs, TO);
+    await fs.rename(TO, '/srv/further');
+  },
+  bob: (fs) => bobs(fs, TO),
+  'bob, by a rename,': async (fs) => {
+    await bobs(fs, '/srv/his');
+    await fs.rename('/srv/his', TO);
+  },
+};
+
+for (const [what, [make, call, mode]] of Object.entries(LATE_MAKES))
+  test(`${what} that the browser makes after its tab has ended is empty and its folder's, or changes nothing if somebody has the name`, async (t) => {
+    for (const [who, act] of Object.entries(THERE)) {
+      const root = memoryRoot();
+      const proto = Object.getPrototypeOf(root);
+      const { createExclusiveChild } = proto;
+      proto.createExclusiveChild = undefined;
+      const all = sharedLocks();
+      const meta = new WholeMeta();
+      const channel = crypto.randomUUID();
+      const tab = async () => {
+        const locks = tabLocks(all);
+        t.after(() => locks.end());
+        const fs = new OpfsFs(root, meta, channel, { locks });
+        fs.trackOwners();
+        await fs.reconcile();
+        return { fs, locks };
+      };
+      const [ends, stays] = [await tab(), await tab()];
+      await ends.fs.mkdir('/srv', { owner: { uid: 0, gid: 0, mode: 0o777 } });
+      const srv = await root.getDirectoryHandle('srv');
+      const plain = proto[call];
+      const asked = Promise.withResolvers();
+      let waiting = true;
+      proto[call] = function (name, options) {
+        if (!waiting || name !== 'new' || !options?.create) return plain.call(this, name, options);
+        waiting = false;
+        asked.resolve();
+        return never();
+      };
+      make(ends.fs).catch(() => {});
+      await asked.promise;
+      proto[call] = plain;
+      ends.locks.end();
+      await heard();
+      await act(stays.fs);
+      const bob = who.startsWith('bob');
+      await plain.call(srv, 'new', { create: true }).catch((err) => {
+        assert.deepEqual([err.name, bob], ['TypeMismatchError', true], who);
+      });
+      stays.locks.end();
+      await heard();
+      const { fs } = await tab();
+      assert.equal(await rights(fs, TO), bob ? '1001:1001 600' : `0:0 ${mode}`, who);
+      if (bob) assert.equal(await fs.readFile(TO), 'bob', who);
+      else if (mode === '755') assert.deepEqual(await fs.readdir(TO), [], who);
+      else assert.equal(await fs.readFile(TO), '', who);
+      proto.createExclusiveChild = createExclusiveChild;
+    }
+  });
+
+const MEANWHILE = [
+  [
+    'its user makes another file at the old name',
+    (fs) => fs.writeFile(FROM, 'another', { ...ALICE, mode: 0o644 }),
+    async (fs) => {
+      assert.equal(await rights(fs, FROM), show({ ...ALICE, mode: 0o644 }));
+      assert.equal(await fs.readFile(FROM), 'another');
+    },
+  ],
+  ['the old file gets another mode', (fs) => fs.chmod(TO, 0o604)],
+];
+
+for (const [what, act, check] of MEANWHILE)
+  test(`a file that the browser moved late has its own owner and mode after the second look, though ${what} before it`, async (t) => {
+    for (const each of [REPLACES[0], REPLACES[1], REPLACES[4]]) {
+      const state = await prepared(t, each);
+      const first = await state.tab();
+      const renaming = await cut(state, false);
+      await renaming.end();
+      await first.fs.ancestry(TO);
+      renaming.go();
+      await heard();
+      await act(first.fs);
+      await first.end();
+      const { fs } = await state.tab();
+      assert.equal(await rights(fs, TO), state.want, each.name);
+      assert.equal(await fs.readFile(TO), SENT);
+      await check?.(fs);
+    }
+  });
+
+test('two tabs that look a second time at the same moment finish the rename once', async (t) => {
+  for (const each of CASES) {
+    const state = await prepared(t, each);
+    const first = await state.tab();
+    const renaming = await cut(state, false);
+    await renaming.end();
+    await first.fs.ancestry(TO);
+    renaming.go();
+    await heard();
+    const tabs = await Promise.all([state.tab(), state.tab()]);
+    await heard();
+    for (const { fs } of tabs) await settled(fs, state, true);
+    assert.ok(!(await state.meta.all()).some((row) => row.late), each.name);
+  }
+});
+
+test('a second look that meets a change at the name leaves it alone and is made again', async (t) => {
+  for (const each of REPLACES) {
+    const state = await prepared(t, each);
+    const first = await state.tab();
+    const renaming = await cut(state, false);
+    await renaming.end();
+    await first.fs.ancestry(TO);
+    renaming.go();
+    await heard();
+    let changed = false;
+    const store = new Proxy(state.meta, {
+      get(target, key) {
+        const value = Reflect.get(target, key);
+        if (typeof value !== 'function') return value;
+        if (key !== 'updateMany') return value.bind(target);
+        return async (changes) => {
+          if (!changed && changes.some(({ path }) => path === TO)) {
+            changed = true;
+            await target.update(TO, (entry) => ({ ...entry, path: TO, uid: CAROL.uid }));
+          }
+          return value.call(target, changes);
+        };
+      },
+    });
+    const met = await state.tab(store);
+    assert.ok(changed, each.name);
+    assert.equal((await met.fs.stat(TO)).uid, CAROL.uid);
+    await met.end();
+    await first.end();
+    const { fs } = await state.tab();
+    await settled(fs, state, true);
+  }
+});
+
+test('the second look waits for another rename to the same name, and still finishes the first one if that is refused', async (t) => {
+  const state = await prepared(t, REPLACES[0]);
+  const first = await state.tab();
+  await first.fs.writeFile('/srv/other', 'other', { ...CAROL, mode: 0o640 });
+  const renaming = await cut(state, false);
+  await renaming.end();
+  await first.fs.ancestry(TO);
+  renaming.go();
+  await heard();
+  const other = await state.srv.getFileHandle('other');
+  const asked = Promise.withResolvers();
+  const refuses = Promise.withResolvers();
+  other.move = () => {
+    asked.resolve();
+    return refuses.promise;
+  };
+  const second = first.fs.rename('/srv/other', TO);
+  second.catch(() => {});
+  await asked.promise;
+  await looked(state);
+  await state.tab();
+  await looked(state);
+  refuses.reject(new DOMException('locked', 'NoModificationAllowedError'));
+  await assert.rejects(second);
+  await first.end();
+  const { fs } = await state.tab();
+  await settled(fs, state, true);
+  assert.equal(await fs.readFile('/srv/other'), 'other');
+});
+
+test('a rename that never comes stays taken back, and its record goes after the second look', async (t) => {
+  for (const each of CASES) {
+    const state = await prepared(t, each);
+    const first = await state.tab();
+    await (await cut(state, false)).end();
+    await first.fs.ancestry(TO);
+    await first.end();
+    const early = await state.tab();
+    await settled(early.fs, state, false);
+    await looked(state);
+    await early.end();
+    const { fs } = await state.tab();
+    await settled(fs, state, false);
+    assert.ok(!(await state.meta.all()).some((row) => row.late));
+    await fs.rm(FROM);
+    await heard();
+    assert.equal(await fs.exists(FROM), false);
+  }
+});
 
 for (const [store, open] of Object.entries(STORES).filter(([name]) => name === 'IndexedDB'))
   for (const [when, after] of CUTS)

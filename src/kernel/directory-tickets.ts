@@ -1,6 +1,9 @@
 import { type FdTable, KernelError, type OpenFile } from './fd-table.ts';
 import type { Program } from './protocol.ts';
 
+export const hasGlue = (program: Program): boolean =>
+  program.abi !== 'wasi' && program.abi !== 'js' && !program.emscripten;
+
 export class DirectoryTickets {
   readonly slots = new Int32Array(new SharedArrayBuffer(64 * Int32Array.BYTES_PER_ELEMENT));
   private readonly holds = new Map<
@@ -16,12 +19,7 @@ export class DirectoryTickets {
   }
 
   static forGlue(program: Program, fds: FdTable): DirectoryTickets | undefined {
-    if (
-      program.abi !== 'wasi' &&
-      program.abi !== 'js' &&
-      !program.emscripten &&
-      typeof Atomics.waitAsync === 'function'
-    )
+    if (hasGlue(program) && typeof Atomics.waitAsync === 'function')
       return new DirectoryTickets(fds);
     return undefined;
   }
@@ -80,7 +78,7 @@ export class DirectoryTickets {
   take(slot: number, ticket: number): number {
     const { file, releaseCapacity } = this.hold(slot, ticket);
     releaseCapacity();
-    const fd = this.fds.install(file.retain(), 3);
+    const fd = this.fds.lowest(file.retain());
     this.holds.delete(slot);
     this.clear(slot);
     void file.release();

@@ -1,3 +1,5 @@
+import { leavesCopies } from './leaves-copies.ts';
+import { openAccess } from './open-access.ts';
 import { TRIAL_PREFIX } from './room.ts';
 
 interface Opened {
@@ -7,7 +9,10 @@ interface Opened {
 
 type Movable = FileSystemFileHandle & {
   move?(parent: FileSystemDirectoryHandle, name: string): Promise<void>;
-  createSyncAccessHandle?(options: { mode: string }): Promise<{
+};
+
+type InPlace = FileSystemFileHandle & {
+  createSyncAccessHandle(options?: { mode: string }): Promise<{
     write(bytes: Uint8Array, options: { at: number }): number;
     close(): void;
   }>;
@@ -22,10 +27,10 @@ async function streamed(file: Movable): Promise<Opened> {
 }
 
 async function accessed(file: Movable): Promise<Opened> {
-  const access = await file.createSyncAccessHandle?.({ mode: 'readwrite-unsafe' });
+  const access = await openAccess(file as InPlace, { mode: 'readwrite-unsafe' });
   return {
-    write: async () => void access?.write(BYTE, { at: 0 }),
-    close: async () => access?.close(),
+    write: async () => void access.write(BYTE, { at: 0 }),
+    close: async () => access.close(),
   };
 }
 
@@ -61,7 +66,7 @@ async function keeps(
 }
 
 export async function keepsOpenFiles(root: FileSystemDirectoryHandle): Promise<boolean> {
-  if (!(await keeps(root, streamed))) return false;
+  if (leavesCopies() || !(await keeps(root, streamed))) return false;
   const file = globalThis.FileSystemFileHandle?.prototype;
   return !file || !('createSyncAccessHandle' in file) || keeps(root, accessed);
 }
