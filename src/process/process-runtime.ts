@@ -354,8 +354,10 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       return json(call({ op: 'pty-list' }, 'pty-list')) as number[];
     },
     procFdOwner: () => json(call({ op: 'proc-fd-owner' }, 'proc-fd-owner')) as ProcOwner,
-    procList() {
-      return json(call({ op: 'proc-list' }, 'proc-list')) as ProcessListing;
+    procList(messages) {
+      return json(
+        call({ op: 'proc-list', ...(messages && { messages }) }, 'proc-list')
+      ) as ProcessListing;
     },
     mountList() {
       return json(call({ op: 'mount-list' }, 'mount-list')) as MountLine[];

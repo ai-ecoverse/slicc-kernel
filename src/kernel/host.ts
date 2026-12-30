@@ -73,6 +73,7 @@ import {
 import type { JobTable } from './jobs.ts';
 import { type Admission, JsThreads, jsThreadCap } from './js-threads.ts';
 import type { KernelLocks } from './lock-service.ts';
+import type { KernelMessages } from './messages.ts';
 import type { HttpHandles } from './net/http-syscalls.ts';
 import type { Resolver } from './net/resolver.ts';
 import type { BinfmtLine, MountLine } from './proc-info.ts';
@@ -134,6 +135,8 @@ export interface SpawnWasmOptions {
   admission: Admission;
   atRoot?: AtRoot;
   unsettled?: Unsettled;
+  messages?: KernelMessages;
+  messagesShown?: boolean;
   changes?: SharedArrayBuffer;
   cwds?: SharedArrayBuffer;
   trackDirectory?: TrackDirectory;
@@ -506,7 +509,7 @@ function workerCalls(
   token: string,
   dying: Dying,
   abi: Program['abi'],
-  atRoot: SpawnWasmOptions['atRoot'],
+  { atRoot, argv0, messages }: SpawnWasmOptions,
   thread?: ThreadSignals
 ) {
   const setup =
@@ -517,8 +520,8 @@ function workerCalls(
         )
       : undefined;
   return {
-    dispatch: (req: SyncSabDispatchRequest, block?: () => void) =>
-      dying.serve(req, async () => {
+    dispatch: async (req: SyncSabDispatchRequest, block?: () => void) => {
+      const result = await dying.serve(req, async () => {
         const hook = 'path' in req && testSyscallHook();
         if (hook)
           await hook({
@@ -543,7 +546,10 @@ function workerCalls(
         if (isWasmSyscall(step)) return run();
         if (!atRoot) return { ok: false as const, errno: 'ENOENT', message: 'no proc root' };
         return atRoot(req.rootVersion, run).catch(toErrno);
-      }),
+      });
+      messages?.answered(argv0, process.pid, req, result);
+      return result;
+    },
     close: () => void setup?.close(),
   };
 }
@@ -794,6 +800,21 @@ function linksOf(opts: SpawnWasmOptions): { links?: number } {
   return opts.links === undefined ? {} : { links: opts.links };
 }
 
+function told({
+  messages,
+  messagesShown,
+  argv0,
+  pid,
+}: SpawnWasmOptions): Partial<WasmProcessOptions> {
+  if (!messages) return {};
+  return {
+    unheard: messages.unheard,
+    unsaved: ({ code, message }) =>
+      messages.answered(argv0, pid, { op: 'close' }, { ok: false, errno: code, message }),
+    ...(messagesShown ? { messages: () => ({ messages: messages.text() }) } : {}),
+  };
+}
+
 function clipboardName(opts: SpawnWasmOptions): { clipboardName?: string } {
   return opts.program.abi === 'js' ? {} : { clipboardName: opts.argv0 };
 }
@@ -848,6 +869,7 @@ export function processOptions(
     kill: opts.kill,
     ...(opts.writesBack ? { writesBack: opts.writesBack } : {}),
     processes: opts.processes,
+    ...told(opts),
     reservePid: opts.reservePid,
     ...(opts.sudo ? { sudo: opts.sudo } : {}),
     ...(opts.visudo ? { visudo: opts.visudo } : {}),
@@ -1075,7 +1097,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const worker = opts.createWorker();
   const dying = new Dying();
   const workers = new EndingWorkers(dying, `${opts.argv0} (pid ${opts.shownPid ?? opts.pid})`);
-  const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi, opts.atRoot);
+  const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi, opts);
   const clocks = new ProcessClocks(sab, opts.program.abi !== 'js', process);
   const responder = attachSyncSabResponder(worker, sab, token, {
     dispatch: clocks.timed(undefined, dispatch),
@@ -1160,7 +1182,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     const tsignals = threadSignalsOf(tsab, thread);
     nofile(tsignals.header);
     threadSignals.set(tid, tsignals);
-    const calls = workerCalls(process, token, dying, program.abi, opts.atRoot, tsignals);
+    const calls = workerCalls(process, token, dying, program.abi, opts, tsignals);
     const followed = threadCalls(header, tsignals, calls.dispatch);
     const tresponder = attachSyncSabResponder(tw, tsab, token, {
       dispatch: clocks.timed(clocks.thread(tid, tsab), followed),
