@@ -2407,8 +2407,9 @@ class MountFs implements KernelFs {
     try {
       await set();
     } catch (err) {
+      const { unsettled } = this.table;
       const refused = UNSTORED.has((err as { code?: string }).code ?? '');
-      if (refused && this.table.unsettled.has(path))
+      if (refused && unsettled.has(path) && unsettled.opensAt(path) === undefined)
         await this.base.keepRights?.(path, { mode }, true);
       throw err;
     }

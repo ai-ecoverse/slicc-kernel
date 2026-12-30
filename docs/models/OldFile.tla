@@ -32,7 +32,7 @@
      src/mount/mount-fs.ts MountTable.cuts ed99eefb
      src/mount/mount-fs.ts MountTable.unstored e3610a2b
      src/mount/mount-fs.ts MountTable.saved b6a12491
-     src/launcher.ts Launcher.released 4465031d
+     src/launcher.ts Launcher.released 98d169d1
      src/launcher.ts Launcher.writing 78762def
      src/realm/live-vfs-fs.ts emptiedToOpen 24fcf676
      src/realm/live-vfs-fs.ts cutAtOpen 9ef5f351

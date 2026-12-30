@@ -43,7 +43,8 @@
 
    Left out: a file with the owner and mode that a new file at N has without a record: its rename has
    no step Hand, and for a moment it has the maker's record, until Commit; what happens at "old"
-   (FileRights); numbers (InodeNumbers); opens that may create their file (OpenCreate). On a root with
+   (FileRights); numbers (InodeNumbers); opens that may create their file (OpenCreate); a Stamp that the
+   store refuses, after which what was made goes again under the same lock (NewRecord). On a root with
    an exclusive create, mkdir -p is also done when it finds what mkdir has only claimed; if that one is
    then refused because of a rename, the folder goes again, as if it had been removed. mkdir -p gives up after MAKE_TRIES starts, which takes as many other makers. A maker in Deep that is neither in
    Locks nor in Agains is an older kernel's: next to it, Own doesn't hold for mkdir.
@@ -59,8 +60,8 @@
      src/fs/opfs.ts OpfsFs.childIdentity b360b55c
      src/fs/opfs.ts OpfsFs.stillClaimed 745f5507
      src/fs/opfs.ts OpfsFs.creating ce116925
-     src/fs/opfs.ts OpfsFs.createDirectory 35fe65b5
-     src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
+     src/fs/opfs.ts OpfsFs.createDirectory 57d6587c
+     src/fs/opfs.ts OpfsFs.createExclusive 19b67ce0
      src/fs/opfs.ts OpfsFs.mkdir b8625034
      src/fs/opfs.ts OpfsFs.makeFolder a380a88d
      src/fs/opfs.ts OpfsFs.isFolder 752bea98

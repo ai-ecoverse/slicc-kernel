@@ -3665,6 +3665,8 @@ export class OpfsFs implements KernelFs {
         () => false
       );
     if (stored) return;
+    await this.recoveryRead([path]);
+    if (!this.kept.owed().includes(path)) return;
     const handle = await this.swapEntry(path);
     if (!handle || (await this.unmade(path, handle))) this.kept.forget(path);
     this.changed(path);

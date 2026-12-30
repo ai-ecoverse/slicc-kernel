@@ -46,7 +46,8 @@
    Empty    after a crash before the next call the file is empty, whatever its mode is.
    Waits    nothing is closed by an entry when no thread waits for its next call.
 
-   Left out: that an open waits a while for the entry to go before it is refused (Dac.settled); mounts,
+   Left out: a mode that the store refuses (NewRecord); that an open waits a while for the entry to go
+   before it is refused (Dac.settled); mounts,
    where the host has the mode, and the computer sees the default for a moment; folders, for which "read"
    is to enter it. Rights by group.
 
