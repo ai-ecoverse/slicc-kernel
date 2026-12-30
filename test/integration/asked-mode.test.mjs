@@ -315,7 +315,7 @@ for (const [who, peer] of [
     TIMEOUT,
     async (t) => {
       const { state, cone, guest } = await started(t, { peer });
-      const script = `python3 -c "open('new', 'w').close(); import time; time.sleep(9)" & echo $! > ../pid; wait`;
+      const script = `python3 -c "open('new', 'w').close(); print('made', flush=True); import time; time.sleep(9)" & echo $! > ../pid; wait`;
       const kill = ['bash', '-c', `kill -9 $(cat ${TOP}/pid)`];
       let killed = 0;
       for (let at = 1; at < 20; at++) {
@@ -329,8 +329,11 @@ for (const [who, peer] of [
           reached.resolve(true);
           await go.promise;
         };
-        const running = cone.run(['bash', '-c', script], { cwd: dir });
-        const stopped = await Promise.race([reached.promise, sleep(3000)]);
+        const running = cone.run(['bash', '-c', script], {
+          cwd: dir,
+          onStdout: () => reached.resolve(false),
+        });
+        const stopped = await reached.promise;
         const { status, stderr } = await cone.run(kill, { cwd: '/' });
         assert.deepEqual([status, stderr], [0, '']);
         go.resolve();
