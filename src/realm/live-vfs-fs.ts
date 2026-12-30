@@ -1201,19 +1201,19 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
           : undefined;
       return answeredAt(makeNode(parent, name, settled ?? st), asked);
     },
-    mknod(parent, name, mode) {
+    mknod(parent, name, given) {
+      const mode = Fs.isFile(given) ? askedMode(given, opening.get(h.Fs)?.mode) : given;
       parent.live.listed = undefined;
       const path = childPath(parent, name);
       const bridge = bridgeOf(parent);
-      const perm = mode & PERM_MASK;
       let made: SyncFsCreated | undefined;
       if (Fs.isDir(mode)) {
-        call(() => bridge.mkdir(path, perm));
+        call(() => bridge.mkdir(path, mode & PERM_MASK));
       } else if (Fs.isFile(mode)) {
         const exclusive = opening.get(h.Fs)?.exclusive;
         made = call(() =>
           bridge.create
-            ? bridge.create(path, perm, exclusive !== undefined, exclusive) || undefined
+            ? bridge.create(path, mode & PERM_MASK, exclusive !== undefined, exclusive) || undefined
             : void bridge.writeFile(path, new Uint8Array(0))
         );
       } else if ((mode & S_IFMT) === S_IFIFO && bridge.mkfifo) {
@@ -1654,9 +1654,15 @@ const opening = new WeakMap<
       current: boolean;
       truncate: boolean;
       nofollow: boolean;
+      mode: number;
     }
   | undefined
 >();
+const OPEN_BITS = 0o777;
+const NEW_FILE = 0o666;
+
+const askedMode = (mode: number, asked: number | undefined): number =>
+  asked === undefined ? mode : mode & (~OPEN_BITS | asked);
 const O_EXCL = 0o200;
 
 function trackOpenFlags(Fs: LiveFsApi): void {
@@ -1665,7 +1671,8 @@ function trackOpenFlags(Fs: LiveFsApi): void {
   opening.set(Fs, undefined);
   Fs.open = function (this: unknown, ...args: unknown[]) {
     const previous = opening.get(Fs);
-    const [path, flags] = args;
+    const [path, flags, asked = NEW_FILE] = args;
+    const mode = Number(asked);
     const exclusive =
       typeof flags === 'string' ? flags.includes('x') : (Number(flags) & O_EXCL) !== 0;
     const relookup = typeof path === 'string' && !exclusive && !!Fs.hashRemoveNode;
@@ -1677,7 +1684,7 @@ function trackOpenFlags(Fs: LiveFsApi): void {
         : wantOf(Number(flags));
     try {
       return retryOpenLookup((current) => {
-        opening.set(Fs, { exclusive, relookup, current, truncate, nofollow, want });
+        opening.set(Fs, { exclusive, relookup, current, truncate, nofollow, want, mode });
         return open.apply(this, args);
       });
     } finally {
