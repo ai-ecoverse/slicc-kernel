@@ -343,6 +343,7 @@ export class WasiHost {
   private readonly umasks: UmaskCache;
   private making: { at: number; of: number | string } | undefined;
   private readonly turn = new Turn();
+  asksModes = false;
   private readonly started = performance.now();
   private cache: Record<string, WasiFunction> | undefined;
 
@@ -1051,7 +1052,7 @@ export class WasiHost {
 
   private unasked<T>(path: string, make: (id: string | undefined) => T): T {
     const { fs } = this.o;
-    if (!fs.owners || !fs.settle) return make(undefined);
+    if (!this.asksModes || !fs.owners || !fs.settle) return make(undefined);
     const id = `${Math.random()}:${this.turn.imported}`;
     this.turn.makes((asked) => fs.settle?.(path, id, asked));
     return make(id);

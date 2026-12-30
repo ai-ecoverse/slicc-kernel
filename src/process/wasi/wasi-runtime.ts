@@ -496,8 +496,11 @@ function report(stats: WasiStats, sys: { write(fd: number, bytes: Uint8Array): u
 const START_STACK = 0;
 const START_STACK_SIZE = 56;
 
+const importsFrom = (module: WebAssembly.Module, name: string): boolean =>
+  WebAssembly.Module.imports(module).some((i) => i.module === name);
+
 function isWasix(module: WebAssembly.Module): boolean {
-  return WebAssembly.Module.imports(module).some((i) => i.module === WASIX);
+  return importsFrom(module, WASIX);
 }
 
 const MIN_THREAD_STACK = 4096;
@@ -573,6 +576,7 @@ async function instantiate(
 }> {
   const driver = new AsyncifyDriver(host.mem);
   const wasixHost = isWasix(module) ? new WasixHost(host, driver, module) : undefined;
+  host.asksModes = wasixHost !== undefined || importsFrom(module, 'slicc_fs');
   if (wasixHost) {
     wasixHost.threads = threads;
     wasixHost.signals = signals;
