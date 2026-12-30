@@ -9,8 +9,12 @@ import {
 const KEY = 'little-room';
 const SLOTS = 4096;
 
+export const refusals = () => Atomics.load(room, SLOTS + 1);
+export const tries = () => refusals() + Atomics.load(room, SLOTS + 2);
+let room;
+
 if (isMainThread) {
-  const room = new Int32Array(new SharedArrayBuffer(4 * (SLOTS + 1)));
+  room = new Int32Array(new SharedArrayBuffer(4 * (SLOTS + 3)));
   Atomics.store(room, 0, Number(process.env.ROOM_GIB) * 16384);
   setEnvironmentData(KEY, room.buffer);
   process.on('worker', async (worker) => {
@@ -19,16 +23,18 @@ if (isMainThread) {
     Atomics.add(room, 0, Atomics.exchange(room, id, 0));
   });
 } else {
-  const room = new Int32Array(getEnvironmentData(KEY));
+  room = new Int32Array(getEnvironmentData(KEY));
   const { Memory } = WebAssembly;
   WebAssembly.Memory = new Proxy(Memory, {
     construct(target, [spec]) {
       if (spec.shared) {
         if (Atomics.sub(room, 0, spec.maximum) < spec.maximum) {
           Atomics.add(room, 0, spec.maximum);
+          Atomics.add(room, SLOTS + 1, 1);
           throw new RangeError('Out of memory');
         }
         Atomics.add(room, threadId, spec.maximum);
+        Atomics.add(room, SLOTS + 2, 1);
       }
       return new target(spec);
     },

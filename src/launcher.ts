@@ -120,6 +120,7 @@ import {
   type ChildSpawnRequest,
   SpawnError,
   type SpawnGrant,
+  type Start,
 } from './kernel/children.ts';
 import { ClipboardBroker, type ClipboardHook } from './kernel/clipboard.ts';
 import { type DeviceHook, DeviceNodes } from './kernel/devices.ts';
@@ -787,6 +788,7 @@ interface StartRequest {
   pinned?: SudoFiles | undefined;
   quietOom?: boolean | undefined;
   regain?: (memory: Uint8Array) => void;
+  link?: Start | undefined;
   program: Program;
   argv0: string;
   exe?: string;
@@ -3893,7 +3895,8 @@ export class Launcher {
             rootId,
           });
         },
-        req.ppid
+        req.ppid,
+        req.link
       ).finally(() => {
         if (inherited === undefined) this.cwds.release(cwdSlot);
       });
@@ -4232,15 +4235,21 @@ export class Launcher {
     program: Program,
     fds: FdTable,
     start: (fds: FdTable, quietOom?: boolean) => WasmProcessHandle | Promise<WasmProcessHandle>,
-    ppid?: number
+    ppid?: number,
+    link?: Start
   ): Promise<WasmProcessHandle> {
     const wasm = program.abi !== 'js';
     const big = reserves(program);
-    for (;;) {
-      await this.memories.admit().catch(async (err) => {
+    for (let tries = 0; ; tries++) {
+      await this.memories.admit(link?.orphaned).catch(async (err) => {
         await fds.closeAll();
         throw err;
       });
+      if (link?.mayTry(tries > 0) === false) {
+        this.memories.ended();
+        await fds.closeAll();
+        throw new SpawnError('EINTR');
+      }
       const release = await this.reserved(program, fds, ppid);
       const counted = (handle: WasmProcessHandle) => {
         void handle.exited.finally(() => this.memories.ended());
@@ -4280,7 +4289,10 @@ export class Launcher {
       this.traceAdmitted(handle.pid, false);
       this.bigMemories.left(handle.pid);
       if (ppid !== undefined) this.reaped(handle.pid, ppid);
-      await (big ? this.roomFor(ppid, since) : this.memories.refused()).catch(async (err) => {
+      await (big
+        ? this.roomFor(ppid, since, link?.orphaned)
+        : this.memories.refused(link?.orphaned)
+      ).catch(async (err) => {
         await fds.closeAll();
         throw err;
       });
@@ -4293,8 +4305,13 @@ export class Launcher {
     return quietOom === true;
   }
 
-  private async roomFor(ppid: number | undefined, since: number): Promise<void> {
-    if (await this.bigMemories.freed(this.jobs.above(ppid), since)) return;
+  private async roomFor(
+    ppid: number | undefined,
+    since: number,
+    orphaned?: AbortSignal
+  ): Promise<void> {
+    if (await this.bigMemories.freed(this.jobs.above(ppid), since, orphaned)) return;
+    if (orphaned?.aborted) throw new SpawnError('EINTR');
     this.messages.told(
       'no room for the memory of another program: too many programs with a large memory at once'
     );
@@ -4302,6 +4319,7 @@ export class Launcher {
   }
 
   private mayStart(req: StartRequest): void {
+    if (req.link?.mayTry(false) === false) throw new SpawnError('EINTR');
     if (this.leaseImage && req.cred.euid === 0)
       throw fsError('EACCES', 'lease CLI may not run as root');
     if (this.disposing) throw fsError('EACCES', 'lease job ended');
@@ -4475,6 +4493,7 @@ export class Launcher {
       ...this.shownIds(req),
     });
     this.processes.set(pid, handle);
+    req.link?.tried(handle);
     this.sealed.sessions.join(pid, context.sealedScrubs);
     this.creds.set(pid, { cred: handle.cred, dumpable: handle.dumpable });
     this.marks(pid, req, context);
@@ -4980,6 +4999,7 @@ export class Launcher {
           ...(deciding ? { decided: deciding.promise } : {}),
           cwd: req.cwd,
           directory: req.directory,
+          link: req.start,
           ...redeemed,
           fds,
           report,
@@ -5313,7 +5333,7 @@ export class Launcher {
       cpuSpent: _spent,
       ...image
     } = parent;
-    return async (state, given) => {
+    return async (state, given, link) => {
       const limits = this.limitsOf(ppid);
       const umask = this.umaskOf(ppid);
       const dumpable = this.creds.get(ppid)?.dumpable() ?? false;
@@ -5329,6 +5349,7 @@ export class Launcher {
           fds,
           ppid,
           fork: forkInCwd(state, cwd),
+          link,
           regain: (memory) => {
             state.memory = memory;
           },
@@ -5346,7 +5367,7 @@ export class Launcher {
         });
       };
       try {
-        return childHandle(await this.admitted(parent.program, given, fresh, ppid));
+        return childHandle(await this.admitted(parent.program, given, fresh, ppid, link));
       } finally {
         this.cwds.release(slot);
       }

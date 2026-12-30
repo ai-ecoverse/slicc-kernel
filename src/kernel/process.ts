@@ -1583,6 +1583,7 @@ export class WasmProcess {
   die(): void {
     if (this.dying) return;
     this.dying = true;
+    void this.children.endStarts();
     this.ended.abort();
     for (const child of this.setupChildren ?? []) child.die();
     this.halt.abort();
@@ -4677,6 +4678,7 @@ export class WasmProcess {
     for (const [target, sig] of this.deathSignals) this.sendDeath(target, sig);
     this.deathSignals.clear();
     this.children.orphan((pid) => this.options.onReap?.(pid));
+    await this.children.endStarts();
     await this.stampClipboards();
     await this.fds.closeAll(this.options.unheard);
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);

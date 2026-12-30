@@ -65,19 +65,19 @@ export class WasmMemories {
     return ceiling !== undefined && this.live + MARGIN >= ceiling;
   }
 
-  async admit(): Promise<void> {
+  async admit(orphaned?: AbortSignal): Promise<void> {
     for (let ceiling = this.ceiling(); ceiling !== undefined && this.live >= ceiling; ) {
-      if (!(await this.changed())) throw new SpawnError('EAGAIN');
+      if (!(await this.changed(orphaned))) throw new SpawnError('EAGAIN');
       ceiling = this.ceiling();
     }
     this.live += 1;
     this.progress();
   }
 
-  async refused(): Promise<void> {
+  async refused(orphaned?: AbortSignal): Promise<void> {
     const ceiling = this.ceiling();
     if (ceiling === undefined || this.live >= ceiling) return;
-    if (!(await this.changed())) throw new SpawnError('EAGAIN');
+    if (!(await this.changed(orphaned))) throw new SpawnError('EAGAIN');
   }
 
   private progress(): void {
@@ -86,18 +86,20 @@ export class WasmMemories {
     for (const wake of waiters) wake();
   }
 
-  private changed(): Promise<boolean> {
-    return new Promise((resolve) => {
-      const wake = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(() => {
-        this.waiters.delete(wake);
-        resolve(false);
-      }, this.idleMs);
-      this.waiters.add(wake);
-    });
+  private async changed(orphaned?: AbortSignal): Promise<boolean> {
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const wake = () => resolve(true);
+    const late = () => resolve(false);
+    const timer = setTimeout(late, this.idleMs);
+    this.waiters.add(wake);
+    orphaned?.addEventListener('abort', late, { once: true });
+    try {
+      return !orphaned?.aborted && (await promise);
+    } finally {
+      clearTimeout(timer);
+      this.waiters.delete(wake);
+      orphaned?.removeEventListener('abort', late);
+    }
   }
 }
 
@@ -132,7 +134,7 @@ export class BigMemories {
     for (const wake of this.waiters.keys()) wake();
   }
 
-  async freed(above: ReadonlySet<number>, since: number): Promise<boolean> {
+  async freed(above: ReadonlySet<number>, since: number, orphaned?: AbortSignal): Promise<boolean> {
     let wake = (): void => {};
     let late = false;
     const woken = () => wake();
@@ -141,9 +143,10 @@ export class BigMemories {
       wake();
     }, this.idleMs);
     this.waiters.set(woken, above);
+    orphaned?.addEventListener('abort', woken, { once: true });
     try {
       while (this.ends === since) {
-        if (late || this.hopeless(woken, above)) return false;
+        if (late || orphaned?.aborted || this.hopeless(woken, above)) return false;
         await new Promise<void>((resolve) => {
           wake = resolve;
         });
@@ -151,6 +154,7 @@ export class BigMemories {
       return true;
     } finally {
       clearTimeout(timer);
+      orphaned?.removeEventListener('abort', woken);
       this.waiters.delete(woken);
     }
   }

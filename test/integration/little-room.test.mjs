@@ -8,9 +8,23 @@ import { HOSTS } from './packages.mjs';
 const GROUP = (n) =>
   `for i in $(seq ${n}); do python3 /s/sleeps.py 1 & done; for p in $(jobs -p); do wait $p || echo failed; done`;
 
+const LADDER = 3;
 const entry = new URL('little-room-async.mjs', import.meta.url).href;
 const hook = new URL('little-room.mjs', import.meta.url).href;
 const programs = fileURLToPath(new URL('little-room-programs.mjs', import.meta.url));
+
+const kills = fileURLToPath(new URL('little-room-kills.mjs', import.meta.url));
+
+async function killedInWait(options, how, kill) {
+  const patient = { wasmMemories: { idleMs: 300_000 }, asyncProcess: { entry }, ...options };
+  const args = ['--import', hook, kills, JSON.stringify([patient, how, kill])];
+  const { stdout } = await promisify(execFile)(process.execPath, args, {
+    env: { ...process.env, ROOM_GIB: '1.2' },
+    timeout: 40_000,
+    killSignal: 'SIGKILL',
+  });
+  return JSON.parse(stdout);
+}
 
 async function inRoom(gib, options, argv, env = {}) {
   const room = { wasmMemories: { idleMs: 20_000 }, asyncProcess: { entry }, ...options };
@@ -51,6 +65,26 @@ for (const { name, options, skip } of HOSTS) {
       assert.deepEqual(lines.sort(), ['0', 'Resource temporarily unavailable']);
     }
   );
+
+  for (const [how, what] of [
+    ['exec', 'an exec'],
+    ['spawn', 'its child'],
+  ])
+    row(
+      `a program that is killed while ${what} waits for room takes that start with it`,
+      async () => {
+        for (const [kill, status] of [
+          ['KILL', 137],
+          ['TERM', 143],
+          ['group', 137],
+          ['interrupt', 130],
+        ])
+          assert.deepEqual(
+            [kill, ...(await killedInWait(options, how, kill))],
+            [kill, status, 0, 0, 0, '1', LADDER]
+          );
+      }
+    );
 
   row('a forked child waits for room too, and gets its parent’s memory', async () => {
     const env = { PYTHON_FORK: 'true' };

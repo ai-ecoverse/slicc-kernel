@@ -22,6 +22,13 @@
    copy (kword) can be stale. Messages and replies keep their order, so what was raised before
    Adopt has arrived when the reply does.
 
+   While the new image loads it is not there yet (image = "none"), its worker has been started (Try,
+   "tries"), or the browser had no room for its memory (Full) and it waits for that ("waits"), to be
+   tried once more (Again, "again"; MemoryRoom has who waits for whom). Report is the moment the old
+   program's end is told. Until then the kernel ends an image that is under way (Cut: Start.end by
+   ChildTable.endStarts, FixStart) and takes a waiting one out of the wait (Drop: BigMemories.freed,
+   FixWait).
+
    Kill is the end of the old program while the new image loads, by SIGKILL, a default action or
    its CPU limit; the kernel then ends the new image (newKilled).
 
@@ -36,7 +43,8 @@
    was already pending there, or dropped. Once: no signal is handled by both programs. Silent:
    the caller delivers nothing once the exec has succeeded. Dropped: only a signal for the first
    thread alone is dropped. Apart: the new program doesn't get such a signal. NoOrphan: no new
-   image runs on when the old program was ended first. Settled: in the end each signal is handled,
+   image runs on when the old program was ended first. Together: once the old program's end is told,
+   no new image is there, waits, or is tried. Reported: it is told. Settled: in the end each signal is handled,
    merged or dropped, unless the old program was ended. OneStatus: the parent gets one status, not
    two. Told: it gets one.
 
@@ -44,12 +52,14 @@
    BrokenOwn leaves out the calling thread's own word, and Silent fails; BrokenFirst passes the
    first thread's word on as well, and Apart fails; BrokenCopy has the kernel pass on its own copy
    at Adopt rather than what the caller took, and Once fails on the async host; BrokenKill doesn't
-   end the new image, and NoOrphan fails; BrokenEarly ends the old program's worker at Adopt, so
+   end the new image, and NoOrphan fails; BrokenStart tells the old program's end although the new
+   image is there, and BrokenWait although it still waits for memory (killed while waiting for
+   memory), and Together fails in both; BrokenEarly ends the old program's worker at Adopt, so
    what is pending there is never passed on, and Settled fails; BrokenTwice takes each status, and
    OneStatus fails; BrokenReachTake, BrokenReachForward,
-   BrokenReachDrop and BrokenReachFree show that another thread can take a signal between Adopt
-   and the reply, that one is forwarded there, that one is dropped, and that a program whose
-   workers are gone gives its status.
+   BrokenReachDrop, BrokenReachWait and BrokenReachFree show that another thread can take a signal between Adopt
+   and the reply, that one is forwarded there, that one is dropped, that a program is killed
+   while its new image waits for memory, and that one whose workers are gone gives its status.
 
    Bounds: one exec, one signal number, three raises, one thread besides the caller that takes the
    process's signals. Left out: a signal the kernel has handed to another thread's own word, which
@@ -66,6 +76,15 @@
      src/kernel/process.ts WasmProcess.passPending 0f4ebc75
      src/kernel/process.ts WasmProcess.adoptExec 13cdbf90
      src/kernel/process.ts WasmProcess.signalOutcome e8360fee
+     src/kernel/children.ts Start.end c68bc1e3
+     src/kernel/children.ts Start.mayTry ee310ccf
+     src/kernel/children.ts ChildTable.starting 13a56060
+     src/kernel/children.ts ChildTable.endStarts 84093e61
+     src/kernel/process.ts WasmProcess.die af8f57ac
+     src/kernel/process.ts WasmProcess.exit 797bbfb7
+     src/launcher.ts Launcher.mayStart 938095e3
+     src/launcher.ts Launcher.admitted 3e698e02
+     src/kernel/wasm-memories.ts BigMemories.freed f8de96ee
      src/kernel/host.ts Lease.end 7eb7c96b
      src/kernel/host.ts notifiers 4d9c5c08
      src/realm/sync-sab-wire.ts takeShared 9f890b89
@@ -75,16 +94,17 @@
 *)
 EXTENDS Naturals
 
-CONSTANTS Async, FixHand, FixOwn, FixFirst, FixProgram, FixKill, FixLate, FixDone
+CONSTANTS Async, FixHand, FixOwn, FixFirst, FixProgram, FixKill, FixLate, FixDone, FixStart, FixWait
 
 MaxRaises == 3
 Ids == 1..MaxRaises
 Kinds == {"process", "own", "first"}
 
 VARIABLES pc, word, own, first, kword, wire, taken, got, merged, dropped, aim, raises, killed,
-          newKilled, wrong, seen, captured, freed, newEnded, done, heard, told
+          newKilled, wrong, seen, captured, freed, newEnded, done, heard, told, image, gone
 
-ends == <<captured, freed, newEnded, done, heard, told>>
+load == <<image, gone>>
+ends == <<captured, freed, newEnded, done, heard, told, load>>
 vars == <<pc, word, own, first, kword, wire, taken, got, merged, dropped, aim, raises, killed,
           newKilled, wrong, seen, ends>>
 
@@ -98,6 +118,7 @@ Init == /\ pc = "loading"
         /\ seen = {}
         /\ captured \in BOOLEAN
         /\ freed = FALSE /\ newEnded = FALSE /\ done = FALSE /\ heard = FALSE /\ told = 0
+        /\ image = "none" /\ gone = FALSE
 
 Some(x) == IF x = 0 THEN {} ELSE {x}
 By(ids, who) == {<<i, who>> : i \in ids}
@@ -151,19 +172,21 @@ Kill == /\ pc = "loading" /\ ~killed
         /\ UNCHANGED <<pc, word, own, first, kword, wire, taken, got, merged, dropped, aim,
                        raises, newKilled, wrong, seen, ends>>
 
-Adopt == /\ pc = "loading"
+Adopt == /\ pc = "loading" /\ image \in {"tries", "again"}
          /\ pc' = "adopted"
          /\ newKilled' = (killed /\ FixKill)
          /\ freed' = (~FixLate /\ ~captured)
          /\ taken' = IF FixProgram THEN {} ELSE Some(IF Async THEN kword ELSE word)
          /\ word' = IF FixProgram \/ Async THEN word ELSE 0
          /\ UNCHANGED <<own, first, kword, wire, got, merged, dropped, aim, raises, killed,
-                        wrong, seen, captured, newEnded, done, heard, told>>
+                        wrong, seen, captured, newEnded, done, heard, told, load>>
 
-Refuse == /\ pc = "loading" /\ ~killed
+Refuse == /\ pc = "loading" /\ ~killed /\ image \in {"none", "waits"}
+          /\ image' = "none" /\ UNCHANGED gone
           /\ pc' = "failed"
           /\ UNCHANGED <<word, own, first, kword, wire, taken, got, merged, dropped, aim, raises,
-                         killed, newKilled, wrong, seen, ends>>
+                         killed, newKilled, wrong, seen, captured, freed, newEnded, done,
+                         heard, told>>
 
 Reply ==
   LET mine == Some(own) \cup (IF FixProgram THEN Some(word) ELSE {})
@@ -197,18 +220,18 @@ Free == /\ pc = "passed" /\ ~captured /\ ~freed
         /\ freed' = TRUE
         /\ UNCHANGED <<pc, word, own, first, kword, wire, taken, got, merged, dropped, aim,
                        raises, killed, newKilled, wrong, seen, captured, newEnded, done, heard,
-                       told>>
+                       told, load>>
 
 NewEnd == /\ pc \in {"adopted", "taken", "passed"} /\ ~newEnded
           /\ newEnded' = TRUE
           /\ UNCHANGED <<pc, word, own, first, kword, wire, taken, got, merged, dropped, aim,
                          raises, killed, newKilled, wrong, seen, captured, freed, done, heard,
-                         told>>
+                         told, load>>
 
 Finish == /\ told' = told + (IF done /\ FixDone THEN 0 ELSE 1)
           /\ done' = TRUE
           /\ UNCHANGED <<pc, word, own, first, kword, wire, taken, got, merged, dropped, aim,
-                         raises, killed, newKilled, wrong, seen, captured, freed, newEnded>>
+                         raises, killed, newKilled, wrong, seen, captured, freed, newEnded, load>>
 
 Tell == /\ pc = "passed" /\ freed /\ newEnded /\ ~heard
         /\ heard' = TRUE
@@ -222,11 +245,39 @@ KillNew == /\ pc = "passed" /\ ~done
            /\ UNCHANGED heard
            /\ Finish
 
+Same == UNCHANGED <<pc, word, own, first, kword, wire, taken, got, merged, dropped, aim, raises,
+                    killed, wrong, seen, captured, freed, newEnded, done, heard, told>>
+Image(from, to) == image = from /\ image' = to
+
+Try == /\ pc = "loading" /\ (killed => ~FixStart) /\ Image("none", "tries")
+       /\ Same /\ UNCHANGED <<newKilled, gone>>
+
+Full == /\ pc = "loading" /\ Image("tries", "waits")
+        /\ Same /\ UNCHANGED <<newKilled, gone>>
+
+Again == /\ pc = "loading" /\ (killed => ~FixWait) /\ Image("waits", "again")
+         /\ Same /\ UNCHANGED <<newKilled, gone>>
+
+Cut == /\ killed /\ FixStart /\ image \in {"tries", "again"}
+       /\ image' = "none" /\ newKilled' = (newKilled \/ pc # "loading")
+       /\ Same /\ UNCHANGED gone
+
+Drop == /\ killed /\ FixWait /\ Image("waits", "none")
+        /\ Same /\ UNCHANGED <<newKilled, gone>>
+
+Report == /\ killed /\ ~gone
+          /\ FixStart => image \notin {"tries", "again"}
+          /\ FixWait => image # "waits"
+          /\ gone' = TRUE
+          /\ Same /\ UNCHANGED <<newKilled, image>>
+
 Next == \/ \E kind \in Kinds : Raise(kind)
         \/ Forward \/ Arrive \/ OtherTake \/ Kill \/ Adopt \/ Refuse \/ Reply \/ Pass \/ Deliver
+        \/ Try \/ Full \/ Again \/ Cut \/ Drop \/ Report
         \/ Free \/ NewEnd \/ Tell \/ TellWorker \/ KillNew
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Adopt \/ Refuse) /\ WF_vars(Arrive) /\ WF_vars(Reply)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Adopt \/ Refuse) /\ WF_vars(Try \/ Again)
+        /\ WF_vars(Cut) /\ WF_vars(Drop) /\ WF_vars(Report) /\ WF_vars(Arrive) /\ WF_vars(Reply)
         /\ WF_vars(Pass) /\ WF_vars(Deliver) /\ WF_vars(Free) /\ WF_vars(Tell \/ TellWorker)
 
 Raised == 1..raises
@@ -239,7 +290,8 @@ TypeOK == /\ pc \in {"loading", "adopted", "failed", "taken", "passed"}
           /\ taken \subseteq Ids /\ merged \subseteq Ids /\ dropped \subseteq Ids
           /\ got \subseteq Ids \X {"old", "new"}
           /\ raises \in 0..MaxRaises
-          /\ {killed, newKilled, wrong, captured, freed, newEnded, done, heard} \subseteq BOOLEAN
+          /\ {killed, newKilled, wrong, captured, freed, newEnded, done, heard, gone} \subseteq BOOLEAN
+          /\ image \in {"none", "tries", "waits", "again"}
           /\ told \in 0..2
 
 Kept == Raised \subseteq (Waiting \cup taken \cup Handled \cup merged \cup dropped)
@@ -250,6 +302,8 @@ Apart == \A i \in Ids : <<i, "new">> \in got => aim[i] # "first"
 NoOrphan == killed /\ pc # "loading" => newKilled
 
 OneStatus == told <= 1
+Together == gone => image = "none"
+Reported == killed ~> gone
 
 Settled == <>[](killed \/ Raised = Handled \cup merged \cup dropped)
 Told == (pc = "passed" /\ newEnded) ~> told >= 1
@@ -257,5 +311,6 @@ Told == (pc = "passed" /\ newEnded) ~> told >= 1
 NotReachTake == "take" \notin seen
 NotReachForward == "forward" \notin seen
 NotReachFree == ~(freed /\ told = 1)
+NotReachWait == ~(killed /\ image = "waits")
 NotReachDrop == "drop" \notin seen
 ====
