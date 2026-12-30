@@ -58,6 +58,7 @@ export interface ProcessListing {
   processes: ProcessInfo[];
   load?: readonly [number, number, number];
   cpu?: { utime: number; stime: number; idle: number };
+  messages?: string;
   wasm?: { live: number; ceiling: number; source?: string };
   peers?: number;
   fsCalls?: number;

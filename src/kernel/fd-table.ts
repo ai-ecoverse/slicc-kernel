@@ -738,13 +738,13 @@ export class FdTable {
     await Promise.all([...files].map((file) => (file.sync ?? file.flush)?.call(file)));
   }
 
-  async closeAll(): Promise<void> {
+  async closeAll(unheard: (err: unknown) => void = lost): Promise<void> {
     const files = [...this.fds.values()];
     if (this.watching) for (const fd of this.watching.keys()) this.removed(fd);
     this.fds.clear();
     this.cloexec.clear();
     this.handles?.clear();
     const closing = files.map((file) => Promise.resolve().then(() => file.release()));
-    await Promise.all(closing.map((closed) => closed.catch(lost)));
+    await Promise.all(closing.map((closed) => closed.catch(unheard)));
   }
 }

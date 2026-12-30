@@ -139,6 +139,7 @@ import { InodeTimes } from './inode-times.ts';
 import type { JobTable, TerminalClaim } from './jobs.ts';
 import type { KernelLocks } from './lock-service.ts';
 import type { LockKind } from './locks.ts';
+import { because } from './messages.ts';
 import { HTTP_OPS, type HttpHandles, type HttpSyscall } from './net/http-syscalls.ts';
 import { NO_TRANSPORT } from './net/network.ts';
 import { Resolver } from './net/resolver.ts';
@@ -432,7 +433,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'proc-fork'; state: ForkState; restart?: true }
   | { op: 'proc-kill'; pid: number; sig: number }
   | { op: 'thread-kill'; tid: number; sig: number }
-  | { op: 'proc-list' }
+  | { op: 'proc-list'; messages?: true }
   | { op: 'root-check' }
   | { op: 'mount-list' }
   | { op: 'binfmt-list' }
@@ -908,6 +909,10 @@ export interface WasmProcessOptions {
 
   replaced?: () => (status: number) => void;
 
+  messages?: () => { messages: string } | undefined;
+  unheard?: (err: unknown) => void;
+  unsaved?: (err: UnsavedError) => void;
+
   processes?: (viewer: Cred, child?: PlanningChild) => ProcessListing;
   reservePid?: (() => number) | undefined;
 
@@ -1307,7 +1312,7 @@ export class WasmProcess {
     this.options.jobs?.exec(this.pid, req.pid);
     this.options.directoryTickets?.close();
     this.execed?.();
-    await this.fds.closeAll();
+    await this.fds.closeAll(this.options.unheard);
     const ends = req.captured ? undefined : this.options.replaced?.();
     try {
       const waited = await this.children.wait(req.pid, false);
@@ -1674,7 +1679,7 @@ export class WasmProcess {
       }
       const code = (e as { code?: unknown } | null)?.code;
       if (typeof code === 'string' && /^E[A-Z]+$/.test(code)) {
-        return { ok: false, errno: code, message: code };
+        return because({ ok: false, errno: code, message: code }, e);
       }
       throw e;
     }
@@ -1985,6 +1990,7 @@ export class WasmProcess {
 
   async unsaved(err: unknown): Promise<void> {
     if (!(err instanceof UnsavedError)) return;
+    this.options.unsaved?.(err);
     await this.complainLine(`${this.options.clipboardName ?? 'kernel'}: ${err.text}`);
   }
 
@@ -4311,7 +4317,10 @@ export class WasmProcess {
         return {
           ok: true,
           kind: 'json',
-          json: this.options.processes?.(this.cred) ?? { boot: 0, processes: [] },
+          json: {
+            ...(this.options.processes?.(this.cred) ?? { boot: 0, processes: [] }),
+            ...(req.messages && this.cred.euid === 0 && this.options.messages?.()),
+          },
         };
       case 'mount-list':
         return { ok: true, kind: 'json', json: await this.mountList() };
@@ -4669,7 +4678,7 @@ export class WasmProcess {
     this.deathSignals.clear();
     this.children.orphan((pid) => this.options.onReap?.(pid));
     await this.stampClipboards();
-    await this.fds.closeAll();
+    await this.fds.closeAll(this.options.unheard);
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);
     await this.options.http?.closeAll();
   }

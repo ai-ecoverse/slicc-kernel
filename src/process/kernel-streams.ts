@@ -259,7 +259,7 @@ export interface ProcessSys {
   openClipboard?(flags: number): number;
   clipboardAbort?(fd: number): void;
   openEmbedder?(flags: number): number;
-  procList?(): ProcessListing;
+  procList?(messages?: true): ProcessListing;
   procFdOwner?(): ProcOwner;
   mountList?(): MountLine[];
   binfmtList?(): BinfmtLine[];

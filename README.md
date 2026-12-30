@@ -477,6 +477,14 @@ Serial ports the page can reach (Web Serial, in seven) appear as `/dev/ttyUSB<n>
 
 Every process has `/proc/<pid>/` with `cmdline`, `status`, `stat`, `fd/`, `cwd`, `exe` and the rest procps reads, so `ps` and `pgrep` work. `/proc/mounts`, `/proc/version` and a few `/proc/sys` files describe the kernel. With `users: 'enforce'`, `/proc/mounts` and a client's `mounts()` give `none` as a mount's source to a user it is not for. A source that is a path in the kernel, such as another user's private home, is for those who can enter it. Any other source, such as a folder of the computer (`hostfs`, `fsa`) or `s3://…`, is for those who can enter the mount itself. Root sees every source.
 
+When a program gets an I/O error or "No space left on device", the kernel keeps the reason, for example the browser's own error, in `/proc/sys/kernel/slicc_messages`:
+
+```sh
+sudo cat /proc/sys/kernel/slicc_messages
+```
+
+Each line has the time in UTC, the program with its pid, the call and the reason. The file holds the latest 200 messages, and a repeated one is counted. They are gone after a reload. Only root may read it, because the lines name files, and not through a connection that has only some folders.
+
 ### `/sys`
 
 A read-only tree describing the serial devices: `/sys/class/tty/<name>` with `dev` and `uevent`, and, for a device added with USB details (`sys: { idVendor, idProduct, … }`), the USB device directories with vendor, product and serial that Linux tools read.
