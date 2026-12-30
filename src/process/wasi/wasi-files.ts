@@ -933,7 +933,7 @@ function listed(
 ): void {
   const base = p === '/' ? '' : p;
   for (const [name, st] of list) {
-    if (!st) continue;
+    if (!st || st.typeOnly) continue;
     filled.set(st, asked);
     const at = `${base}/${name}`;
     cache.put(cache.lstats, at, st);

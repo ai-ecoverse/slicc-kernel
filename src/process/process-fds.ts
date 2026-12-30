@@ -13,6 +13,7 @@ import {
   type LiveLinkFs,
   linkLive,
   liveNodePath,
+  modeFromStat,
   removedDirectory,
 } from '../realm/live-vfs-fs.ts';
 import { withWriteHold } from '../realm/sync-fs-wire.ts';
@@ -317,7 +318,7 @@ function wrapperFactories(
             node as unknown as LiveFsNode,
             lease.current()
           ) as unknown as ProcessStream['node'];
-          stream.path = '/proc/self/fd/' + fd + '/.';
+          stream.path = '/proc/self/fd/' + fd + '/';
           return list();
         } catch (err) {
           return -errnoOf(err);
@@ -338,11 +339,17 @@ function keepingNames(Fs: ProcessFs, stream: ProcessStream, list: () => number):
   const { lookupNode } = Fs;
   if (!lookupNode) return list();
   const forListing: typeof lookupNode = (parent, name) => {
+    const listed = (parent as object) === stream.node;
+    const typed = listed ? (parent as unknown as LiveFsNode).live?.types?.get(name) : undefined;
+    if (typed)
+      return {
+        id: typed.ino ?? inodeOf(`${stream.path}/${name}`),
+        mode: modeFromStat(typed),
+      } as unknown as LiveFsNode;
     Fs.lookupNode = lookupNode;
     try {
       return lookupNode.call(Fs, parent, name);
     } catch (err) {
-      const listed = (parent as object) === stream.node;
       if (!listed || errnoOf(err) !== wasiErrno('ENOENT')) throw err;
       const gone = { id: inodeOf(`${stream.path}/${name}`), mode: S_IFREG };
       return gone as unknown as LiveFsNode;

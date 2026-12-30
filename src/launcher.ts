@@ -1160,6 +1160,10 @@ function appendedRoots(given: { append?: readonly string[] } | undefined): strin
   return [...roots];
 }
 
+function asSudo(reads: SudoReads | undefined): true | undefined {
+  return reads && !reads.descendant ? true : undefined;
+}
+
 function plainEnv(words: string[]): boolean {
   const next = words[1];
   if (baseName(words[0] ?? '') !== 'env' || next === undefined) return false;
@@ -2481,14 +2485,14 @@ export class Launcher {
       scope: string;
       reader?: Readonly<Cred> | undefined;
       reads?: SudoReads | undefined;
-      byEnv?: true | undefined;
+      plainRuns?: true | undefined;
     }
   ): Promise<{ words: string[]; kept: string[]; binfmts: string[] } | undefined> {
     const bang = shebang(head);
     if (bang) return { words: bang, kept: [], binfmts: [] };
     if (isWasm(head)) return undefined;
     const binfmt = await this.binfmtOf(script, head, who.scope, who.reader, who.reads);
-    if (!binfmt) return who.byEnv && { words: [SHELL], kept: [], binfmts: [] };
+    if (!binfmt) return who.plainRuns && { words: [SHELL], kept: [], binfmts: [] };
     const kept = binfmt.preserveArgv0 ? [who.argv0 ?? (who.argv[0] as string)] : [];
     return { words: [binfmt.command], kept, binfmts: [`${binfmt.pkg}/package.json`] };
   }
@@ -2634,7 +2638,7 @@ export class Launcher {
       folders?: Folders | undefined;
       env?: Readonly<Record<string, string>> | undefined;
       vars?: Record<string, string> | undefined;
-      byEnv?: true | undefined;
+      plainRuns?: true | undefined;
     },
     command: Command | undefined,
     depth = 0
@@ -2650,7 +2654,7 @@ export class Launcher {
     if (depth > MAX_INTERPRETERS) throw fsError('ELOOP', file);
     const line = await this.interpreterLine(words.words, cwd, who);
     if (!line) return undefined;
-    const { interp, args, env: byEnv, vars, elsewhere } = line;
+    const { interp, args, env: plainRuns, vars, elsewhere } = line;
     const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length), ...elsewhere]);
@@ -2673,7 +2677,7 @@ export class Launcher {
         walked,
         [called, ...passed],
         cwd,
-        { ...who, argv0: undefined, vars, byEnv },
+        { ...who, argv0: undefined, vars, plainRuns },
         next,
         depth + 1
       );
@@ -2766,7 +2770,19 @@ export class Launcher {
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
     if (!command && !file.startsWith('/')) relative?.();
-    const who = { scope, reader, may, reads, pid, rootWalk, relative, folders, env, ...given };
+    const who = {
+      scope,
+      reader,
+      may,
+      reads,
+      pid,
+      rootWalk,
+      relative,
+      folders,
+      env,
+      plainRuns: asSudo(reads),
+      ...given,
+    };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script) await this.stampChain(reads, script, cwd);
     return { planned: script && { ...script, script: true }, ...examined };

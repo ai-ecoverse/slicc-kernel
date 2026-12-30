@@ -474,6 +474,8 @@ A new user's pnpm settings, `~/.config/pnpm/config.yaml`, skip releases less tha
 
 **Sudo** is the kernel's own command. The policy is `/etc/sudoers` and `/etc/sudoers.d/`, in the kernel's own form or the common sudoers(5) subset, and by default lets members of `sudo` ask for any command. A request that needs approval goes to the page's `approve` hook, which answers `'once'`, `'always'` or `'deny'`. With no hook, it's denied. `visudo -c` checks a policy file before you install it. `sudo` elevates only under `'enforce'`.
 
+`sudo` runs a script without `#!` with `/bin/sh`. The rules are about the script's own name, not about `sh`.
+
 With `sudo`, a program started through a link that others can change gets its own name, not the link's, as `argv[0]`. If only root can change the link, it gets the name it always did, which for a program file is the link's. That goes for the interpreter of a script too. The name after `#!/usr/bin/env` is looked up on `sudo`'s own `PATH`, or on one that the line sets with `env -S PATH=…`, and what is found there is part of the approval.
 
 ### Protected paths

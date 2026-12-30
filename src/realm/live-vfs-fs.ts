@@ -90,6 +90,7 @@ interface LiveNodeState {
   id?: string;
 
   listed?: Map<string, SyncFsBridgeStat>;
+  types?: Map<string, SyncFsBridgeStat>;
   listedAt?: number;
   listedGen?: number | undefined;
 
@@ -279,7 +280,7 @@ function exactIn(node: LiveFsNode | null): boolean {
   return node?.mount.opts.bridge.owners === true;
 }
 
-function modeFromStat(st: SyncFsBridgeStat, exact = false): number {
+export function modeFromStat(st: SyncFsBridgeStat, exact = false): number {
   const type = st.isSymbolicLink
     ? S_IFLNK
     : st.isDirectory
@@ -1126,6 +1127,17 @@ function setattrDetached(h: LiveHelpers, node: LiveFsNode, attr: LiveSetAttr): v
   if (attr.size != null) h.truncate(node, attr.size);
 }
 
+function keepListed(
+  live: LiveFsNode['live'],
+  list: ReturnType<SyncFsPosixBridge['readdirStat']>,
+  at: { listedAt: number; listedGen: number | undefined }
+): void {
+  const listed = new Map<string, SyncFsBridgeStat>();
+  const types = new Map<string, SyncFsBridgeStat>();
+  for (const [name, st] of list) if (st) (st.typeOnly ? types : listed).set(name, st);
+  Object.assign(live, { ...at, listed, types });
+}
+
 function createNodeOps(h: LiveHelpers): LiveNodeOps {
   const { Fs, bridgeOf, call, metadataCall, makeNode, statOf, childPath, flushNode, truncate } = h;
   const { ensureLoaded } = h;
@@ -1279,9 +1291,7 @@ function createNodeOps(h: LiveHelpers): LiveNodeOps {
       const listedAt = performance.now();
       const listedGen = bridgeOf(node).changes?.now();
       const listed = call(() => bridgeOf(node).readdirStat(liveNodePath(node)));
-      node.live.listed = new Map();
-      Object.assign(node.live, { listedAt, listedGen });
-      for (const [name, st] of listed) if (st) node.live.listed.set(name, st);
+      keepListed(node.live, listed, { listedAt, listedGen });
       return ['.', '..', ...listed.map(([name]) => name)];
     },
     symlink(parent, newName, target) {

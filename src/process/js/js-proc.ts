@@ -11,7 +11,7 @@ import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import { descriptorPath } from '../fd-path.ts';
 import { MESSAGES_PATH, memorySource } from '../procfs.ts';
 import { normalize } from '../wasi/wasi-files.ts';
-import { inBinfmtMisc, inProc, ProcTree } from '../wasi/wasi-procfs.ts';
+import { inBinfmtMisc, inProc, ProcTree, sameImage } from '../wasi/wasi-procfs.ts';
 import {
   type DevStep,
   devAsync,
@@ -117,7 +117,7 @@ function* procNames(abs: string, pid: number): DevStep<string[]> {
   return who === 'self' || Number(who) === pid ? [...names, 'fd'].sort() : names;
 }
 
-const MAGIC_DIRS = /^\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root)$/;
+const MAGIC_DIRS = /^\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root|exe)$/;
 
 function* procStat(abs: string, pid: number): DevStep<SyncFsBridgeStat> {
   const tree = yield* processTree(abs, pid);
@@ -134,8 +134,7 @@ function* procStat(abs: string, pid: number): DevStep<SyncFsBridgeStat> {
   const st = parseSyncFsStat(
     yield { op: 'stat', path: target, ...(version !== undefined && { rootVersion: version }) }
   );
-  if (!st || (id !== undefined && directoryIdentity(st) !== id))
-    throw new JsCallError('ENOENT', abs);
+  if (!st || (id !== undefined && !sameImage(st, id))) throw new JsCallError('ENOENT', abs);
   return st;
 }
 
