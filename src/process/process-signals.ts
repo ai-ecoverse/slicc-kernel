@@ -50,7 +50,7 @@ export class SignalGate {
 
   private reporting = false;
 
-  private unwinding = false;
+  private over = false;
 
   private quieted = 0;
 
@@ -153,6 +153,10 @@ export class SignalGate {
     if (this.process) Atomics.store(this.header, SAB_I_TAKES, open ? 1 : 0);
   }
 
+  finish(): void {
+    this.over = true;
+  }
+
   deliveries(): number {
     return this.delivered;
   }
@@ -234,10 +238,7 @@ export class SignalGate {
     if (this.quieted > 0 || this.held) return;
     if (!own) this.share();
     const killed = Atomics.load(this.header, SAB_I_KILLED);
-    if (killed !== 0 && !this.unwinding && this.hooks.killed) {
-      this.unwinding = true;
-      this.hooks.killed(killed);
-    }
+    if (killed !== 0 && !this.over) this.hooks.killed?.(killed);
     const timers = Atomics.exchange(this.header, SAB_I_TIMERS, 0);
     const blocked = Atomics.load(this.header, SAB_I_BLOCKED);
     const taken = PENDING_WORDS.map((word) =>
