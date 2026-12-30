@@ -3,6 +3,7 @@ import { type DetachedShown, detachedInode } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath, inDevTree, inSys } from '../../fs/dev-removal.ts';
 import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
+import { begunOn } from '../../fs/replaced.ts';
 import { parentOf } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { BY_ID } from '../../kernel/devices.ts';
@@ -1681,10 +1682,16 @@ export class WasiFds {
         st
       );
     const size = ranged ?? (want === 2 ? st.size : undefined);
-    const buffer = new FileBuffer(io, path, empty, st.maxFile, size, st.version, watch).emptied(
-      (oflags & OFLAGS.TRUNC) !== 0,
-      made
-    );
+    const buffer = new FileBuffer(
+      io,
+      path,
+      empty,
+      st.maxFile,
+      size,
+      st.version,
+      watch,
+      st.stamp
+    ).emptied((oflags & OFLAGS.TRUNC) !== 0, made);
     buffer.slack.opened(st.metered, st.slack !== undefined);
     buffer.room = () => roomLeft(this.fs, buffer.path, buffer.handle);
     buffer.moved = (missing) => this.followRenames(missing);
@@ -1975,6 +1982,7 @@ function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'f
     ...(f.buffer.pin !== undefined
       ? { pin: { version: f.buffer.pin, size: f.buffer.size() } }
       : {}),
+    ...begunOn(f.run, f.buffer),
 
     ...(handle !== undefined ? { handle } : {}),
     ...(handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),

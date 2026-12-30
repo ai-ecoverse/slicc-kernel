@@ -58,6 +58,9 @@
                               bring fewer bytes than were asked for. With FixShort (Pages.ended)
                               the file then ends there for this worker, up to what it wrote
                               itself; without it, the page holds zeros up to the old size (Hole)
+                              If the kernel answers that the file isn't the one that was
+                              looked at (#3133), it rereads as on a change and asks again, so
+                              RFetch is then a later one; ReplacedRead has what that decides.
      LSeen, LRead             FileBuffer.load for a whole-file buffer: the check, and when the
                               buffer was dropped or never loaded, the position, then readFile
      Write, WFresh, WWrite    RangedFile.write from a descriptor open for reading: fresh(), then
@@ -129,15 +132,15 @@
      src/fs/changes.ts ChangeView.now a2a97d19
      src/fs/changes.ts ChangeView.changedSince ac6d7bcd
      src/fs/ranged.ts watchedChange 8de247ff
-     src/fs/ranged.ts RangedFile.constructor e1723c94
+     src/fs/ranged.ts RangedFile.constructor d7b40f0c
      src/fs/ranged.ts RangedFile.fresh 34a7c0fa
-     src/fs/ranged.ts RangedFile.reread a3a1b952
-     src/fs/ranged.ts RangedFile.wrote 839b0770
-     src/fs/ranged.ts RangedFile.fetch f2e9c6fb
-     src/fs/ranged.ts RangedFile.read 6c7f997b
-     src/fs/ranged.ts RangedFile.write 9da4b085
-     src/fs/ranged.ts RangedFile.truncate 7519e4e1
-     src/fs/ranged.ts RangedFile.flush 20b80dc2
+     src/fs/ranged.ts RangedFile.reread 239d848e
+     src/fs/ranged.ts RangedFile.wrote 63996b2c
+     src/fs/ranged.ts RangedFile.fetch b6d3020b
+     src/fs/ranged.ts RangedFile.read 94560ed6
+     src/fs/ranged.ts RangedFile.write aa2514c2
+     src/fs/ranged.ts RangedFile.truncate 43040cb7
+     src/fs/ranged.ts RangedFile.flush 91ec5fa5
      src/fs/pages.ts Pages.missing 3c558f06
      src/fs/pages.ts Pages.partial 702ebbe8
      src/fs/pages.ts Pages.fill dcbc779c
@@ -157,9 +160,9 @@
      src/process/wasi/wasi-files.ts FileBuffer.through ac6d4b6f
      src/process/wasi/wasi-files.ts FileBuffer.reread b3d3eb75
      src/process/wasi/wasi-files.ts FileBuffer.flush 0721b9f2
-     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 1a80e254
+     src/process/wasi/wasi-fds.ts WasiFds.freshBuffer 561ba600
      src/process/wasi/slicc-lock.ts lockImports 67dfdd69
-     src/realm/live-vfs-fs.ts rangedFileOf 5fe7b5e6
+     src/realm/live-vfs-fs.ts rangedFileOf 1917eed3
      src/realm/sync-fs-dispatch.ts created f3d6a76b
      src/kernel/host-ops.ts recordLock 46934039
      src/kernel/host-ops.ts grantedAcross 7c067f97
