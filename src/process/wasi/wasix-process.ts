@@ -281,6 +281,7 @@ export class WasixProcess {
   }
 
   exec(req: ChildRequest): never {
+    this.host.flushAll();
     const pid = this.spawn(req, true);
     const [, status] = this.call({ op: 'proc-exec', pid, tid: this.host.tid }) as [number, number];
     const sig = status & 0x7f;

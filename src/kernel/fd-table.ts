@@ -731,6 +731,13 @@ export class FdTable {
     return child;
   }
 
+  async storeOthers(kept: ReadonlySet<number>): Promise<void> {
+    const files = new Set<KernelFile>();
+    for (const [fd, { file }] of this.fds) if (!kept.has(fd)) files.add(file);
+    for (const [fd, { file }] of this.fds) if (kept.has(fd)) files.delete(file);
+    await Promise.all([...files].map((file) => (file.sync ?? file.flush)?.call(file)));
+  }
+
   async closeAll(unheard: (err: unknown) => void = lost): Promise<void> {
     const files = [...this.fds.values()];
     if (this.watching) for (const fd of this.watching.keys()) this.removed(fd);
