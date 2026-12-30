@@ -9,6 +9,7 @@ const never = () => new Promise(() => {});
 const parentOf = (path) => path.slice(0, path.lastIndexOf('/'));
 const baseOf = (path) => path.slice(path.lastIndexOf('/') + 1);
 const NODE_TRIALS = '/.slicc-room-';
+const COPIED_LATER_MS = 1000;
 const DEAD = Symbol('the tab has ended');
 
 export function webkitDisk(shared = sharedLocks()) {
@@ -134,6 +135,7 @@ export function webkitDisk(shared = sharedLocks()) {
             if (kind === 'directory' && (has(at, 'file') || under(at).length > 0))
               fail('UnknownError');
             moved(path, to);
+            if (to !== at) nodes.get(to).lastModified += COPIED_LATER_MS;
             path = to;
           }),
       };

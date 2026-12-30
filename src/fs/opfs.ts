@@ -4229,7 +4229,8 @@ export class OpfsFs implements KernelFs {
       const folder = source.handle?.kind === 'directory';
       if (target && (target.kind === 'directory') !== folder)
         return fsError(folder ? 'ENOTDIR' : 'EISDIR', to);
-      return folder ? err : RETRY;
+      if (folder) return err;
+      return (domName ?? name) === 'InvalidModificationError' ? fsError('EISDIR', to) : RETRY;
     } catch (why) {
       return missing(why) ? why : err;
     }
@@ -4269,9 +4270,12 @@ export class OpfsFs implements KernelFs {
   ): Promise<T> {
     if (!this.aside || handle?.kind !== 'file') return move();
     const from = { dir: await this.dir(parentOf(path)), name: baseOf(path) };
-    const { size, lastModified } = await this.io((handle as FileSystemFileHandle).getFile());
+    const size = await this.io((handle as FileSystemFileHandle).getFile()).then(
+      (file) => file.size,
+      () => undefined
+    );
     const moved = await move();
-    await checkLanding(from, to, { size, lastModified });
+    await checkLanding(from, to, size);
     return moved;
   }
 
