@@ -70,7 +70,7 @@
      src/fs/opfs.ts OpfsFs.chmodBound 981e0b2a
      src/fs/opfs.ts OpfsFs.carried f0692f4a
      src/fs/opfs.ts OpfsFs.handRights f3e23d23
-     src/fs/opfs.ts OpfsFs.moveTo fb48476f
+     src/fs/opfs.ts OpfsFs.moveTo d3586a72
      src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
      src/fs/opfs.ts sidecar 58ef653b
      src/fs/meta.ts MemoryMeta.move 6a5a7bb6
