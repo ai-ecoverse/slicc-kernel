@@ -4,7 +4,8 @@ import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
-import { type AtRoot, HeldPaths, type MountedFileExtent } from '../mount/mount-fs.ts';
+import { type AtRoot, HeldPaths, type HeldSet, type MountedFileExtent } from '../mount/mount-fs.ts';
+import { lost } from '../mount/unsaved.ts';
 import { holdsThread } from '../process/wasi/wasi-threads.ts';
 import { dispatchSyncFs, toErrno } from '../realm/sync-fs-dispatch.ts';
 import {
@@ -111,7 +112,7 @@ export interface WasmWorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   addEventListener(type: 'message' | 'error', handler: (event: MessageEvent) => void): void;
   removeEventListener(type: 'message' | 'error', handler: (event: MessageEvent) => void): void;
-  terminate(): void;
+  terminate(who?: string): void | Promise<void>;
 }
 
 export interface SpawnWasmOptions {
@@ -159,6 +160,7 @@ export interface SpawnWasmOptions {
   identity?: () => Promise<{ pid: number; ppid: number }>;
   onSyscall?: (req: WasmSyscall) => void;
   durable?: (() => void | Promise<void>) | undefined;
+  synced?: ((path: string) => Promise<void> | undefined) | undefined;
 
   settling?: () => boolean;
   program: Program;
@@ -208,7 +210,7 @@ export interface SpawnWasmOptions {
   binfmts?: (viewer: Cred) => Promise<BinfmtLine[]>;
   mount?: WasmProcessOptions['mount'];
   umount?: WasmProcessOptions['umount'];
-  held?: Set<HeldPaths>;
+  held?: HeldSet;
   unlinkGate?: PathGate;
   replacements?: Replacements;
   jobs?: JobTable;
@@ -680,7 +682,12 @@ function inherited(
   };
 }
 
-function heldBy(process: WasmProcess, holds: HeldPaths, replacements?: Replacements): void {
+function heldBy(
+  process: WasmProcess,
+  holds: HeldPaths,
+  { held, replacements }: Pick<SpawnWasmOptions, 'held' | 'replacements'>
+): void {
+  process.execed = () => held?.execed(holds);
   process.keptPath = (path) => holds.keptAt(path)?.hidden;
   process.keptHandle = (handle) => holds.keptFor(handle)?.hidden ?? holds.pathOf(handle);
   process.holdsHandle = (handle) => holds.holdsHandle(handle);
@@ -727,6 +734,15 @@ function holdingToken(
     ...(opts.renameSeq ? { renameSeq: opts.renameSeq } : {}),
     ...(opts.program.abi === 'wasi' && { preopened: opts.fds.preopened.bind(opts.fds) }),
     hold: holds.hold.bind(holds),
+    synced: (path) => process.untilDead(Promise.resolve(opts.synced?.(path))),
+    saved: async (quiet) => {
+      const saving = holds.takeSaving();
+      if (saving === undefined) return;
+      await process.untilDead(saving).catch(async (err: unknown) => {
+        if (!quiet) throw err;
+        await process.unsaved(err);
+      });
+    },
     accessOf: (handle) => holds.accessOf(handle),
     heldRef: holds.refOf.bind(holds),
     boundIno: holds.boundIno.bind(holds),
@@ -785,6 +801,7 @@ export function processOptions(
     devices: opts.devices,
     ...(opts.readonlyAt ? { readonlyAt: opts.readonlyAt } : {}),
     ...(opts.source ? { source: opts.source } : {}),
+    synced: opts.synced,
     noLinks: opts.noLinks,
     acts: opts.acts,
     claims: opts.claims,
@@ -877,8 +894,62 @@ export function threadInit(
   };
 }
 
-function settleExit(exit: Promise<unknown>, settle: (status: number) => void, code: number) {
-  void exit.catch(() => undefined).then(() => settle(code & 0xff));
+class EndingWorkers {
+  private readonly done = new Set<WasmWorkerLike>();
+  private readonly still = new Set<Promise<void>>();
+  private readonly dying: Dying;
+  private readonly who: string;
+  constructor(dying: Dying, who: string) {
+    this.dying = dying;
+    this.who = who;
+  }
+
+  said<T>(worker: WasmWorkerLike, code: T): T {
+    this.done.add(worker);
+    return code;
+  }
+
+  readonly end = (worker: WasmWorkerLike): void => {
+    const over = worker.terminate(this.who);
+    if (!over || (this.done.has(worker) && !this.dying.ending)) return;
+    this.still.add(over);
+    void over.then(() => this.still.delete(over));
+  };
+
+  async gone(): Promise<void> {
+    await Promise.all(this.still);
+  }
+}
+
+class Exit {
+  private readonly cut = Promise.withResolvers<void>();
+  private readonly process: WasmProcess;
+  private readonly workers: EndingWorkers;
+  private running = false;
+
+  constructor(process: WasmProcess, workers: EndingWorkers) {
+    this.process = process;
+    this.workers = workers;
+  }
+
+  signal(sig: number): void {
+    if (this.running && this.process.endsOn(sig)) this.cut.resolve();
+  }
+
+  start(
+    worker: WasmWorkerLike,
+    saving: ReadonlyArray<Promise<void> | undefined>,
+    settle: (status: number) => void,
+    code: number
+  ): void {
+    this.running = true;
+    this.workers.end(worker);
+    const saved = saving.map((one) => one?.catch(lost));
+    const over = Promise.all([this.process.exit().catch(() => undefined), ...saved]);
+    void Promise.race([over, this.cut.promise])
+      .then(() => this.workers.gone())
+      .then(() => settle(code & 0xff));
+  }
 }
 
 function readiness(abi: string | undefined): PromiseWithResolvers<boolean> {
@@ -966,25 +1037,27 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     holdsKept: async (path) =>
       path.includes(`/${UNLINKED_DIR}/`) && (holds.keeps(path) || (await process.holds(path))),
   });
-  heldBy(process, holds, opts.replacements);
+  heldBy(process, holds, opts);
   const worker = opts.createWorker();
   const dying = new Dying();
+  const workers = new EndingWorkers(dying, `${opts.argv0} (pid ${opts.shownPid ?? opts.pid})`);
   const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi, opts.atRoot);
   const clocks = new ProcessClocks(sab, opts.program.abi !== 'js', process);
   const responder = attachSyncSabResponder(worker, sab, token, {
     dispatch: clocks.timed(undefined, dispatch),
   });
   const lane = opts.program.abi === 'js' ? openLane(token, dispatch) : undefined;
-  const jsThreads = jsThreadsOf(opts, process, token, dispatch, clocks, header);
+  const jsThreads = jsThreadsOf(opts, process, token, dispatch, clocks, header, workers.end);
 
   const { promise: exited, resolve: settle } = Promise.withResolvers<number>();
   let done = false;
   let cpu: CpuLimit | undefined;
   const crash = new CrashSlot((message) => crashReport(process, opts.onError, message));
   let endedBy: number | undefined;
+  const exit = new Exit(process, workers);
 
   const finish = (code: number, sig?: number): void => {
-    if (done) return;
+    if (done) return void exit.signal(SIG.KILL);
     if (crash.status && !crash.reported) return;
     done = true;
     started(true);
@@ -1001,21 +1074,19 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     responder.dispose();
     lane?.dispose();
     revokeSyncFsToken(token);
-    opts.held?.delete(holds);
-    worker.terminate();
-    settleExit(process.exit(), settle, code);
+    exit.start(worker, opts.held?.ended(holds) ?? [], settle, code);
   };
   const exitNow = (code: number): void => {
-    queueMicrotask(() => finish(...dying.status(code)));
+    queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
   };
-  const handle = (data: WorkerSays | undefined): void => {
+  const handle = (data: WorkerSays | undefined, from = worker): void => {
     if (data?.type === WASM_PROCESS_READY) {
       started(true);
     } else if (outOfMemory(opts, data)) {
       started(false);
       finish(NO_MEMORY);
     } else if (data?.type === WASM_PROCESS_EXIT) {
-      finish(...dying.status(data.code));
+      finish(...dying.status(workers.said(from, data.code)));
     } else if (data?.type === WASM_PROCESS_ERROR) {
       const status = dying.status(data.code);
       if (dying.ending) finish(...status);
@@ -1062,8 +1133,8 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     const onThreadMessage = (event: MessageEvent): void => {
       const data = event.data as WorkerSays | undefined;
-      if (data?.type === WASM_THREAD_EXIT) endThread(tid);
-      else handle(data);
+      if (data?.type === WASM_THREAD_EXIT) endThread(workers.said(tw, tid));
+      else handle(data, tw);
     };
     tw.addEventListener('message', onThreadMessage);
     tw.addEventListener('error', onError);
@@ -1073,7 +1144,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       tw.removeEventListener('error', onError);
       calls.close();
       tresponder.dispose();
-      tw.terminate();
+      workers.end(tw);
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };
@@ -1083,6 +1154,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     else dying.start(code, sig, header, process, () => finish(code, sig));
   };
   const signal = (sig: number, info?: SigInfo, first?: boolean): void => {
+    exit.signal(sig);
     if (process.signal(sig, info, first) === 'terminate')
       terminate(sig === SIG.KILL ? 137 : 128 + sig, sig);
   };
@@ -1143,7 +1215,8 @@ function jsThreadsOf(
   token: string,
   dispatch: (req: SyncSabDispatchRequest, block?: () => void) => Promise<SyncFsResult>,
   clocks: ProcessClocks,
-  header: Int32Array
+  header: Int32Array,
+  endWorker: (worker: WasmWorkerLike) => void
 ): JsThreads | undefined {
   if (opts.program.abi !== 'js') return undefined;
   const wakes = new Set<Int32Array>();
@@ -1152,6 +1225,7 @@ function jsThreadsOf(
     wakes,
     cap: jsThreadCap(opts.env),
     createWorker: opts.createWorker,
+    endWorker,
     init: (sab, lane) =>
       processInit(opts, sab, process.umask, copyCred(process.cred), lane) as JsProcessInitMsg,
     openLane: (laneDispatch) => openLane(token, laneDispatch),

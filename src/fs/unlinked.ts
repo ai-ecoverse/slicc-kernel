@@ -63,12 +63,15 @@ export class PathMarks {
   private readonly topOf: (path: string) => string;
   private readonly stuck: (top: string) => boolean;
   private readonly turns: () => boolean;
+  readonly shared: () => boolean;
 
   constructor(
     topOf: (path: string) => string = () => '/',
     stuck: (top: string) => boolean = () => false,
-    turns: () => boolean = () => true
+    turns: () => boolean = () => true,
+    shared: () => boolean = () => false
   ) {
+    this.shared = shared;
     this.topOf = topOf;
     this.stuck = stuck;
     this.turns = turns;
@@ -556,7 +559,8 @@ export class UnlinkedKeeper {
       ...LOOKUP_OPS.reduce<Partial<KernelFs>>((all, name) => Object.assign(all, looking(name)), {}),
       links: (path) => mayLink(fs, path),
       stat: (path, options) => unreplaced(path, async () => counted(await fs.stat(path, options))),
-      lstat: (path) => unreplaced(path, async () => counted(await fs.lstat(path))),
+      lstat: (path, options) =>
+        unreplaced(path, async () => counted(await fs.lstat(path, options))),
       async rm(path, options) {
         const target = await entryKey(fs.resolvePath('/', path));
         const valid = () => keeper.removable(target, options);
@@ -618,9 +622,9 @@ export class UnlinkedKeeper {
       }),
       symlink: (target, path, owner) =>
         keeper.marks.around([fs.resolvePath('/', path)], () => fs.symlink(target, path, owner)),
-      readdir: async (path) => visible(await fs.readdir(path)),
-      readdirStat: async (path) =>
-        (await fs.readdirStat(path))
+      readdir: async (path, options) => visible(await fs.readdir(path, options)),
+      readdirStat: async (path, options) =>
+        (await fs.readdirStat(path, options))
           .filter(([name]) => name !== UNLINKED_DIR)
           .map(([name, st]) => [name, st && counted(st)]),
     };

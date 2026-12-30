@@ -164,6 +164,24 @@ export function vacatedAt(
   };
 }
 
+export const CLOSED_GONE = 'closed-files-gone';
+
+const ALL_READ = 0o444;
+
+const closed = ({ vacated, link, mode }: MetaEntry): boolean =>
+  !vacated && link === undefined && mode !== undefined && (mode & ALL_READ) !== ALL_READ;
+
+function closedGone(gone: readonly MetaEntry[]): MetaEntry[] {
+  return gone.some(closed) ? [{ path: CLOSED_GONE, made: freshInode(CLOSED_GONE) }] : [];
+}
+
+function closedLeft(was: MetaEntry | undefined, now: MetaEntry | undefined): MetaEntry[] {
+  const stays = now !== undefined && closed(now) && now.ino === was?.ino;
+  return was && !stays ? closedGone([was]) : [];
+}
+
+const pathsIn = (marks: readonly MetaEntry[]) => marks.map(({ path }) => path);
+
 export function rowsAfterRemove(gone: readonly MetaEntry[], left?: MetaEntry): MetaEntry[] {
   const dying = new Set(gone.map(({ ino }) => ino));
   const taken = gone.filter((entry) => entry.taken && !dying.has(inodeOf(entry.path)));
@@ -213,7 +231,7 @@ export class MemoryMeta implements MetaStore {
   }
 
   async get(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
-    return paths.map((path) => this.entries.get(path));
+    return paths.map((path) => (path === CLOSED_GONE ? this.closedGone : this.entries.get(path)));
   }
 
   async fresh(paths: readonly string[]): Promise<Array<MetaEntry | undefined>> {
@@ -221,7 +239,10 @@ export class MemoryMeta implements MetaStore {
   }
 
   async update(path: string, change: MetaChange): Promise<void> {
-    this.set(path, change(this.entries.get(path)));
+    const was = this.entries.get(path);
+    const now = change(was);
+    this.set(path, now);
+    this.mark(closedLeft(was, now));
   }
 
   private set(path: string, entry: MetaEntry | undefined): void {
@@ -229,6 +250,12 @@ export class MemoryMeta implements MetaStore {
       throw Object.assign(new Error('metadata quota'), { code: 'ENOSPC' });
     if (entry) this.entries.set(path, entry);
     else this.entries.delete(path);
+  }
+
+  private closedGone: MetaEntry | undefined;
+
+  private mark(marks: readonly MetaEntry[]): void {
+    this.closedGone = marks[0] ?? this.closedGone;
   }
 
   private tree(path: string): MetaEntry[] {
@@ -262,15 +289,15 @@ export class MemoryMeta implements MetaStore {
       throw Object.assign(new Error('metadata quota'), { code: 'ENOSPC' });
     for (const { path } of [...carried, ...replaced]) this.entries.delete(path);
     for (const entry of rows) this.set(entry.path, entry);
+    this.mark(closedGone([...carried, ...replaced]));
   }
 
   async remove(paths: readonly string[], left?: MetaEntry): Promise<void> {
-    const rows = rowsAfterRemove(
-      paths.flatMap((path) => this.tree(path)),
-      left
-    );
+    const gone = paths.flatMap((path) => this.tree(path));
+    const rows = rowsAfterRemove(gone, left);
     for (const path of paths) this.entries.deleteTree(path);
     for (const entry of rows) this.set(entry.path, entry);
+    this.mark(closedGone(gone));
   }
 
   absent(path: string): boolean {
@@ -472,13 +499,17 @@ export class IndexedDbMeta implements MetaStore {
     const [transaction, store] = this.transaction('readwrite');
     const request = store.get(path);
     let next: MetaEntry | undefined;
+    let marks: MetaEntry[] = [];
     request.onsuccess = () => {
-      next = change(request.result);
+      const was = request.result as MetaEntry | undefined;
+      next = change(was);
       if (next) store.put(next);
       else store.delete(path);
+      marks = closedLeft(was, next);
+      for (const mark of marks) store.put(mark);
     };
     await settle(transaction, () => undefined);
-    this.changed({ paths: [path] });
+    this.changed({ paths: [path, ...pathsIn(marks)] });
     this.cache.set(path, next ?? null);
   }
 
@@ -508,6 +539,10 @@ export class IndexedDbMeta implements MetaStore {
           if (entry === request.result) return;
           if (entry) store.put(entry);
           else store.delete(path);
+          for (const mark of closedLeft(request.result, entry)) {
+            next.set(mark.path, mark);
+            store.put(mark);
+          }
         };
         if (request.result || !onVacatedAncestor) return write();
         checkAncestor(store, parentOf(path), write, onVacatedAncestor);
@@ -549,12 +584,15 @@ export class IndexedDbMeta implements MetaStore {
     const carried = readTree(store, from);
     let applied = false,
       order: number | undefined,
+      marks: MetaEntry[] = [],
       failure: unknown;
     carried.last.onsuccess = () => {
       let rows: ReturnType<typeof rowsAfterMove>;
       try {
         if (accept && !accept()) return;
-        rows = rowsAfterMove(from, to, root, carried.rows(), replaced?.rows() ?? [], left);
+        const [mine, over] = [carried.rows(), replaced?.rows() ?? []];
+        rows = rowsAfterMove(from, to, root, mine, over, left);
+        marks = closedGone([...mine, ...over]);
       } catch (err) {
         failure = err;
         transaction.abort();
@@ -564,7 +602,7 @@ export class IndexedDbMeta implements MetaStore {
       order = rows[0].ctimeAt;
       if (replaced) deleteTree(store, to);
       deleteTree(store, from);
-      for (const entry of rows) store.put(entry);
+      for (const entry of [...rows, ...marks]) store.put(entry);
     };
     await settle(transaction, () => undefined).catch((err) => {
       throw failure ?? err;
@@ -572,6 +610,7 @@ export class IndexedDbMeta implements MetaStore {
     if (applied)
       this.changed({
         trees: [from, to],
+        paths: pathsIn(marks),
         moved: { from, to, ...(order !== undefined && { order }) },
       });
     return applied;
@@ -607,18 +646,18 @@ export class IndexedDbMeta implements MetaStore {
     const [transaction, store] = this.transaction('readwrite');
     const gone = paths.map((path) => readTree(store, path));
     let rows: MetaEntry[] = [];
+    let marks: MetaEntry[] = [];
     const last = gone.at(-1)?.last;
     if (last)
       last.onsuccess = () => {
-        rows = rowsAfterRemove(
-          gone.flatMap((tree) => tree.rows()),
-          left
-        );
+        const all = gone.flatMap((tree) => tree.rows());
+        marks = closedGone(all);
+        rows = [...rowsAfterRemove(all, left), ...marks];
         for (const path of paths) deleteTree(store, path);
         for (const entry of rows) store.put(entry);
       };
     await settle(transaction, () => undefined);
-    this.changed({ trees: paths });
+    this.changed({ trees: paths, paths: pathsIn(marks) });
     for (const entry of rows) this.cache.set(entry.path, entry);
   }
 
@@ -633,14 +672,23 @@ export class IndexedDbMeta implements MetaStore {
     if (batch.size === 0) return Promise.resolve();
     this.removing = new Map();
     const [transaction, store] = this.transaction('readwrite');
+    const marks: string[] = [];
     for (const [path, seen] of batch) {
       const request = store.get(path);
       request.onsuccess = () => {
-        if (request.result && JSON.stringify(request.result) === seen) store.delete(path);
+        if (!request.result || JSON.stringify(request.result) !== seen) return;
+        store.delete(path);
+        for (const mark of closedGone([request.result])) {
+          store.put(mark);
+          marks.push(mark.path);
+        }
       };
     }
     const paths = [...batch.keys()];
-    return settle(transaction, () => void this.channel.postMessage({ paths }));
+    return settle(transaction, () => {
+      if (marks.length > 0) this.drop({ paths: marks });
+      this.channel.postMessage({ paths: [...paths, ...marks.slice(0, 1)] });
+    });
   }
 
   async links(dir: string): Promise<MetaEntry[]> {

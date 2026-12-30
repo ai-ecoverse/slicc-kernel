@@ -98,8 +98,10 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
       options?.bound
         ? fs.stat(path, options)
         : fs.stat(path, options).catch(fallback(path, (b, at) => statOf(at, b))),
-    lstat: (path) => fs.lstat(path).catch(fallback(path, (b, at) => statOf(at, b))),
-    exists: async (path) => (await fs.exists(path)) || (files.has(path) && (await absent(path))),
+    lstat: (path, options) =>
+      fs.lstat(path, options).catch(fallback(path, (b, at) => statOf(at, b))),
+    exists: async (path, options) =>
+      (await fs.exists(path, options)) || (files.has(path) && (await absent(path))),
     ...(fs.createExclusive
       ? {
           createExclusive: async (

@@ -40,14 +40,14 @@
      src/fs/unlinked.ts covers c451caea
      src/fs/unlinked.ts PathMarks.claimed aa710262
      src/fs/unlinked.ts PathMarks.after dfb6ef28
-     src/fs/unlinked.ts UnlinkedKeeper.wrap e9b54ea8
+     src/fs/unlinked.ts UnlinkedKeeper.wrap c36532ba
      src/fs/unlinked.ts UnlinkedKeeper.pin 78f2f6ff
      src/fs/unlinked.ts UnlinkedKeeper.settled f59dda6f
      src/launcher.ts Launcher.heldFor 389e5748
      src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
      src/fs/opfs.ts OpfsFs.directoryChange dd0d524b
      src/fs/opfs.ts OpfsFs.directoryNamespace f772e7f7
-     src/kernel/vfs-file.ts keepingOpen 3e931489
+     src/kernel/vfs-file.ts keepingOpen f8cb0b8e
      src/kernel/vfs-file.ts VfsNodes.onEntry 69eb1f5b
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
      src/kernel/process.ts WasmProcess.spawnOpen bb11467b

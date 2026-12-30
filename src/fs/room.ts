@@ -2,7 +2,7 @@ export const SLACK = 2 * 1024 * 1024;
 export const PROOF_MS = 20;
 export const HELD_MS = 100;
 
-const TRIAL_PREFIX = '.slicc-room-';
+export const TRIAL_PREFIX = '.slicc-room-';
 const TRIAL = /^\.slicc-room-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 type Child = FileSystemFileHandle | FileSystemDirectoryHandle;

@@ -11,5 +11,5 @@ export interface ProcessLink {
   onPost(handler: (message: unknown) => void): void;
   onCall(handler: (message: unknown) => Promise<unknown>): void;
   onClose(handler: (reason: string) => void): void;
-  close(): void;
+  close(who?: string): void | Promise<void>;
 }

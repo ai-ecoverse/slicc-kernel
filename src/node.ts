@@ -15,6 +15,7 @@ import { type CronClock, clockZone } from './cron/clock.ts';
 import type { FacadeSpecs } from './facade/types.ts';
 import type { Attestation, AttestTombstone } from './fs/attest.ts';
 import type { DenialHook } from './fs/dac.ts';
+import { keepsOpenFiles } from './fs/keeps-open.ts';
 import type { MetaStore } from './fs/meta.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import type { Protection } from './fs/protect.ts';
@@ -53,6 +54,7 @@ import type { ProcessMountPolicy } from './mount/syscall.ts';
 import { guardedLoopback, type HostLoopback } from './node/loopback.ts';
 import { isMemoryRoot, isUnlimited, memoryRoot } from './node/memory-root.ts';
 import { bootWorker } from './node/worker-boot.ts';
+import { endWorker } from './node/worker-end.ts';
 import { diagnosing } from './node/ws-diagnose.ts';
 import { signalNumber } from './serve.ts';
 import type { ApproveHook, SudoReplay } from './sudo.ts';
@@ -323,7 +325,7 @@ export function warmPool(make: MakeWorker, live: Set<() => void>, idleMs = WARM_
   const kill = () => {
     for (const worker of [...spares]) {
       drop(worker);
-      void worker.terminate();
+      void endWorker(worker);
     }
   };
   const fill = () => {
@@ -458,7 +460,7 @@ function nodeWorker(
   if (worker) {
     const kill = () => {
       ending = true;
-      void worker.terminate();
+      void endWorker(worker);
       fail(TERMINATED);
     };
     live.add(kill);
@@ -488,9 +490,9 @@ function nodeWorker(
       const listener = messages.get(handler);
       if (listener) worker?.off('message', listener);
     },
-    terminate: () => {
+    terminate: (who) => {
       ending = true;
-      void worker?.terminate();
+      return worker && endWorker(worker, who);
     },
   };
 }
@@ -813,6 +815,7 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     cron: { lock: cronLock(root), ...options.cron },
   });
   await launcher.prepare();
+  const keepsOpen = launcher.usersMode === 'enforce' && (await keepsOpenFiles(root));
   const guard = <T>(work: () => Promise<T>): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       if (terminated) return reject(new Error(TERMINATED));
@@ -897,7 +900,8 @@ export async function createNodeKernel(options: NodeKernelOptions = {}): Promise
     sudoRun: (replay, sudoOptions = {}) => nodeSudoRun(launcher, guard, replay, sudoOptions),
     sudoAudit: () => guard(async () => launcher.sudoAudit()),
     devices: nodeDevices(launcher, guard),
-    supports: (name) => !terminated && usersSupport(kernelSupports, launcher.usersMode)(name),
+    supports: (name) =>
+      !terminated && usersSupport(kernelSupports, launcher.usersMode, keepsOpen)(name),
     async connect(connectOptions = {}) {
       if (terminated) throw new Error(TERMINATED);
       const { user } = connectOptions;

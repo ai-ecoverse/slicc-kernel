@@ -21,8 +21,11 @@ import {
   type NewOwner,
   type OwnerChange,
   type PwriteOptions,
+  type Reach,
+  type Reaching,
   type RenameCheck,
   rangedOps,
+  reach,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
 import { view } from '../fs/view.ts';
@@ -111,6 +114,7 @@ export interface VfsFileOptions {
   dev?: number;
   heldSize?: number;
   bound?: object;
+  may?: Reach | undefined;
   nofollow?: true;
   stale?: true;
 }
@@ -179,13 +183,16 @@ export class VfsNode {
   ino: number | undefined;
   dev: number | undefined;
   bound: object | undefined;
-  nofollow = false;
   private heldSize: number | undefined;
 
+  may: Reach | undefined;
+  nofollow = false;
+
   private get via(): BoundOptions | undefined {
-    if (this.bound === undefined && !this.nofollow) return undefined;
+    if (this.bound === undefined && this.may === undefined && !this.nofollow) return undefined;
     return {
       ...(this.bound && { bound: this.bound }),
+      ...(this.may && { [reach]: this.may }),
       ...(this.nofollow && { nofollow: true as const }),
     };
   }
@@ -724,6 +731,9 @@ export class VfsNodes implements UnlinkHolder {
   movedAway: ((from: string, to: string) => void) | undefined;
   opened: ((node: VfsNode) => void) | undefined;
 
+  saving: ((path: string) => Promise<void> | undefined) | undefined;
+  syncing: ((path: string) => Promise<void> | undefined) | undefined;
+
   writing: ((node: VfsNode, on: boolean) => void) | undefined;
 
   dirtied: ((delta: number) => void) | undefined;
@@ -976,7 +986,8 @@ export class VfsNodes implements UnlinkHolder {
     ino?: number,
     dev?: number,
     heldSize?: number,
-    bound?: object
+    bound?: object,
+    may?: Reach
   ): VfsNode {
     const named = this.named(path, id);
     const other = named?.bound !== undefined && bound !== undefined && named.bound !== bound;
@@ -994,6 +1005,7 @@ export class VfsNodes implements UnlinkHolder {
       (same ? found : undefined) ??
       this.create(path, id, new VfsNode(this.fs, path, undefined, false, false, pin));
     if (bound !== undefined) node.bound ??= bound;
+    if (may) node.may = may;
     if (same && found && !pin) node.reopened();
     if ((!found || !same) && dev !== undefined) {
       node.ino = ino;
@@ -1048,17 +1060,20 @@ export class VfsNodes implements UnlinkHolder {
     if (writable && ++node.writers === 1) this.writing?.(node, true);
   }
 
-  closed(node: VfsNode, writable = false): void {
+  closed(node: VfsNode, writable = false): Promise<void> | undefined {
     node.opens--;
-    if (writable && --node.writers === 0) this.writing?.(node, false);
+    const last = writable && --node.writers === 0;
+    const saves = last && !this.kept.has(node) && !node.orphaned;
+    if (last) this.writing?.(node, false);
     if (node.opens > 0) {
-      if (writable && node.writers === 0) this.onClosed?.(node.path);
-      return;
+      if (last) this.onClosed?.(node.path);
+      return saves ? this.saving?.(node.path) : undefined;
     }
     this.forget(node);
     this.kept.get(node)?.release();
     this.kept.delete(node);
     this.onClosed?.(node.path);
+    return saves ? this.saving?.(node.path) : undefined;
   }
 
   held(): Iterable<string> {
@@ -1339,7 +1354,8 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
             });
           if (end !== undefined) return end;
           const via = options && {
-            ...(options.bound && { bound: options.bound }),
+            bound: options.bound,
+            [reach]: options[reach],
             ...(options.nofollow && { nofollow: true as const }),
           };
           const at = (await fs.stat(path, via)).size;
@@ -1354,7 +1370,7 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
         }
       ),
     stat: async (path, options) => sized(path, await fs.stat(path, options), options),
-    lstat: async (path) => sized(path, await fs.lstat(path)),
+    lstat: async (path, options) => sized(path, await fs.lstat(path, options)),
     async readFileBuffer(path, options) {
       const held = await node(path, options);
       if (!held) return fs.readFileBuffer(path, options);
@@ -1418,13 +1434,13 @@ export function keepingOpen(
   nodes: VfsNodes,
   changed: (path: string) => void = () => {}
 ): KernelFs {
-  const rename = async (from: string, to: string, check?: RenameCheck) => {
+  const move = async (from: string, to: string, options?: Reaching, check?: RenameCheck) => {
     const a = await nodes.entryKey(fs.resolvePath('/', from));
     const b = await nodes.entryKey(fs.resolvePath('/', to));
     return nodes.onEntry(b, async () => {
       await nodes.unlinking(b, true);
       if (check) await check(fs);
-      await fs.rename(from, to);
+      await fs.rename(from, to, options);
       nodes.renamed(a, b);
       nodes.movedAway?.(a, b);
     });
@@ -1438,7 +1454,7 @@ export function keepingOpen(
       const locked = await key.catch(() => at);
       return nodes.onEntry(locked, () =>
         run({
-          writeFile: (p, content, owner) => fs.writeFile(p, content, owner),
+          writeFile: (...args) => fs.writeFile(...args),
           direct: locked === at,
         })
       );
@@ -1449,8 +1465,8 @@ export function keepingOpen(
       await fs.rm(path, options);
       nodes.unlinked(at);
     },
-    rename,
-    checkedRename: rename,
+    rename: move,
+    checkedRename: (from, to, check, options) => move(from, to, options, check),
     writeFile: async (path, content, owner, options) => {
       const at = fs.resolvePath('/', path);
       const held = await holdingObject(fs, nodes, at, options);
@@ -1559,7 +1575,8 @@ export function vfsFile(fs: VfsFileFs, opts: VfsFileOptions, nodes?: VfsNodes): 
             opts.ino,
             opts.dev,
             opts.heldSize,
-            opts.bound
+            opts.bound,
+            opts.may
           );
 
   if (opts.nofollow) node.nofollow = true;
@@ -1712,19 +1729,30 @@ function description(
     clockOwner: node.owner,
     known: () => node.known(),
     flush: () => serial(() => node.flush()),
+    sync: async () => {
+      await serial(() => node.flush());
+      if (!node.orphaned) await nodes?.syncing?.(node.path);
+    },
     reread: () => serial(async () => node.reread()),
 
-    close: () =>
-      node.claimed(() =>
+    close: async () => {
+      let saving: Promise<void> | undefined;
+      const flushed = node.claimed(() =>
         node.serial(async () => {
           try {
             takeOpenError();
             await node.flush();
           } finally {
-            nodes?.closed(node, writable);
+            saving = nodes?.closed(node, writable);
           }
         })
-      ),
+      );
+      await flushed.catch(async (err: unknown) => {
+        await saving?.catch(() => undefined);
+        throw err;
+      });
+      await saving;
+    },
   });
   open.statusFlags = opts.flags;
   return open;

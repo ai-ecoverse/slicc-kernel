@@ -1,4 +1,4 @@
-import { type CopyOptions, fsError, type KernelFs } from './types.ts';
+import { type CopyOptions, fsError, type KernelFs, reach } from './types.ts';
 
 async function present(fs: KernelFs, path: string): Promise<boolean> {
   return fs.lstat(path).then(
@@ -17,7 +17,7 @@ export async function copyByBytes(
   options: CopyOptions
 ): Promise<void> {
   if (!(await fs.stat(from)).isFile) throw fsError('EINVAL', `${from}: not a regular file`);
-  const bytes = await fs.readFileBuffer(from);
+  const bytes = await fs.readFileBuffer(from, { [reach]: options[reach] });
   let created = false;
   if (options.exclusive) {
     if (fs.createExclusive) await fs.createExclusive(to, options.owner);
@@ -25,7 +25,7 @@ export async function copyByBytes(
     created = true;
   } else created = !(await present(fs, to));
   try {
-    await fs.writeFile(to, bytes, options.owner);
+    await fs.writeFile(to, bytes, options.owner, { [reach]: options.over });
   } catch (err) {
     if (created) await fs.rm(to, { file: true }).catch(() => undefined);
     throw err;

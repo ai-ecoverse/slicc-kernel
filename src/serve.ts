@@ -19,6 +19,7 @@ import type { FacadeSpec } from './facade/types.ts';
 import type { Attestation, AttestOptions } from './fs/attest.ts';
 import type { Denial, DenialHook } from './fs/dac.ts';
 import type { IntegrityLookup } from './fs/integrity.ts';
+import { keepsOpenFiles } from './fs/keeps-open.ts';
 import { LEASE_FS_ENTRIES } from './fs/memory-budget.ts';
 import { META_DB, MemoryMeta, type MetaStore } from './fs/meta.ts';
 import { dirsChannel } from './fs/notice.ts';
@@ -268,6 +269,14 @@ async function rootNamed(
   const top = await deps.storage().catch(() => undefined);
   const name = await metadataName(top, root, deps.rootId);
   return name === META_DB ? req : { ...req, metadata: name };
+}
+
+async function checkedSupport(
+  declared: Supports,
+  users: unknown,
+  root: FileSystemDirectoryHandle
+): Promise<Supports> {
+  return usersSupport(declared, users, users === 'enforce' && (await keepsOpenFiles(root)));
 }
 
 async function rootOf(deps: ServeDeps, req: InitRequest): Promise<FileSystemDirectoryHandle> {
@@ -924,7 +933,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
 
   async function init(req: InitRequest): Promise<true | 'cdp-lease-v1'> {
     const users = lockManager() ? req.users : 'off';
-    supports = usersSupport(pageSupports(req.workerScripts && req.workerPolicy), users);
+    const declared = pageSupports(req.workerScripts && req.workerPolicy);
+    supports = usersSupport(declared, users, false);
     deps.pin?.(req.workerScripts);
     if (req.leaseTag || req.leaseMemory) {
       launcher = leaseWorker.boot(req, deps, port, launcher !== undefined);
@@ -973,6 +983,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         caStore: caStore(deps.metadata ? caDb(req) : false),
       });
       await started.prepare();
+      supports = await checkedSupport(declared, users, root);
       return started;
     });
     await launcher;

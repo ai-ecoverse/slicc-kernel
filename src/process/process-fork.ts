@@ -116,7 +116,8 @@ export function vfsPromoter(
             descriptions: first.map((s) => ({ flags: s.flags, position: s.position })),
           })
         : first.map((s) => {
-            if (!(s.flags & O_PATH)) s.stream_ops.fsync?.(s);
+            if (!(s.flags & O_PATH))
+              (s.stream_ops.sliccFlush ?? s.stream_ops.fsync)?.call(s.stream_ops, s);
             return sys.openVfs(path, s.flags, s.position, heldOf(state, s.sliccHold?.handle));
           });
     for (const [i, group] of aliases.entries())

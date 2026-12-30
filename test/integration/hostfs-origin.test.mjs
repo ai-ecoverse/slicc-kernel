@@ -692,7 +692,7 @@ test(
     const kernel = await boot(t, given, { hostfsOrigins: false });
     await kernel.writeFile('/mnt/a/.keep', '');
     const entry = await kernel.mount(spec('/mnt/a'));
-    const fields = ['followsLinks', 'options', 'source', 'state', 'target', 'type'];
+    const fields = ['checksByName', 'followsLinks', 'options', 'source', 'state', 'target', 'type'];
     assert.deepEqual(Object.keys(entry).sort(), fields);
     assert.deepEqual(await folders(kernel), [entry]);
     assert.deepEqual(given.take(), [{ source: 'project', readonly: false }]);
