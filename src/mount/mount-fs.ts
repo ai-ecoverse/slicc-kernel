@@ -100,6 +100,7 @@ export interface MountDeps {
   open(type: string, spec: MountSpec): Promise<OpenedDriver>;
   busy(target: string): boolean;
   writing?(path: string): boolean;
+  unheard?(err: unknown): void;
   changed?(...paths: string[]): void;
   doubted?(target: string): void;
   reshaped?(target: string): void;
@@ -1264,7 +1265,9 @@ export class MountTable {
     if (!this.unsaved.has(real)) return;
     const err = this.unsaved.get(real);
     this.unsaved.delete(real);
-    throw new UnsavedError(real, err);
+    const unsaved = new UnsavedError(real, err);
+    this.deps.unheard?.(unsaved);
+    throw unsaved;
   }
 
   private forgetAt(real: string): void {

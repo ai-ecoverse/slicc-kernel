@@ -9,7 +9,7 @@ import { inSys, SysTree } from '../../kernel/sysfs.ts';
 import { parseSyncFsStat, type SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import { descriptorPath } from '../fd-path.ts';
-import { memorySource } from '../procfs.ts';
+import { MESSAGES_PATH, memorySource } from '../procfs.ts';
 import { normalize } from '../wasi/wasi-files.ts';
 import { inBinfmtMisc, inProc, ProcTree } from '../wasi/wasi-procfs.ts';
 import { type DevStep, devAsync, devExists, devSync, inDev } from './js-dev.ts';
@@ -45,7 +45,10 @@ export function* sysStep<T>(abs: string, run: (tree: ReadTree) => T): DevStep<T>
 }
 
 function* processTree(abs: string, pid: number): DevStep<ProcTree> {
-  const listing = (yield { op: 'proc-list' }) as ProcessListing;
+  const listing = (yield {
+    op: 'proc-list',
+    ...(abs === MESSAGES_PATH && { messages: true as const }),
+  }) as ProcessListing;
   const mounts = abs === '/proc/mounts' ? ((yield { op: 'mount-list' }) as MountLine[]) : [];
   const binfmts = inBinfmtMisc(abs) ? ((yield { op: 'binfmt-list' }) as BinfmtLine[]) : [];
   return new ProcTree(

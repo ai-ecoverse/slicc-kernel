@@ -22,12 +22,15 @@ import {
 } from '../../realm/sync-fs-wire.ts';
 import { mountTable } from '../process-fds.ts';
 import {
+  MESSAGES_PATH,
   type MemorySource,
   memorySource,
   PID_FILES,
+  PRIVATE_FILE_MODE,
   pidFile,
   SYSTEM_FILES,
   sysEntry,
+  sysMode,
   sysNames,
   sysText,
   systemFile,
@@ -39,7 +42,7 @@ import { normalize, X_OK } from './wasi-files.ts';
 export interface ProcSource {
   plannerCred?: Readonly<Cred>;
   fdList?(): number[];
-  procList(): ProcessListing;
+  procList(messages?: true): ProcessListing;
   mountList(): MountLine[];
   binfmtList?(): BinfmtLine[];
 }
@@ -55,7 +58,7 @@ type Node =
       dead?: true;
       stat?: SyncFsBridgeStat;
     }
-  | { kind: 'file'; content: () => string };
+  | { kind: 'file'; mode?: number; content: () => string };
 
 const DIR_MODE = 0o40555;
 const FILE_MODE = 0o100444;
@@ -83,8 +86,8 @@ export class ProcTree {
     this.memory = memory;
   }
 
-  private listing(): ProcessListing {
-    return this.source.procList();
+  private listing(messages?: true): ProcessListing {
+    return this.source.procList(messages);
   }
 
   private alive(pid: number): boolean {
@@ -108,7 +111,16 @@ export class ProcTree {
     if (top === 'sys') {
       const entry = sysEntry(parts.slice(1), this.source);
       if (typeof entry === 'string' || typeof entry === 'function') {
-        return { kind: 'file', content: () => sysText(entry, () => this.listing()) };
+        return {
+          kind: 'file',
+          mode: sysMode(entry),
+          content: () =>
+            sysText(
+              entry,
+              (messages) => this.listing(messages),
+              () => syncError('EACCES', MESSAGES_PATH)
+            ),
+        };
       }
       return entry && { kind: 'dir', names: () => sysNames(entry, this.source) };
     }
@@ -266,7 +278,9 @@ export class ProcTree {
     const node = this.find(path, follow);
     const pid = Number(this.parts(path, follow)[0]);
     const mode =
-      node.kind === 'dir' ? (node.mode ?? DIR_MODE) : node.kind === 'link' ? LINK_MODE : FILE_MODE;
+      node.kind === 'link'
+        ? LINK_MODE
+        : (node.mode ?? (node.kind === 'dir' ? DIR_MODE : FILE_MODE));
     const base = {
       mode,
       ...(pid > 0 && procOwner(this.info(pid), mode)),
@@ -278,6 +292,7 @@ export class ProcTree {
     };
     if (node.kind === 'dir') return { ...base, isDirectory: true };
     if (node.kind === 'link') return { ...base, isSymbolicLink: true, size: nameSize(node.target) };
+    if (mode === PRIVATE_FILE_MODE) return { ...base, isFile: true, uid: 0, gid: 0 };
     return { ...base, isFile: true, size: this.bytes(node).length };
   }
 
