@@ -30,7 +30,7 @@ export function measured(how, minutes) {
     `Chrome: what a write does whose tab is ${how}, when another tab has changed the name`,
     TIMEOUT,
     async (t) => {
-      chrome = await launch();
+      chrome = await launch([], { timeout: 40_000 });
       const page = await chrome.page(t);
       await page.goto('/late-over.html');
       await page.until(() => window.ready === true);
@@ -40,12 +40,17 @@ export function measured(how, minutes) {
       async function round(lanes, by, control) {
         const id = `o${next++}`;
         const tab = home ?? (await opened(page));
-        await tab.evaluate((...args) => window.start(...args), id, lanes, by, control);
-        await page.evaluate((one) => window.watch(one), id);
+        const failed = (what) => (err) => {
+          throw new Error(`${what} ${by} ${lanes}: ${err.message}`);
+        };
+        await tab
+          .evaluate((...args) => window.start(...args), id, lanes, by, control)
+          .catch(failed('start'));
+        await page.evaluate((one) => window.watch(one), id).catch(failed('watch'));
         await sleep(control ? 300 : Math.random() * 40);
         if (home) await tab.evaluate((one) => window.stop(one), id);
         else void Promise.resolve(ENDS[control ? 'closed' : how](tab)).catch(ignore);
-        const got = await page.evaluate((one) => window.watched(one), id);
+        const got = await page.evaluate((one) => window.watched(one), id).catch(failed('watched'));
         if (!home) void tab.close().catch(ignore);
         return { ...got, by, lanes };
       }
