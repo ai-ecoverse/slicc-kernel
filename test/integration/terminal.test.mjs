@@ -59,6 +59,15 @@ test('^C interrupts the foreground job, ^Z stops it, and exit ends the session w
     const shown = await screen();
     await until(PROMPT, shown.lastIndexOf(expected) + expected.length);
   };
+  const ended = async (kill, word) => {
+    const from = (await screen()).length;
+    for (let input = kill; !(await screen()).slice(from).includes(word); input = '') {
+      const shown = (await screen()).length;
+      await type(`${input}\r`);
+      await until(PROMPT, shown);
+    }
+    await prompted('wait; echo "waited $?"\r', 'waited 0');
+  };
   await until(PROMPT);
   const job = 'sh -c "echo \\$((6*7)); exec sleep 30"\r';
   await type(job, '42\r\n');
@@ -66,10 +75,7 @@ test('^C interrupts the foreground job, ^Z stops it, and exit ends the session w
   await prompted('echo "rc $?"\r', 'rc 130');
   await type(job, '42\r\n');
   await prompted('\u001a', 'Stopped');
-  const stopped = (await screen()).length;
-  await prompted('kill %1; wait\r', 'Terminated');
-  await prompted('echo listed\r', 'listed');
-  assert.match((await screen()).slice(stopped), /Terminated/);
+  await ended('kill %1', 'Terminated');
   await type(job, '42\r\n');
   await page.evaluate(() => window.term.signal('SIGINT'));
   await until(PROMPT, (await screen()).lastIndexOf('42\r\n') + 4);
@@ -79,9 +85,7 @@ test('^C interrupts the foreground job, ^Z stops it, and exit ends the session w
   await page.evaluate(() => window.term.signal('SIGTSTP'));
   await until('Stopped', before);
   await until(PROMPT, (await screen()).lastIndexOf('Stopped'));
-  await prompted('kill -9 %1; wait\r', 'Killed');
-  await prompted('echo listed\r', 'listed');
-  assert.match((await screen()).slice(before), /Killed/);
+  await ended('kill -9 %1', 'Killed');
   await type('exit 3\r');
   await page.until(() => window.screen.status === 3);
 });
