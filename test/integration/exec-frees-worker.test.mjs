@@ -67,21 +67,24 @@ except OSError as e: print('exec:', e.strerror, end='')
 
 const WATCHER = {
   bash: `trap 'echo "[size $(stty size)]"' WINCH
+trap 'echo "[on]"' CONT
 trap 'echo "[int]"; exit 3' INT
 echo '[up]'
 while :; do sleep 0.05; done
 `,
-  python: `import os, signal, sys, time
+  python: `import os, signal, time
+def say(text): os.write(1, f'[{text}]\\n'.encode())
 def size(*_):
     now = os.get_terminal_size()
-    print(f'[size {now.lines} {now.columns}]', flush=True)
+    say(f'size {now.lines} {now.columns}')
 signal.signal(signal.SIGWINCH, size)
-print('[up]', flush=True)
+signal.signal(signal.SIGCONT, lambda *_: say('on'))
+say('up')
 try:
     while True: time.sleep(0.05)
 except KeyboardInterrupt:
-    print('[int]', flush=True)
-    sys.exit(3)
+    say('int')
+    os._exit(3)
 `,
 };
 
@@ -193,24 +196,23 @@ for (const { name, options, js, skip } of HOSTS) {
         cols: 80,
         rows: 24,
       });
-      const after = async (keys, text) => {
+      const after = async (act, text) => {
         const from = shown.length;
-        term.write(keys);
+        act();
         const until = Date.now() + 30_000;
         while (!shown.slice(from).includes(text)) {
           assert.ok(Date.now() < until, `no ${text} in ${JSON.stringify(shown.slice(from))}`);
           await sleep(20);
         }
-        return shown.slice(from);
       };
-      await after('', '');
+      const types = (keys, text) => after(() => term.write(keys), text);
       for (const [file, name] of [
         ['bash /s/watch.sh', 'bash'],
         ['python3 /s/watch.py', 'python3'],
       ]) {
         await kernel.writeFile('/s/wrapper', `#!/bin/bash\nexec ${file}\n`);
         await kernel.chmod('/s/wrapper', 0o755);
-        await after('/s/wrapper\r', '[up]');
+        await types('/s/wrapper\r', '[up]');
         const listed = await kernel.run(['ps', '-eo', 'pid=,ppid=,comm=,args=']);
         const all = listed.stdout.split('\n').map((line) => line.trim().split(/\s+/));
         const [shell] = all.find((words) => words.includes('--norc'));
@@ -222,16 +224,12 @@ for (const { name, options, js, skip } of HOSTS) {
           [`${name} ${file}`],
           listed.stdout
         );
-        const from = shown.length;
-        term.resize(100, 30);
-        await after('', '');
-        while (!shown.slice(from).includes('[size 30 100]')) await sleep(20);
-        await after('\x1a', 'Stopped');
-        await after('fg\r', '/s/wrapper');
-        term.resize(80, 24);
-        while (!shown.slice(from).includes('[size 24 80]')) await sleep(20);
-        await after('\x03', '[int]');
-        await after('echo "[status $?]"\r', '[status 3]');
+        await after(() => term.resize(100, 30), '[size 30 100]');
+        await types('\x1a', 'Stopped');
+        await types('fg\r', '[on]');
+        await after(() => term.resize(80, 24), '[size 24 80]');
+        await types('\x03', '[int]');
+        await types('echo "[status $?]"\r', '[status 3]');
       }
       term.write('exit\r');
       await term.exited;
