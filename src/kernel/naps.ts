@@ -4,7 +4,7 @@ export const NAPS = 40;
 export const NAP_MS = 2;
 export const SLICE_MS = 100;
 const AGAIN_MS = 5;
-const OBJECTS = 200;
+const POLL_BYTES = 8000;
 
 export type Wait = (
   typed: Int32Array,
@@ -21,10 +21,10 @@ interface Slice {
   ended: number;
 }
 
-export let litter: unknown;
+type Returned = ArrayBuffer & { transfer?(size: number): ArrayBuffer };
 
 function allocate(): void {
-  for (let i = 0; i < OBJECTS; i++) litter = { i, a: [i], s: `${i}` };
+  (new ArrayBuffer(POLL_BYTES) as Returned).transfer?.(0);
 }
 
 const clock = performance.now.bind(performance);
