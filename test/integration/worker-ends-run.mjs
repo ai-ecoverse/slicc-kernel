@@ -12,6 +12,11 @@ const REJECTS = `export default async function main(ctx) {
   for (;;) try { await (async () => { throw 1; })(); } catch {}
 }`;
 
+const SPINS = `export default async function main(ctx) {
+  await ctx.write(1, 'spinning');
+  for (;;);
+}`;
+
 const SPIN = `import threading
 def spin():
     while True: pass
@@ -22,6 +27,7 @@ spin()`;
 const PROGRAMS = {
   killspin: { argv: ['killspin'] },
   rejects: { argv: ['rejects'] },
+  spins: { argv: ['spins'] },
   bash: { argv: ['bash', '-c', 'echo spinning; while :; do :; done'], package: 'wasm-bash' },
   python3: { argv: ['python3', '-c', SPIN], package: 'wasix-python' },
 };
@@ -63,6 +69,7 @@ async function booted(options = {}) {
     await kernel.writeFile(`/node_modules/killspin/${relative(base, file)}`, await readFile(file));
   }
   await program(kernel, 'rejects', REJECTS);
+  await program(kernel, 'spins', SPINS);
   return kernel;
 }
 

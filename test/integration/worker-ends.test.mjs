@@ -34,13 +34,13 @@ function told({ stdout, stderr }) {
 }
 
 const ROUTES = [
-  ['killspin', 'glue/sync', 'a WASI program', true],
-  ['python3', 'glue/sync', 'a WASIX program with a pthread', false],
-  ['bash', 'glue/sync', 'an Emscripten program with its glue', false],
-  ['bash', 'kernel/sync', "an Emscripten program with emscripten: 'kernel'", false],
-  ['rejects', 'glue/sync', 'a JS program', true],
-  ['killspin', 'kernel/async', 'a WASI program on the async host', true],
-  ['bash', 'kernel/async', 'an Emscripten program on the async host', false],
+  ['killspin', 'glue/sync', 'a WASI program', 'killspin'],
+  ['python3', 'glue/sync', 'a WASIX program with a pthread'],
+  ['bash', 'glue/sync', 'an Emscripten program with its glue'],
+  ['bash', 'kernel/sync', "an Emscripten program with emscripten: 'kernel'"],
+  ['rejects', 'glue/sync', 'a JS program', 'spins'],
+  ['killspin', 'kernel/async', 'a WASI program on the async host', 'killspin'],
+  ['bash', 'kernel/async', 'an Emscripten program on the async host'],
 ];
 const NO_JSPI = JSPI ? false : 'this Node has no WebAssembly.Suspending (JSPI)';
 const KILLED = { status: 137, signal: 'SIGKILL' };
@@ -66,11 +66,11 @@ for (const [name, host, what, always] of ROUTES) {
       `${what} whose worker never stops is named in a warning and doesn't keep Node alive (#3097)`,
       how,
       async () => {
-        const result = await run(['lost', name, host, '1000']);
+        const result = await run(['lost', always, host, '1000']);
         assert.match(
           result.stderr,
           new RegExp(
-            `^\\(node:\\d+\\) \\[SLICC_WORKER_STAYS\\] SliccKernelWarning: the worker of ${name} \\(pid \\d+\\) still runs, \\d+ s after it was told to stop\\n`
+            `^\\(node:\\d+\\) \\[SLICC_WORKER_STAYS\\] SliccKernelWarning: the worker of ${always} \\(pid \\d+\\) still runs, \\d+ s after it was told to stop\\n`
           )
         );
         assert.deepEqual(told(result), { ended: KILLED, running: 1, stops: 5 });
@@ -82,7 +82,7 @@ for (const [name, host, what, always] of ROUTES) {
       `${what} waits at its next call once it is killed, so its worker ends even when Node loses every stop (#3097)`,
       how,
       async () => {
-        const result = await run(['lost', name, host, '1000']);
+        const result = await run(['lost', always, host, '1000']);
         const { ended, running } = told(result);
         assert.deepEqual({ ended, running }, { ended: KILLED, running: 0 });
         assert.deepEqual([result.code, result.stderr], [0, '']);
