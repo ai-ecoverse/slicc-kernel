@@ -4,6 +4,7 @@ const workers = new Map();
 const watches = new Map();
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+window.phase = 'none';
 window.start = (id, lanes, how, early) =>
   new Promise((resolve, reject) => {
     const worker = new Worker('/late-over-worker.js', { type: 'module' });
@@ -74,6 +75,7 @@ async function content(top, name) {
 }
 
 async function acted(now, act, place) {
+  window.phase = 'acts';
   const refused = new Set();
   for (;;) {
     try {
@@ -117,11 +119,15 @@ window.watch = async (id) => {
       const dir = await top.getDirectoryHandle(name);
       places.push({ top, name, dir, other: await others.getFileHandle(`t${name.slice(1)}`) });
     }
+  let granted = false;
   watches.set(
     id,
-    navigator.locks.request(id, () => watched(id, root, top, places))
+    navigator.locks.request(id, () => {
+      granted = true;
+      return watched(id, root, top, places);
+    })
   );
-  for (;;) {
+  while (!granted) {
     const { pending } = await navigator.locks.query();
     if (pending.some(({ name }) => name === id)) return;
     await pause(1);
