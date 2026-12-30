@@ -44,11 +44,8 @@ async function look(dir, from) {
   return { began, found, ended: performance.now() - from };
 }
 
-async function watched(id) {
+async function watched(id, root, a, b) {
   const from = performance.now();
-  const root = await navigator.storage.getDirectory();
-  const top = await root.getDirectoryHandle(id);
-  const [a, b] = [await top.getDirectoryHandle('a'), await top.getDirectoryHandle('b')];
   let last = await look(a, from);
   const first = last;
   const late = [];
@@ -77,9 +74,12 @@ async function watched(id) {
 }
 
 window.watch = async (id) => {
+  const root = await navigator.storage.getDirectory();
+  const top = await root.getDirectoryHandle(id);
+  const [a, b] = [await top.getDirectoryHandle('a'), await top.getDirectoryHandle('b')];
   watches.set(
     id,
-    navigator.locks.request(id, () => watched(id))
+    navigator.locks.request(id, () => watched(id, root, a, b))
   );
   for (;;) {
     const { pending } = await navigator.locks.query();
