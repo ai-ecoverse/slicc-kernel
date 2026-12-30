@@ -20,7 +20,7 @@
    Commit   moveRecord(): the record is that of the renamed file.
    Undo     the move was refused: the record is as before.
    Stop     B's tab ends during a rename. Finish: another tab does Commit or Undo for it, in an update of
-            the record (land, retract).
+            the record (land, retract), after a wait for a move that the browser still does (landed).
    Out      a rename away from N or a removal, one step here. Chrome refuses it too while the file is
             open. Lost: the file goes, but its record stays: B's tab ends in between, or it was removed
             around the kernel. The next Hand writes over that record.
@@ -81,7 +81,7 @@
      src/fs/opfs.ts OpfsFs.fileOrNew 14f407b8
      src/fs/opfs.ts OpfsFs.stampAlone 124d0fb4
      src/fs/opfs.ts OpfsFs.sameAs 33b08c71
-     src/fs/opfs.ts OpfsFs.finishArrival da74da77
+     src/fs/opfs.ts OpfsFs.finishArrival 48b13772
      src/fs/opfs.ts OpfsFs.land 4003058d
      src/fs/meta.ts closedLeft 48b1fb25
      src/fs/meta.ts closedGone 4143621a

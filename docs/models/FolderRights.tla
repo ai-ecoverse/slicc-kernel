@@ -154,10 +154,10 @@
      src/fs/opfs.ts OpfsFs.handRights f3e23d23
      src/fs/opfs.ts OpfsFs.handFolder e6990ef3
      src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
-     src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
-     src/fs/opfs.ts OpfsFs.finishArrival da74da77
+     src/fs/opfs.ts OpfsFs.finishArrivals a387effc
+     src/fs/opfs.ts OpfsFs.finishArrival 48b13772
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
-     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
+     src/fs/opfs.ts OpfsFs.reconcile e710b8b9
      src/fs/opfs.ts OpfsFs.giveRights fb1edcc1
      src/fs/opfs.ts OpfsFs.holdMissing e322df67
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd

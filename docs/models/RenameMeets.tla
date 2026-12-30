@@ -26,7 +26,7 @@
 
    Code (compared with this model; `npm run models -- --stamp RenameMeets` after comparing again):
      src/fs/landing.ts checkLanding 92bc9aed
-     src/fs/opfs.ts OpfsFs.rename c21b35eb
+     src/fs/opfs.ts OpfsFs.rename faaf2a35
      src/fs/opfs.ts OpfsFs.metAnother 3f4b3ee2
      src/fs/opfs.ts OpfsFs.renameOnce 59f62a3b
      src/fs/opfs.ts OpfsFs.landingOf b9d496ed

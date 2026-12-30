@@ -381,7 +381,12 @@ class KernelSide {
     this.current = { id, n, abort, resolve, out: null, status: 0, offset: 0 };
     Atomics.store(this.header, SAB_I_REQ, id);
     Atomics.store(this.header, SAB_I_STATE, SAB_STATE_PENDING);
-    this.emit({ type: SYNC_SAB_REQ_MSG, id, req: { ...req, [CALL_ABORT]: abort.signal } });
+    this.emit({
+      type: SYNC_SAB_REQ_MSG,
+      id,
+      req: { ...req, [CALL_ABORT]: abort.signal },
+      limit: msg.limit,
+    });
     return promise;
   }
 

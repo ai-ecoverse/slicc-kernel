@@ -137,6 +137,7 @@ export interface AsyncSyscallMsg {
   type: typeof ASYNC_SYSCALL;
   req: SyncSabRequestBody;
   words: ProcessWords;
+  limit?: number;
   staged?: number;
 }
 
