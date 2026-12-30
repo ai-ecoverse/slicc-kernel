@@ -60,7 +60,7 @@
 
    Code (compared with this model; `npm run models -- --stamp HeldEnd` after comparing again):
      src/fs/opfs.ts OpfsFs.append 728bcf86
-     src/fs/opfs.ts OpfsFs.ending 43a3403a
+     src/fs/opfs.ts OpfsFs.ending cbec5e4d
      src/fs/opfs.ts OpfsFs.pwrite f7af7951
      src/fs/opfs.ts OpfsFs.writeAt 079fb575
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
@@ -81,7 +81,7 @@
      src/kernel/vfs-file.ts VfsNode.size 94440089
      src/kernel/vfs-file.ts VfsNode.peerHeld ab744ada
      src/kernel/vfs-file.ts VfsNode.exact 574338df
-     src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
+     src/kernel/vfs-file.ts VfsNode.pwrite 4c21d595
      src/kernel/vfs-file.ts VfsNode.landed 75ff6f9a
      src/kernel/vfs-file.ts VfsNode.markDirty 29c7ffd9
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc

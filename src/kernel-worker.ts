@@ -1,3 +1,4 @@
+import { leavesCopies } from './fs/leaves-copies.ts';
 import { openMeta } from './fs/meta.ts';
 import { syncAccessHandles } from './fs/opfs.ts';
 import { rootId } from './fs/roots.ts';
@@ -13,6 +14,7 @@ let scripts: ScriptUrls;
 serveKernel(globalThis as unknown as KernelPort, {
   storage: () => navigator.storage.getDirectory(),
   syncAccess: syncAccessHandles(),
+  leavesCopies: leavesCopies(),
   pin: (given) => {
     scripts = scriptUrls(given, {
       process: new URL('./process-worker.js', import.meta.url),

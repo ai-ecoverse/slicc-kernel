@@ -32,7 +32,9 @@
 
    Left out: two whole files of one size in one millisecond: R can't see that, and goes on. Kernels
    that are older than this: their new files count as changes in place. A program that writes to the
-   file too: it compares nothing after its first write. A read at offset 0 begins again.
+   file too: it compares nothing after its first write.
+   A write that has to read the rest of its page looks again as Again does (VfsNode.onRanged), and
+   never ends with ESTALE for that (#3160). A read at offset 0 begins again.
 
    Code (compared with this model; `npm run models -- --stamp ReplacedRead` after comparing again):
      src/fs/replaced.ts replacedSince 2070cdd6
@@ -43,15 +45,16 @@
      src/fs/remote.ts RemoteWatch.replacedHeard 840f9ded
      src/fs/remote.ts RemoteWatch.replacing 55fd500c
      src/fs/remote.ts RemoteWatch.replacementOf 666caa10
-     src/fs/opfs.ts OpfsFs.putWhole 27638382
-     src/fs/opfs.ts OpfsFs.copyInto bae948c3
-     src/fs/opfs.ts OpfsFs.rewrite 893dcef4
+     src/fs/opfs.ts OpfsFs.putWhole 7086345a
+     src/fs/opfs.ts OpfsFs.copyInto 9185845e
+     src/fs/opfs.ts OpfsFs.rewrite adfbf61c
      src/fs/opfs.ts OpfsFs.asOpened 2677f34b
-     src/fs/opfs.ts OpfsFs.pread 69a02314
+     src/fs/opfs.ts OpfsFs.pread 409af86d
      src/fs/ranged.ts RangedFile.fetch b6d3020b
      src/fs/ranged.ts RangedFile.reread 239d848e
      src/kernel/vfs-file.ts VfsNode.sees 0484ca9d
      src/kernel/vfs-file.ts VfsNode.joined d36bd721
+     src/kernel/vfs-file.ts VfsNode.onRanged 91e1a933
      src/kernel/vfs-file.ts VfsNode.readRanged e226e96e
 *)
 EXTENDS Naturals, Sequences

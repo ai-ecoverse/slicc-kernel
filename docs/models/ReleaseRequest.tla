@@ -75,11 +75,11 @@
      src/launcher.ts Launcher.peerOptions fc96ddbf
      src/mount/mount-fs.ts HeldPaths.replace 5159dbbd
      src/kernel/vfs-file.ts VfsNodes.revoke f40b4f08
-     src/kernel/vfs-file.ts description 72db27a4
+     src/kernel/vfs-file.ts description 1d9c3ff5
      src/kernel/process.ts WasmProcess.openNamed c849329e
-     src/kernel/process.ts WasmProcess.openChecked 87108c11
-     src/kernel/process.ts WasmProcess.openPlain d3c6fb38
-     src/kernel/process.ts WasmProcess.openAt a9722fca
+     src/kernel/process.ts WasmProcess.openChecked 2ae17a2d
+     src/kernel/process.ts WasmProcess.openPlain 92d94bc2
+     src/kernel/process.ts WasmProcess.openAt 0c0589eb
      src/kernel/process.ts WasmProcess.openOrCreate 25fc1772
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
 *)

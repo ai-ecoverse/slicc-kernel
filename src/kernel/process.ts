@@ -89,7 +89,14 @@ import {
 } from './children.ts';
 import type { ClipboardBroker, ClipboardChannel, ClipboardStamp } from './clipboard.ts';
 import { type Cred, type CredChange, changeCred, copyCred, ROOT } from './cred.ts';
-import type { DeviceMetaChange, DeviceNodes, DeviceStamp } from './devices.ts';
+import {
+  BUILTIN_PERM,
+  changedPerm,
+  type DeviceMetaChange,
+  type DeviceNodes,
+  type DeviceStamp,
+  TERMINAL_PATH,
+} from './devices.ts';
 import type { DirectoryTickets } from './directory-tickets.ts';
 import type { Dmi } from './dmi.ts';
 import { EMBEDDER_PATH, type EmbedderBroker, type EmbedderCaller } from './embedder.ts';
@@ -2068,15 +2075,23 @@ export class WasmProcess {
   }
 
   private devMeta(path: string, change: DeviceMetaChange): SyncFsResult {
-    if (
-      (deviceAt(path) || path === '/dev/ptmx' || ptsNumber(path) !== undefined) &&
-      'mtimeMs' in change
-    )
-      return this.devTimes(path, change);
+    const builtin = deviceAt(path) !== undefined || path === '/dev/ptmx' || path === '/dev/tty';
+    if (builtin || TERMINAL_PATH.test(path)) {
+      if ('mtimeMs' in change) return this.devTimes(path, change);
+      if (builtin) changedPerm({ ...BUILTIN_PERM, path }, change, this.guarded());
+      else this.terminalMeta(this.terminalByName(path), path, change);
+      return { ok: true, kind: 'void' };
+    }
     const devices = this.options.devices;
     if (!devices) throw new KernelError('ENOENT');
     devices.meta(path, change, this.guarded());
     return { ok: true, kind: 'void' };
+  }
+
+  private terminalMeta(tty: KernelTty, path: string, change: DeviceMetaChange): void {
+    const mode = ptsNumber(path) === undefined ? BUILTIN_PERM.mode : 0o620;
+    const now = tty.owner ?? { ...BUILTIN_PERM, mode };
+    tty.owner = changedPerm({ ...now, path }, change, this.guarded());
   }
 
   private async devIoctl(
@@ -2182,7 +2197,7 @@ export class WasmProcess {
       if (!this.setupCwd) throw new KernelError('EINVAL');
       opened = await this.spawnOpen(this.setupCwd.lookup('open', spawnOperand), rest, cancelled);
     }
-    return typeof opened === 'number' ? opened : this.fds.install(await opened(), 3);
+    return typeof opened === 'number' ? opened : this.fds.lowest(await opened());
   }
 
   private async openNamed(
@@ -2205,7 +2220,7 @@ export class WasmProcess {
     const req = pathOpen(asked);
     if (req.handle !== undefined)
       req.path = this.heldTarget(req.handle, openWants(req.flags, req.truncate));
-    if (req.orphan) return this.fds.install(this.openVfsFile(req), 3);
+    if (req.orphan) return this.fds.lowest(this.openVfsFile(req));
     if (kernelTree(req.path)) return this.openProc(req, req.path);
     const device = deviceAt(req.path);
     if (device) return this.openDevice(req, device);
@@ -2234,7 +2249,7 @@ export class WasmProcess {
     const marked = await this.markedPath(req, checked?.path);
     await this.sourceOpen(marked === undefined ? req : { ...req, path: marked });
     const fs = this.openedFs(true, marked === undefined ? undefined : this.options.noLinks);
-    const fd = this.fds.install(heldFile(), 3);
+    const fd = this.fds.lowest(heldFile());
     try {
       const nodes = this.nodes;
       const gen = this.replacements?.generation() ?? 0;
@@ -2322,7 +2337,7 @@ export class WasmProcess {
     }
     const { nodes } = this;
     const fs = this.openedFs(true, this.options.noLinks);
-    const fd = this.fds.install(heldFile(), 3);
+    const fd = this.fds.lowest(heldFile());
     try {
       await this.replacements?.settled(path);
       if (inProc(path)) {
@@ -2434,7 +2449,7 @@ export class WasmProcess {
       open.onClose(() => {
         void held.release();
       });
-      return this.fds.install(open, 3);
+      return this.fds.lowest(open);
     }
     const prefix = base === '/' ? '/' : base + '/';
     const below = req.path.startsWith(prefix);
@@ -2503,14 +2518,12 @@ export class WasmProcess {
   ): number {
     if (req.exclusive) throw Object.assign(new Error(req.path), { code: 'EEXIST' });
     if (req.flags & O_PATH)
-      return this.fds.install(
-        pathReference(req.path, { isFile: false, isDirectory: false, size: 0, mode: 0o20666 }),
-        3
+      return this.fds.lowest(
+        pathReference(req.path, { isFile: false, isDirectory: false, size: 0, mode: 0o20666 })
       );
     const access = req.flags & WRITE_ACCESS;
-    return this.fds.install(
-      deviceFile(device, access === 0 ? 'read' : access === 1 ? 'write' : undefined),
-      3
+    return this.fds.lowest(
+      deviceFile(device, access === 0 ? 'read' : access === 1 ? 'write' : undefined)
     );
   }
 
@@ -2815,7 +2828,7 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     path: string
   ): Promise<number> {
-    return this.fds.install(await this.procFile(req, path), 3);
+    return this.fds.lowest(await this.procFile(req, path));
   }
 
   private async procFile(
@@ -2899,11 +2912,10 @@ export class WasmProcess {
       return opened;
     }
     if (req.flags & 0o200000 && !file.stat) throw new KernelError('ENOTDIR');
-    if (file.metadataRef) return this.fds.install(file.metadataRef(), 3);
+    if (file.metadataRef) return this.fds.lowest(file.metadataRef());
     if (file.stat)
-      return this.fds.install(
-        new OpenFile({ pathOnly: true, stat: file.stat.bind(file), close: () => {} }),
-        3
+      return this.fds.lowest(
+        new OpenFile({ pathOnly: true, stat: file.stat.bind(file), close: () => {} })
       );
     const info = this.fdInfo(req.fd);
     const path = file.fifo ?? info.name ?? `/proc/self/fd/${req.fd}`;
@@ -2916,7 +2928,7 @@ export class WasmProcess {
       ino: objectId(file),
       mode,
     };
-    return this.fds.install(pathReference(path, stat), 3);
+    return this.fds.lowest(pathReference(path, stat));
   }
 
   private async truncateHeld(
@@ -2999,13 +3011,13 @@ export class WasmProcess {
     const pipe = openPipe(undefined, { uid: this.cred.euid, gid: this.cred.egid, mode: 0o600 });
     let read: number;
     try {
-      read = this.fds.install(pipe.read, 3);
+      read = this.fds.lowest(pipe.read);
     } catch (e) {
       await Promise.resolve(pipe.write.release());
       throw e;
     }
     try {
-      return [read, this.fds.install(pipe.write, 3)];
+      return [read, this.fds.lowest(pipe.write)];
     } catch (e) {
       await Promise.resolve(this.fds.close(read));
       throw e;
@@ -3047,7 +3059,7 @@ export class WasmProcess {
         return {
           ok: true,
           kind: 'json',
-          json: this.fds.install(pathReference(req.path, req.stat), 3),
+          json: this.fds.lowest(pathReference(req.path, req.stat)),
         };
       case 'fd-open-vfs': {
         const fd = await this.openVfs(req, cancelled);
@@ -3083,7 +3095,7 @@ export class WasmProcess {
         return { ok: true, kind: 'void' };
       case 'fd-dup':
         this.fds.beneath(req.floor ?? -1, 'EINVAL');
-        return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? 3) };
+        return { ok: true, kind: 'json', json: this.fds.dup(req.fd, req.min ?? this.fds.floor) };
       case 'fd-reserve':
         this.fds.beneath(req.floor ?? -1, 'EINVAL');
         return {
@@ -3717,7 +3729,7 @@ export class WasmProcess {
 
   private reserve(
     fd: number | undefined,
-    min = 3,
+    min = this.fds.floor,
     meta?: HeldMeta,
     directoryId?: string,
     parent?: DirectoryBasis,
@@ -3830,7 +3842,7 @@ export class WasmProcess {
   }
 
   private reserveFile(fd: number | undefined, min: number, file: OpenFile): number {
-    if (fd === undefined) fd = this.fds.install(file, Math.max(3, min));
+    if (fd === undefined) fd = this.fds.install(file, Math.max(this.fds.floor, min));
     else {
       if (this.fds.has(fd)) {
         void file.release();
@@ -3863,6 +3875,15 @@ export class WasmProcess {
     return fs.stat(this.heldPath(vfs));
   }
 
+  private specialPerm(file: KernelFile, change: DeviceMetaChange) {
+    const { heldMeta, pty, tty } = file;
+    if (heldMeta && 'device' in heldMeta) return this.devMeta(`/dev/${heldMeta.device}`, change);
+    if (pty) return this.devMeta('/dev/ptmx', change);
+    if (!tty) return undefined;
+    this.terminalMeta(tty, tty.name ?? '/dev/tty', change);
+    return { ok: true, kind: 'void' } as const;
+  }
+
   private specialFileMetadata(open: OpenFile, req: VfsSyscall) {
     if (!changesDirectory(req)) return undefined;
     const dir = directories.get(open);
@@ -3888,7 +3909,10 @@ export class WasmProcess {
       };
       return this.replacements?.metadata ? this.replacements.metadata(path, apply) : apply();
     }
-    if (req.op !== 'fd-utimes') return undefined;
+    if (req.op !== 'fd-utimes') {
+      const { op: _, fd: __, ...change } = req;
+      return this.specialPerm(file, change);
+    }
     if (!file.stat && file.clock && file.clockOwner) {
       file.clock.update(req, file.clockOwner, 'pipe', this.guarded());
       return { ok: true, kind: 'void' } as const;

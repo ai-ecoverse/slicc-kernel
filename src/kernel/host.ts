@@ -49,10 +49,17 @@ import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { CpuLimit } from './cpu-limit.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
-import { DirectoryTickets } from './directory-tickets.ts';
+import { DirectoryTickets, hasGlue } from './directory-tickets.ts';
 import type { Dmi } from './dmi.ts';
 import type { EmbedderBroker } from './embedder.ts';
-import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
+import {
+  type FdTable,
+  GLUE_FLOOR,
+  kernelFdKind,
+  type OpenFile,
+  PATH_ONLY,
+  STATUS_FLAGS,
+} from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
@@ -1021,6 +1028,11 @@ async function crashReport(
   if (!(await process.complain(message))) onError?.(message);
 }
 
+function numbered({ fds, program }: SpawnWasmOptions): FdTable {
+  fds.floor = hasGlue(program) ? GLUE_FLOOR : 0;
+  return fds;
+}
+
 export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const { promise: ready, resolve: started } = readiness(opts.program.abi);
   const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
@@ -1031,7 +1043,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const created = new Created(opts.claims);
   const process: WasmProcess = new WasmProcess(
     opts.pid,
-    opts.fds,
+    numbered(opts),
     processOptions(
       opts,
       header,

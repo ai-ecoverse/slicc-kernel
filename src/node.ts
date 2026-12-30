@@ -16,6 +16,7 @@ import type { FacadeSpecs } from './facade/types.ts';
 import type { Attestation, AttestTombstone } from './fs/attest.ts';
 import type { DenialHook } from './fs/dac.ts';
 import { keepsOpenFiles } from './fs/keeps-open.ts';
+import { leavesCopies } from './fs/leaves-copies.ts';
 import type { MetaStore } from './fs/meta.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import type { Protection } from './fs/protect.ts';
@@ -678,6 +679,7 @@ function checkedRequests(hook: EmbedderHook): EmbedderHook {
 function rootFs(root: FileSystemDirectoryHandle, options: NodeKernelOptions): OpfsFs {
   return new OpfsFs(root, options.meta, testRootChannel(), {
     ranged: options.ranged ?? isMemoryRoot(root),
+    aside: leavesCopies(),
     room: isUnlimited(root) ? undefined : new Room(rootProbe(root)),
   });
 }

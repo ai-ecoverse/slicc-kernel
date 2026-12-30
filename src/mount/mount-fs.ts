@@ -80,10 +80,16 @@ export interface MountEntry {
   checksByName?: true;
 }
 
+export interface ReturningDriver {
+  port: DriverPortLike;
+  back(kept: ReadonlySet<number>): void;
+}
+
 export interface OpenedDriver {
   port: DriverPortLike;
   dispose(): void;
   onCrash?(listener: (error: Error) => void): void;
+  again?(): Promise<ReturningDriver | undefined>;
   present?(): boolean;
   leftRenames?(): readonly LeftRename[];
   idle?: true;
@@ -123,6 +129,8 @@ interface Mount extends MountEntry {
   epoch: number;
   owners: boolean;
   callsBack: boolean;
+  connect(port: DriverPortLike): Promise<DriverConnection>;
+  again?(): Promise<ReturningDriver | undefined>;
   dispose(): void;
   present?(): boolean;
   renamesLeft?(): readonly LeftRename[];
@@ -848,6 +856,8 @@ interface WriteSession {
   truncated: boolean;
   writes: Set<Promise<unknown>>;
   cut?: { size: number; at: number };
+  number?: number;
+  lost?: Error;
 }
 
 export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
@@ -1054,23 +1064,22 @@ export class MountTable {
           errnoError('EIO', `the ${spec.type} driver failed to start: ${error.message}`)
         );
     });
+    const connect = (port: DriverPortLike) =>
+      DriverConnection.open(
+        port,
+        { source, options },
+        {
+          ...(this.deps.timeoutMs ? { timeoutMs: this.deps.timeoutMs } : {}),
+          ...(opened.idle ? { idle: true } : {}),
+          onInvalidate: (paths) => this.invalidated(target, paths),
+          onFail: (error) => {
+            if (mounted) this.crashed(mounted, error);
+          },
+        }
+      );
     let conn: DriverConnection;
     try {
-      conn = await Promise.race([
-        DriverConnection.open(
-          opened.port,
-          { source, options },
-          {
-            ...(this.deps.timeoutMs ? { timeoutMs: this.deps.timeoutMs } : {}),
-            ...(opened.idle ? { idle: true } : {}),
-            onInvalidate: (paths) => this.invalidated(target, paths),
-            onFail: (error) => {
-              if (mounted) this.crashed(mounted, error);
-            },
-          }
-        ),
-        started.promise,
-      ]);
+      conn = await Promise.race([connect(opened.port), started.promise]);
     } catch (err) {
       opened.dispose();
       throw err;
@@ -1099,6 +1108,8 @@ export class MountTable {
       epoch: 0,
       owners: this.deps.owners === true,
       callsBack: opened.callsBack === true,
+      connect,
+      ...(opened.again ? { again: opened.again } : {}),
       dispose: () => opened.dispose(),
       ...(opened.present ? { present: opened.present } : {}),
       ...(opened.leftRenames ? { renamesLeft: opened.leftRenames } : {}),
@@ -1176,8 +1187,17 @@ export class MountTable {
       const fh = again ? opened.then((it) => this.cutTo(mount, rel, 0).then(() => it)) : opened;
       session = { mount, fh, extents: [], truncated: again, writes: new Set() };
       if (again) session.cut = { size: 0, at: Date.now() };
-      this.sessions.set(real, session);
-      fh.catch(() => this.sessions.delete(real));
+      const begun = session;
+      this.sessions.set(real, begun);
+      fh.then(
+        (number) => {
+          begun.number = number;
+        },
+        () => {
+          this.missed(begun);
+          if (!begun.lost) this.sessions.delete(real);
+        }
+      );
     }
     return session;
   }
@@ -1219,6 +1239,7 @@ export class MountTable {
       try {
         const fh = await session.fh;
         await Promise.allSettled(session.writes);
+        if (session.lost) throw session.lost;
         await session.mount.conn.call({ op: 'release', fh });
       } catch (err) {
         this.unsaved.set(real, err);
@@ -1252,13 +1273,38 @@ export class MountTable {
   }
 
   async during<T>(session: WriteSession, op: (fh: number) => Promise<T>): Promise<T> {
-    const run = session.fh.then(op);
+    const run = session.fh.then((fh) => {
+      if (session.lost) throw session.lost;
+      return op(fh);
+    });
     session.writes.add(run);
     try {
       return await run;
+    } catch (err) {
+      this.missed(session);
+      throw err;
     } finally {
       session.writes.delete(run);
     }
+  }
+
+  private missed(session: WriteSession): void {
+    const { failure } = session.mount.conn;
+    if (failure) session.lost ??= failure;
+  }
+
+  async changing<T>(path: string, op: () => Promise<T>): Promise<T> {
+    try {
+      return await op();
+    } catch (err) {
+      this.refused(path);
+      throw err;
+    }
+  }
+
+  refused(path: string): void {
+    const session = this.sessions.get(normalizePath(path));
+    if (session) this.missed(session);
   }
 
   async commitUnder(prefix: string): Promise<void> {
@@ -1289,6 +1335,25 @@ export class MountTable {
     mount.conn.fail(
       errnoError('EIO', `the ${mount.type} driver for ${mount.target} failed: ${error.message}`)
     );
+    if (mount.again) void this.comeBack(mount, mount.again).catch(lost);
+  }
+
+  private async comeBack(mount: Mount, again: NonNullable<Mount['again']>): Promise<void> {
+    const driver = await again();
+    if (!driver) return;
+    const conn = await mount.connect(driver.port);
+    if (this.mounts.get(mount.target) !== mount) return conn.close();
+    const kept = new Set<number>();
+    for (const [real, session] of this.sessions) {
+      if (session.mount !== mount) continue;
+      if (session.lost && !this.deps.writing?.(real)) this.sessions.delete(real);
+      if (!session.lost && session.number !== undefined) kept.add(session.number);
+    }
+    mount.conn = conn;
+    mount.state = 'ok';
+    delete mount.error;
+    this.invalidated(mount.target, true);
+    driver.back(kept);
   }
 
   private invalidated(target: string, paths: string[] | true): void {
@@ -2138,13 +2203,26 @@ class MountFs implements KernelFs {
     throw errnoError('ENOTSUP', `${real}: appended by position on a mount`);
   }
 
-  async pwrite(
+  pwrite(
     path: string,
     offset: number,
     bytes: Uint8Array,
     transfer = false,
     options?: PwriteOptions,
     redirects = 0
+  ): Promise<void> {
+    return this.table.changing(path, () =>
+      this.put(path, offset, bytes, transfer, options, redirects)
+    );
+  }
+
+  private async put(
+    path: string,
+    offset: number,
+    bytes: Uint8Array,
+    transfer: boolean,
+    options: PwriteOptions | undefined,
+    redirects: number
   ): Promise<void> {
     const { pwrite } = this.base;
     if (options?.bound && pwrite)
@@ -2202,11 +2280,15 @@ class MountFs implements KernelFs {
     }
   }
 
-  async truncate(
+  truncate(path: string, size: number, options?: TruncateOptions, redirects = 0): Promise<void> {
+    return this.table.changing(path, () => this.resize(path, size, options, redirects));
+  }
+
+  private async resize(
     path: string,
     size: number,
-    options?: TruncateOptions,
-    redirects = 0
+    options: TruncateOptions | undefined,
+    redirects: number
   ): Promise<void> {
     const { truncate } = this.base;
     if (options?.bound && truncate) return truncate.call(this.base, path, size, options);

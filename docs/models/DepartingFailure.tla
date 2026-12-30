@@ -41,8 +41,8 @@
    src/fs/opfs.ts OpfsFs.creationBlocked 67d602c9
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
    src/fs/opfs.ts OpfsFs.alonePlain ab21f74b
-   src/fs/opfs.ts OpfsFs.copyFile 293a15be
-   src/fs/opfs.ts OpfsFs.copyInto bae948c3
+   src/fs/opfs.ts OpfsFs.copyFile e2250478
+   src/fs/opfs.ts OpfsFs.copyInto 9185845e
    src/fs/opfs.ts OpfsFs.rm 32b7a2b6
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
    src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4

@@ -7,7 +7,7 @@ import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
-import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
+import type { DeviceMetaChange } from '../../kernel/devices.ts';
 import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import { followingCwd, type HeldCwd } from '../../kernel/held-cwd.ts';
 import type { ProcOwner } from '../../kernel/proc-info.ts';
@@ -1255,7 +1255,8 @@ export class WasiHost {
     return (
       (ref.entry.type === 'dir' && ref.entry.held === true) ||
       ref.kind === 'file' ||
-      this.serialFd(ref)
+      ref.kind === 'tty' ||
+      ref.entry.type === 'device'
     );
   }
 
@@ -2271,7 +2272,8 @@ export class WasiHost {
       const dev = {
         json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
       };
-      return filestatOf(`/proc/self/fd/${fd}`, devSync(dev, devFdStat(fd)));
+      const name = e.type === 'device' ? `/dev/${e.device}` : this.charName(fd);
+      return filestatOf(name, devSync(dev, devFdStat(fd)));
     }
     const filetype = kind ? kernelFiletype(kind).filetype : FILETYPE.CHARACTER_DEVICE;
     return this.local({ filetype, size: 0n, ino: BigInt(fd + 1), mtimeNs: 0n });
@@ -2337,18 +2339,7 @@ export class WasiHost {
     );
   }
 
-  private serialFd({ fd, kind }: FdRef): boolean {
-    if (kind !== 'tty') return false;
-    const { terminal } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;
-    return terminal?.startsWith('/dev/') === true && DEVICE_NAME.test(terminal.slice(5));
-  }
-
-  private devChange(
-    path: string,
-    follow: boolean,
-    change: DeviceMetaChange,
-    plain: () => void
-  ): void {
+  devChange(path: string, follow: boolean, change: DeviceMetaChange, plain: () => void): void {
     const dev = {
       json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
     };
@@ -2457,6 +2448,12 @@ export class WasiHost {
     }
   }
 
+  private charName(fd: number): string {
+    const { name, terminal, meta } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;
+    if (meta && 'device' in meta) return `/dev/${meta.device}`;
+    return name === '/dev/ptmx' ? name : (terminal ?? '/dev/tty');
+  }
+
   private fdTarget(alias: FdAlias): string {
     if (alias.stdio) return `/proc/self/fd/${alias.fd}`;
     this.openFd(alias.fd);
@@ -2469,8 +2466,7 @@ export class WasiHost {
       const vfs = this.kernelStat(alias.fd);
       if (vfs.path) return vfs.path;
     }
-    if (kind === 'tty') return '/dev/tty';
-    if (kind === 'device') return '/dev/null';
+    if (kind === 'tty' || kind === 'device') return this.charName(alias.fd);
     if (kind === 'stream') {
       const { fifo } = this.o.kernel.call({ op: 'fd-info', fd: alias.fd }) as FdInfo;
       if (fifo !== undefined) return fifo;

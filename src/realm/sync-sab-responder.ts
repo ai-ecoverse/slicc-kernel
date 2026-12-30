@@ -1,5 +1,5 @@
 import { headerNotified } from '../async/header-hook.ts';
-import { limited } from './read-limit.ts';
+import { type WakingLimit, WakingLimits } from '../waking-limit.ts';
 import type { SyncFsResult } from './sync-fs-wire.ts';
 import type { SyncSabRequestBody } from './sync-sab-wire.ts';
 import {
@@ -54,7 +54,8 @@ export function attachSyncSabResponder(
   const views: SabViews = sabViews(sab);
   const { header, window } = views;
   let kept: Reply | undefined;
-  let stop = (): void => undefined;
+  const limits = new WakingLimits();
+  let last: WakingLimit | undefined;
   let disposed = false;
 
   const { dispatch } = opts;
@@ -111,15 +112,15 @@ export function attachSyncSabResponder(
     const answer = (result: SyncFsResult): void => {
       if (!waits) return;
       waits = false;
-      unlimit?.();
+      within?.stop();
       settle(id, result);
     };
     const failed = (message: string) => answer({ ok: false, errno: 'EIO', message });
-    const unlimit =
+    const within =
       typeof limit === 'number'
-        ? limited(limit, () => failed(`no answer within ${limit} ms`))
+        ? limits.limited(limit, () => failed(`no answer within ${limit} ms`))
         : undefined;
-    if (unlimit) stop = unlimit;
+    last = within;
     let dispatched: Promise<SyncFsResult>;
     try {
       dispatched = dispatch(req);
@@ -136,7 +137,7 @@ export function attachSyncSabResponder(
       if (disposed) return;
       disposed = true;
       port.removeEventListener('message', handler);
-      stop();
+      last?.stop();
       kept = undefined;
     },
   };

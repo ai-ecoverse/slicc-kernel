@@ -1,4 +1,5 @@
 import { SAB_CLOCK_I64, SAB_CLOCK_OFFSET } from '../realm/sync-sab-wire.ts';
+import { rested } from './naps.ts';
 
 export const SYS_CAP_US = 20_000;
 
@@ -23,7 +24,11 @@ export const rawWait: (
   index: number,
   value: number,
   timeout?: number
-) => 'ok' | 'not-equal' | 'timed-out' = Atomics.wait.bind(Atomics);
+) => 'ok' | 'not-equal' | 'timed-out' = rested(Atomics.wait.bind(Atomics));
+
+export function useRawWait(): void {
+  (Atomics as unknown as { wait: typeof rawWait }).wait = rawWait;
+}
 
 export function useLocalClock(sab: SharedArrayBuffer | undefined): void {
   local = sab && sab.byteLength >= LOCAL + SAB_CLOCK_I64 * 8 ? slots(sab) : undefined;

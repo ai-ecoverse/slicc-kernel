@@ -1,4 +1,5 @@
 import { fromOutsideName, outsideName } from '../fs/name-bytes.ts';
+import { type WakingLimit, WakingLimits } from '../waking-limit.ts';
 import {
   DRIVER_PROTOCOL,
   type DriverCall,
@@ -30,16 +31,10 @@ export interface ConnectionOptions {
 interface Waiting {
   resolve(value: unknown): void;
   reject(error: Error): void;
-  timer: ReturnType<typeof setTimeout>;
-  since: number;
+  limit: WakingLimit;
 }
 
 export const DRIVER_TIMEOUT_MS = 30_000;
-
-function unref(timer: ReturnType<typeof setTimeout>): ReturnType<typeof setTimeout> {
-  (timer as { unref?: () => void }).unref?.();
-  return timer;
-}
 
 export function errnoError(code: string, message: string): Error & { code: string } {
   return Object.assign(new Error(`${code}: ${message}`), { code });
@@ -72,7 +67,7 @@ export class DriverConnection {
   private readonly port: DriverPortLike;
   private readonly waiting: Map<number, Waiting>;
   private readonly timeoutMs: number;
-  private readonly heard: { at: number };
+  private readonly limits: WakingLimits;
   private nextId = 0;
   private readonly onFail: ((error: Error) => void) | undefined;
   private readonly idle: boolean;
@@ -82,14 +77,14 @@ export class DriverConnection {
     capabilities: DriverCapabilities,
     waiting: Map<number, Waiting>,
     timeoutMs: number,
-    heard: { at: number },
+    limits: WakingLimits,
     options: ConnectionOptions
   ) {
     this.port = port;
     this.capabilities = capabilities;
     this.waiting = waiting;
     this.timeoutMs = timeoutMs;
-    this.heard = heard;
+    this.limits = limits;
     this.onFail = options.onFail;
     this.idle = options.idle === true;
     if (this.idle) port.unref?.();
@@ -107,7 +102,6 @@ export class DriverConnection {
     const timeoutMs = options.timeoutMs ?? DRIVER_TIMEOUT_MS;
     const waiting = new Map<number, Waiting>();
     const greeted = Promise.withResolvers<DriverHello>();
-    const heard = { at: Number.NEGATIVE_INFINITY };
     port.addEventListener('message', (event) => {
       const data = event.data as {
         hello?: DriverHello;
@@ -116,7 +110,7 @@ export class DriverConnection {
       } & DriverReply;
       if (data.hello) return greeted.resolve(data.hello);
       if (data.alive) {
-        heard.at = performance.now();
+        for (const { limit } of waiting.values()) limit.renew();
         return;
       }
       if (data.invalidate !== undefined)
@@ -126,29 +120,34 @@ export class DriverConnection {
       const call = waiting.get(data.id);
       if (!call) return;
       waiting.delete(data.id);
-      clearTimeout(call.timer);
+      call.limit.stop();
       if (data.errno) call.reject(errnoError(data.errno, data.message ?? data.errno));
       else call.resolve(data.result);
       if (options.idle && waiting.size === 0) port.unref?.();
     });
     port.start?.();
     port.postMessage({ hello: { protocol: DRIVER_PROTOCOL, mount } });
-    const timer = unref(
-      setTimeout(
-        () => greeted.reject(errnoError('EIO', `the driver did not answer within ${timeoutMs} ms`)),
-        timeoutMs
-      )
+    const limits = new WakingLimits({ tidy: true });
+    const limit = limits.limited(timeoutMs, () =>
+      greeted.reject(errnoError('EIO', `the driver did not answer within ${timeoutMs} ms`))
     );
     let hello: DriverHello;
     try {
       hello = await greeted.promise;
     } finally {
-      clearTimeout(timer);
+      limit.stop();
     }
     const refused = driverVersionError(hello.protocol);
     if (refused) throw errnoError('EPROTO', refused);
     if (hello.error) throw errnoError(hello.errno ?? 'EIO', hello.error);
-    return new DriverConnection(port, hello.capabilities ?? {}, waiting, timeoutMs, heard, options);
+    return new DriverConnection(
+      port,
+      hello.capabilities ?? {},
+      waiting,
+      timeoutMs,
+      limits,
+      options
+    );
   }
 
   straight(call: DriverCall, transfer: Transferable[] = [], keys?: PathKeys): Promise<unknown> {
@@ -177,11 +176,6 @@ export class DriverConnection {
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {
       const late = () => {
-        const left = this.heard.at + this.timeoutMs - performance.now();
-        if (left > 0) {
-          waiting.timer = unref(setTimeout(late, left));
-          return;
-        }
         this.waiting.delete(id);
         this.settled();
         const error = errnoError(
@@ -192,24 +186,23 @@ export class DriverConnection {
         this.fail(error);
         this.onFail?.(error);
       };
-      const timer = unref(setTimeout(late, this.timeoutMs));
-      const waiting: Waiting = { resolve, reject, timer, since: performance.now() };
+      const limit = this.limits.limited(this.timeoutMs, late);
       if (this.idle && this.waiting.size === 0) this.port.ref?.();
-      this.waiting.set(id, waiting);
+      this.waiting.set(id, { resolve, reject, limit });
       this.port.postMessage({ ...call, id }, transfer);
     });
   }
 
   stuck(): boolean {
     const [oldest] = this.waiting.values();
-    return oldest !== undefined && performance.now() - oldest.since > this.timeoutMs / 2;
+    return oldest !== undefined && oldest.limit.waited() > this.timeoutMs / 2;
   }
 
   fail(error: Error): void {
     if (this.failure) return;
     this.failure = error;
     for (const call of this.waiting.values()) {
-      clearTimeout(call.timer);
+      call.limit.stop();
       call.reject(error);
     }
     this.waiting.clear();

@@ -1,4 +1,5 @@
 import { type MakePortPair, messageChannel } from '../ports.ts';
+import { type WakingLimit, WakingLimits } from '../waking-limit.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags, serveFilesystem } from './driver.ts';
 import type { HostfsOrigin } from './hostfs-records.ts';
 import { type MediumHandlers, mediumSlot } from './medium.ts';
@@ -768,6 +769,7 @@ export interface PortLiveness {
 
 export function timed(transport: HostfsTransport, ms: number): HostfsTransport {
   const inflight = new Set<Promise<unknown>>();
+  const limits = new WakingLimits({ tidy: true });
   const guard = <T>(
     name: string,
     run: () => Promise<T>,
@@ -780,21 +782,22 @@ export function timed(transport: HostfsTransport, ms: number): HostfsTransport {
       inflight.add(running);
       const done = () => inflight.delete(running);
       running.then(done, done);
-      const timer = setTimeout(() => {
+      const silent = () => {
         expired = true;
         const why = `the host folder did not answer ${name} within ${ms} ms`;
         transport.retire?.(why);
         expire?.(running);
         reject(fsError('ENOTCONN', why));
-      }, ms);
+      };
+      const limit = limits.limited(ms, silent);
       running.then(
         (value) => {
-          clearTimeout(timer);
+          limit.stop();
           if (expired) late?.(value);
           resolve(value);
         },
         (err) => {
-          clearTimeout(timer);
+          limit.stop();
           reject(err);
         }
       );
@@ -865,7 +868,8 @@ export class PortTransport implements HostfsTransport {
   private readonly lingerMs: number;
   private beat: ReturnType<typeof setInterval> | undefined;
   private answers = false;
-  private pinged: number | undefined;
+  private readonly limits = new WakingLimits({ tidy: true });
+  private pinged: WakingLimit | undefined;
 
   constructor(grant: HostfsPortGrant, liveness: PortLiveness = {}) {
     this.port = grant.port;
@@ -878,7 +882,7 @@ export class PortTransport implements HostfsTransport {
     this.port.addEventListener('message', (event: MessageEvent<PortReply>) => {
       if (event.data?.pong) {
         this.answers = true;
-        this.pinged = undefined;
+        this.unping();
       } else this.waiting.get(event.data?.id)?.(event.data);
     });
     this.port.addEventListener('close', () => this.fail("the folder's port closed"));
@@ -897,9 +901,17 @@ export class PortTransport implements HostfsTransport {
     this.fail(why);
   }
 
+  private unping(): void {
+    this.pinged?.stop();
+    this.pinged = undefined;
+  }
+
   private ping(): void {
     if (this.pinged !== undefined) return;
-    this.pinged = Date.now();
+    const silent = () => {
+      if (this.answers) this.fail("the folder's port stopped answering");
+    };
+    this.pinged = this.limits.limited(this.deadMs, silent);
     try {
       this.port.postMessage({ id: 0, op: 'ping' });
     } catch {}
@@ -912,10 +924,7 @@ export class PortTransport implements HostfsTransport {
       if (this.waiting.size === 0) {
         clearInterval(this.beat);
         this.beat = undefined;
-        return;
-      }
-      if (this.answers && this.pinged !== undefined && Date.now() - this.pinged > this.deadMs) {
-        this.fail("the folder's port stopped answering");
+        this.unping();
         return;
       }
       this.ping();
@@ -941,6 +950,7 @@ export class PortTransport implements HostfsTransport {
     }
     clearInterval(this.beat);
     this.beat = undefined;
+    this.unping();
     this.dead ??= why;
     for (const settle of [...this.waiting.values()])
       settle({ id: 0, error: { code: 'ENOTCONN', message: why } });
@@ -954,17 +964,17 @@ export class PortTransport implements HostfsTransport {
     const id = ++this.next;
     if (this.dead) return Promise.reject(fsError('ENOTCONN', this.dead));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
+      const limit = this.limits.limited(
+        this.requestMs + Math.ceil(bytes / 1_048_576) * PORT_MS_PER_MIB,
         () => {
           this.waiting.delete(id);
           reject(fsError('ETIMEDOUT', "the folder's port did not answer"));
           this.fail("the folder's port stopped answering");
-        },
-        this.requestMs + Math.ceil(bytes / 1_048_576) * PORT_MS_PER_MIB
+        }
       );
       this.watchBeat();
       this.waiting.set(id, (reply) => {
-        clearTimeout(timer);
+        limit.stop();
         this.waiting.delete(id);
         if (reply.error) reject(fsError(reply.error.code ?? 'EIO', reply.error.message ?? ''));
         else resolve(reply);
