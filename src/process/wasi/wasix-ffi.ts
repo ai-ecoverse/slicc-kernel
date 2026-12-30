@@ -57,7 +57,7 @@ export function callDynamic(
     throw new WasiError('EINVAL');
   }
   const view = ctx.mem.view();
-  if (values + valuesLen > view.byteLength || results + resultsLen > view.byteLength) {
+  if (!ctx.mem.reaches(values + valuesLen) || !ctx.mem.reaches(results + resultsLen)) {
     throw new WasiError('EFAULT');
   }
   const end = values + valuesLen;

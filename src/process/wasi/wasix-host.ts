@@ -515,7 +515,6 @@ export class WasixHost {
 
   private threadImports(): Record<string, WasiFunction> {
     const { mem, host } = this;
-    const i32 = () => new Int32Array(mem.view().buffer);
     return {
       thread_id: (out: number) =>
         void mem.view().setUint32(out, this.threads?.tid ?? MAIN_TID, true),
@@ -550,16 +549,17 @@ export class WasixHost {
           ? Number(v.getBigUint64(timeoutPtr + 8, true)) / 1e6
           : Number.POSITIVE_INFINITY;
         const woken =
-          host.entered || host.futexes.wait(i32(), ptr >> 2, expected | 0, ms, host.interrupted);
+          host.entered ||
+          host.futexes.wait(mem.words(ptr), ptr >> 2, expected | 0, ms, host.interrupted);
         v.setUint8(wokenPtr, woken ? 1 : 0);
       },
 
       futex_wake: (ptr: number, wokenPtr: number) => {
-        host.futexes.notify(i32(), ptr >> 2, 1);
+        host.futexes.notify(mem.words(ptr), ptr >> 2, 1);
         mem.view().setUint8(wokenPtr, 1);
       },
       futex_wake_all: (ptr: number, wokenPtr: number) => {
-        host.futexes.notify(i32(), ptr >> 2);
+        host.futexes.notify(mem.words(ptr), ptr >> 2);
         mem.view().setUint8(wokenPtr, 1);
       },
     };

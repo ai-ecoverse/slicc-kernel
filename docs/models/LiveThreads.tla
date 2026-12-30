@@ -99,7 +99,7 @@
      src/kernel/protocol.ts WASM_MAX_THREADS 81e69d5b
      src/process/wasi/wasi-files.ts LIVE_TIDS 75742c48
      src/process/wasi/wasi-files.ts SHARED_IDS_BYTES 0ed5fae3
-     src/process/wasi/wasix-host.ts WasixHost.threadImports 9bdda97c
+     src/process/wasi/wasix-host.ts WasixHost.threadImports 45c22423
      src/kernel/thread-table.ts ThreadTable.set a95dc9b6
      src/kernel/thread-table.ts ThreadTable.alive 127eb4d3
      src/kernel/thread-table.ts ThreadTable.started 36439477
@@ -110,7 +110,7 @@
      src/process/process-signals.ts SignalGate.deliver b9a6d28c
      src/process/wasi/wasi-runtime.ts kernelOf 7dc8b786
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
-     src/process/wasi/wasi-runtime.ts runWasiThread 90524c4a
+     src/process/wasi/wasi-runtime.ts runWasiThread 03384d3e
 *)
 EXTENDS Naturals, FiniteSets
 

@@ -90,13 +90,16 @@ export function decodeText(bytes: Uint8Array, names?: true): string {
 export function decodeNameAt(
   heap: Uint8Array,
   ptr: number,
-  max = Number.POSITIVE_INFINITY
+  max = Number.POSITIVE_INFINITY,
+  grown?: (end: number) => Uint8Array
 ): string {
   const from = ptr >>> 0;
   const limit = Math.min(heap.length, from + max);
   let seen = 0;
   let end = from;
   for (let b = heap[end]; b && end < limit; b = heap[++end]) seen |= b;
+  const later = end >= heap.length ? grown?.(end) : undefined;
+  if (later && later.length > heap.length) return decodeNameAt(later, ptr, max, grown);
   return decodeRange(heap, from, end, seen);
 }
 

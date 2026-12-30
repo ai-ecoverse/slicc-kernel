@@ -2,6 +2,54 @@ import { PATH_MAX } from '../../fs/limits.ts';
 import { decodeName, decodeNameAt, encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { WasiError } from './wasi-files.ts';
 
+export function bufferReaching(memory: WebAssembly.Memory, end: number): ArrayBuffer {
+  if (end > memory.buffer.byteLength && isShared(memory)) memory.grow(0);
+  return memory.buffer;
+}
+
+function isShared(memory: WebAssembly.Memory): boolean {
+  return !(memory.buffer instanceof ArrayBuffer);
+}
+
+class SharedView extends DataView<ArrayBuffer> {
+  readonly memory: WebAssembly.Memory;
+
+  constructor(memory: WebAssembly.Memory) {
+    super(memory.buffer);
+    this.memory = memory;
+  }
+}
+
+const ACCESSORS = {
+  Int8: 1,
+  Uint8: 1,
+  Int16: 2,
+  Uint16: 2,
+  Int32: 4,
+  Uint32: 4,
+  Float32: 4,
+  Float64: 8,
+  BigInt64: 8,
+  BigUint64: 8,
+};
+
+for (const [type, size] of Object.entries(ACCESSORS)) {
+  for (const name of [`get${type}`, `set${type}`]) {
+    const own = Reflect.get(DataView.prototype, name) as (...args: unknown[]) => unknown;
+    const value = function (this: SharedView, at: number, a: unknown, b: unknown): unknown {
+      const end = at + size;
+      const view = end > this.byteLength ? new DataView(bufferReaching(this.memory, end)) : this;
+      return own.call(view, at, a, b);
+    };
+    Object.defineProperty(SharedView.prototype, name, { value });
+  }
+}
+
+export function bytesIn(view: DataView, ptr: number, len: number): Uint8Array {
+  const buffer = view instanceof SharedView ? bufferReaching(view.memory, ptr + len) : view.buffer;
+  return new Uint8Array(buffer, ptr, len);
+}
+
 export class WasiMemory {
   private memory: WebAssembly.Memory | undefined;
 
@@ -9,17 +57,26 @@ export class WasiMemory {
     this.memory = memory;
   }
 
-  private buffer(): ArrayBuffer {
+  private bound(): WebAssembly.Memory {
     if (!this.memory) throw new Error('WASI: no memory bound');
-    return this.memory.buffer;
+    return this.memory;
   }
 
   view(): DataView {
-    return new DataView(this.buffer());
+    const memory = this.bound();
+    return isShared(memory) ? new SharedView(memory) : new DataView(memory.buffer);
   }
 
   bytes(ptr: number, len: number): Uint8Array {
-    return new Uint8Array(this.buffer(), ptr, len);
+    return new Uint8Array(bufferReaching(this.bound(), ptr + len), ptr, len);
+  }
+
+  words(ptr: number): Int32Array {
+    return new Int32Array(bufferReaching(this.bound(), ptr + 4));
+  }
+
+  reaches(end: number): boolean {
+    return end <= bufferReaching(this.bound(), end).byteLength;
   }
 
   string(ptr: number, len: number): string {
@@ -41,11 +98,17 @@ export class WasiMemory {
   }
 
   cString(ptr: number): string {
-    return decodeNameAt(new Uint8Array(this.buffer()), ptr);
+    const memory = this.bound();
+    return decodeNameAt(
+      new Uint8Array(memory.buffer),
+      ptr,
+      undefined,
+      (end) => new Uint8Array(bufferReaching(memory, end + 1))
+    );
   }
 
   size(): number {
-    return this.buffer().byteLength;
+    return bufferReaching(this.bound(), Number.POSITIVE_INFINITY).byteLength;
   }
 
   iovecs(ptr: number, count: number): Array<[number, number]> {
