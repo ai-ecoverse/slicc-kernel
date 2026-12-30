@@ -79,7 +79,7 @@
      src/process/wasi/loop-checks.ts Code.close ccb9d3d6
      src/kernel/host.ts killThread 693f6ddb
      src/process/process-signals.ts SignalGate.reportDispositions 9c03138b
-     src/process/wasi/wasi-host.ts WasiHost.sliccImports edde55aa
+     src/process/wasi/wasi-host.ts WasiHost.sliccImports dc748dad
      src/process/emscripten/proc.ts procImports 5d97a65c
      src/process/process-children.ts createProcessKernel a6ce801d
 *)

@@ -1,5 +1,7 @@
 # slicc-kernel
 
+![Sliccy, a felt ice-cream cone, connects two terminals through a waffle switchboard inside a browser tab.](https://raw.githubusercontent.com/ai-ecoverse/slicc-kernel/main/docs/hero.webp)
+
 A Unix-like kernel for WebAssembly programs, running in a browser tab. It runs ordinary command-line software directly against the page's [Origin Private File System](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) (OPFS): GNU bash, coreutils, git, pnpm, Python, Rust and Zig programs, and Node-style JavaScript. It has processes, `fork` and `exec`, pipes, signals and job control, terminals, users and permissions, sockets and an HTTP(S) network stack.
 
 It is the kernel that [seven](https://seven.sliccy.ai), [slicc-bios](https://github.com/ai-ecoverse/slicc-bios) and every slicc package run on, published on npm as `@ai-ecoverse/slicc-kernel`.
@@ -323,7 +325,7 @@ Renaming a mount point, or a directory that contains one, fails with `EBUSY`: un
 
 A program that closes a file in a picked folder, or calls `fsync`, waits until the file is saved and gets the error if that fails, such as `ENOSPC`; `echo new > file` in a shell only shows it on stderr. Until then the file on the computer stays as it was, even if the program opened it to write it anew. A save that fails changes nothing. Reading a half-written file from another program saves what is there so far. If a program ends with the file open, only the console says that a save failed. Ctrl-C ends the waiting, and the save goes on. Package drivers that declare `sessions` work the same way.
 
-A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. Time in which the computer sleeps, the app is in the background or the browser has frozen the tab doesn't count, here and for a linked folder. Two things in a picked folder can take longer and don't fail the mount: renaming a folder, as long as the copy the browser needs for it moves on, and saving a change to a big file, which gets another second for every 4 MB. The `rename`, `write`, `release` and `setattr` of a package driver get a function as their last argument, and can call it while they are still at work.
+A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. A picked folder comes back by itself, as soon as the browser is done with everything the kernel gave up on. If a file missed a write meanwhile, the next `fsync` or `close` gives `EIO`, and nothing of it is saved. Time in which the computer sleeps, the app is in the background or the browser has frozen the tab doesn't count, here and for a linked folder. Two things in a picked folder can take longer and don't fail the mount: renaming a folder, as long as the copy the browser needs for it moves on, and saving a change to a big file, which gets another second for every 4 MB. The `rename`, `write`, `release` and `setattr` of a package driver get a function as their last argument, and can call it while they are still at work.
 
 A program that reads a file or a folder can get `EIO` if no answer comes for 25 seconds. The same time doesn't count here. A call that changes something waits as long as it takes.
 

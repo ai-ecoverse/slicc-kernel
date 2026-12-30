@@ -164,20 +164,79 @@ for (const [what, act] of Object.entries(REPLACED))
       assert.equal(text(await fs.readFileBuffer('/f')), LARGE);
     });
 
-test('a copy whose source is replaced meanwhile fails and leaves no copy', async () => {
+const PARTS = 'p'.repeat(9_000_000);
+const COPIES = {
+  'a small file': SMALL,
+  'a file of several parts': PARTS,
+};
+
+for (const [what, content] of Object.entries(COPIES))
+  test(`a copy of ${what} whose time changes once at any step, though nobody writes it, succeeds (#3168)`, async () => {
+    for (const options of [{}, { exclusive: true }])
+      for (let at = 1; ; at++) {
+        const disk = webkitDisk();
+        let steps;
+        const { fs } = await kernels(disk)({
+          before: async (name, path) => {
+            if (steps !== undefined && path === '/f' && name === 'getFile' && ++steps === at)
+              disk.later('/f');
+          },
+        });
+        await fs.writeFile('/f', content);
+        steps = 0;
+        await fs.copyFile('/f', '/copy', options);
+        assert.ok(disk.text('/copy') === content, `step ${at}`);
+        assert.deepEqual(disk.names().sort(), ['/copy', '/f'], `step ${at}`);
+        if (steps < at) {
+          assert.ok(at > 2);
+          break;
+        }
+      }
+  });
+
+test('a copy whose source another tab replaces at any step is the old file or the new one, whole (#3168)', async () => {
+  const next = 'q'.repeat(7_000_000);
+  for (let at = 1; ; at++) {
+    const disk = webkitDisk();
+    const start = kernels(disk, { peers: true });
+    let steps;
+    let writing;
+    const { fs } = await start({
+      before: async (name, path) => {
+        if (steps === undefined || path !== '/f' || name !== 'getFile' || ++steps !== at) return;
+        writing = other.fs.writeFile('/f', next);
+        await Promise.race([writing, new Promise((resolve) => setTimeout(resolve, 5))]);
+      },
+    });
+    const other = await start();
+    await other.fs.writeFile('/f', PARTS);
+    steps = 0;
+    await fs.copyFile('/f', '/copy', {});
+    await writing;
+    assert.ok([PARTS, next].includes(disk.text('/copy')), `step ${at}`);
+    if (steps < at) {
+      assert.ok(at > 2);
+      return;
+    }
+  }
+});
+
+test('a copy whose source changes at every look fails in the end and leaves no copy (#3168)', async (t) => {
+  t.mock.method(console, 'warn', () => {});
   const disk = webkitDisk();
-  const start = kernels(disk);
-  let armed = false;
-  const { fs } = await start({
+  let looks = 0;
+  let changing = false;
+  const { fs } = await kernels(disk)({
     before: async (name, path) => {
-      if (!armed || name !== 'make' || path !== '/copy') return;
-      armed = false;
-      await fs.writeFile('/f', LARGE);
+      if (!changing || path !== '/f' || name !== 'getFile') return;
+      looks++;
+      disk.later('/f');
     },
   });
-  await fs.writeFile('/f', OLD);
-  armed = true;
+  await fs.writeFile('/f', LARGE);
+  changing = true;
   await assert.rejects(fs.copyFile('/f', '/copy', {}), { code: 'EIO' });
+  assert.ok(looks < 20, `${looks}`);
   assert.deepEqual(disk.names(), ['/f']);
 });
 

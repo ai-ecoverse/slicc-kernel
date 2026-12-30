@@ -211,12 +211,14 @@ for (const { name, options, js, skip } of HOSTS) {
         await kernel.writeFile('/s/wrapper', `#!/bin/bash\nexec ${file}\n`);
         await kernel.chmod('/s/wrapper', 0o755);
         await after('/s/wrapper\r', '[up]');
-        const listed = await kernel.run(['ps', '-eo', 'comm=,args=']);
-        const lines = listed.stdout.split('\n').map((line) => line.trim().split(/\s+/).join(' '));
+        const listed = await kernel.run(['ps', '-eo', 'pid=,ppid=,comm=,args=']);
+        const all = listed.stdout.split('\n').map((line) => line.trim().split(/\s+/));
+        const [shell] = all.find((words) => words.includes('--norc'));
+        const jobs = all
+          .filter(([, parent]) => parent === shell)
+          .map((words) => words.slice(2).join(' '));
         assert.deepEqual(
-          lines
-            .filter((line) => /watch|wrapper/.test(line))
-            .map((line) => line.replace(/ -X slicc_home=\S+/, '')),
+          jobs.map((line) => line.replace(/ -X slicc_home=\S+/, '')),
           [`${name} ${file}`],
           listed.stdout
         );

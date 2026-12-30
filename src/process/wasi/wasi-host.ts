@@ -342,6 +342,8 @@ export class WasiHost {
   private readonly creds: CredCache;
   private readonly umasks: UmaskCache;
   private making: { at: number; of: number | string } | undefined;
+  private readonly turn = new Turn();
+  settle: ((id: string, how: Settled) => void) | undefined;
   private readonly started = performance.now();
   private cache: Record<string, WasiFunction> | undefined;
 
@@ -1031,19 +1033,33 @@ export class WasiHost {
     copy.call(this.o.fs, from, to, mode & 0o7777 & ~this.umasks.get(), exclusive, keepsMode);
   }
 
+  wrap(table: Record<string, WasiFunction>): Record<string, WasiFunction> {
+    return wrap(table, this.turn);
+  }
+
   private created(path: string, mode: number, of: number | string): void {
     const umask = this.umasks.get();
     if (umask !== DEFAULT_UMASK) this.o.fs.chmod(path, mode & ~umask, true);
-    this.making = { at: imported, of };
+    this.making = { at: this.turn.imported, of };
   }
 
   private makes(of: number | string, mode: number): boolean {
     const { making } = this;
-    return making?.of === of && making.at + 1 === imported && !(mode & this.umasks.get());
+    if (making?.of !== of || making.at + 1 !== this.turn.imported) return false;
+    this.turn.asks();
+    return !(mode & this.umasks.get());
+  }
+
+  private unasked<T>(make: (id: string | undefined) => T): T {
+    const { settle } = this;
+    if (!settle || !this.o.fs.owners) return make(undefined);
+    const id = `${Math.random()}:${this.turn.imported}`;
+    this.turn.makes((how) => settle(id, how));
+    return make(id);
   }
 
   sliccTtyImports(): Record<string, WasiFunction> {
-    return wrap(sliccTty(this.mem, this.fds, this.o.kernel, () => this.interrupted?.()));
+    return this.wrap(sliccTty(this.mem, this.fds, this.o.kernel, () => this.interrupted?.()));
   }
 
   private pathAccess(
@@ -1232,7 +1248,7 @@ export class WasiHost {
         mem.view().setUint32(out, mode, true);
       },
     };
-    return this.followed(wrap(this.routedImports(table, METADATA_PATHS)), METADATA_PATHS);
+    return this.followed(this.wrap(this.routedImports(table, METADATA_PATHS)), METADATA_PATHS);
   }
 
   private kernelMetaFd(ref: FdRef): boolean {
@@ -1359,7 +1375,7 @@ export class WasiHost {
       if (this.fds.removedCwd()) throw new WasiError('ENOENT');
       return normalize(`${this.workingDir()}/${text}`);
     };
-    return wrap({
+    return this.wrap({
       mount: (
         sp: number,
         sl: number,
@@ -1602,7 +1618,7 @@ export class WasiHost {
       poll_oneoff: (inPtr: number, outPtr: number, n: number, nevents: number) =>
         this.poll(inPtr, outPtr, n, nevents),
     });
-    this.cache ??= this.followed(wrap(table()), PREVIEW_PATHS);
+    this.cache ??= this.followed(this.wrap(table()), PREVIEW_PATHS);
     return this.cache;
   }
 
@@ -1781,9 +1797,18 @@ export class WasiHost {
           if (alias && !alias.stdio) this.openFd(alias.fd);
           const path = alias && !alias.stdio ? `/dev/fd/${alias.fd}` : asked;
           if (deviceOf(path)) this.interrupted?.();
-          const fd = fds.open(path, oflags, rights, fdflags, undefined, !follow);
+          const make = (id: string | undefined) => {
+            fds.settles = id;
+            try {
+              return fds.open(path, oflags, rights, fdflags, undefined, !follow);
+            } finally {
+              fds.settles = undefined;
+            }
+          };
+          const fd = oflags & OFLAGS.CREAT ? this.unasked(make) : make(undefined);
           mem.view().setUint32(out, fd, true);
           if (fds.created) this.created(path, 0o666, fd);
+          else this.turn.madeNothing();
         };
         try {
           open(this.lookup(dirfd, raw, undefined, followsOpen(follow, oflags)));
@@ -1820,7 +1845,7 @@ export class WasiHost {
         const [path, , raw] = named(dirfd, p, l, 'EEXIST');
         this.entryAlias(path, raw, 'EEXIST');
         if (o.fs.exists(path)) throw new WasiError('EEXIST');
-        o.fs.mkdir(path);
+        this.unasked((id) => o.fs.mkdir(path, undefined, id));
         this.created(path, 0o777, `${dirfd}:${this.readPath(dirfd, p, l)}`);
       },
       path_remove_directory: (dirfd: number, p: number, l: number) => {
@@ -2631,15 +2656,51 @@ function direntRecord(next: number, ino: bigint, name: string, filetype: number)
   return record;
 }
 
-let imported = 0;
+const ASKS = new Set(['fd_chmod', 'path_chmod']);
 
-export function wrap(table: Record<string, WasiFunction>): Record<string, WasiFunction> {
+export type Settled = 'asks' | 'asked' | 'default';
+type Settles = (how: Settled) => void;
+
+class Turn {
+  imported = 0;
+  private due: { asked: boolean; settle: Settles } | undefined;
+
+  makes(settle: Settles): void {
+    this.due = { asked: false, settle };
+  }
+
+  madeNothing(): void {
+    this.due = undefined;
+  }
+
+  asks(): void {
+    if (!this.due) return;
+    this.due.asked = true;
+    this.due.settle('asks');
+  }
+
+  private settled(asked: boolean): void {
+    const { due } = this;
+    this.due = undefined;
+    due?.settle(asked && due.asked ? 'asked' : 'default');
+  }
+
+  take(name: string, call: () => number): number {
+    const asks = this.due !== undefined && ASKS.has(name);
+    if (!asks) this.settled(false);
+    const said = call();
+    if (asks) this.settled(said === E.SUCCESS);
+    return said;
+  }
+}
+
+function wrap(table: Record<string, WasiFunction>, turn: Turn): Record<string, WasiFunction> {
   const out: Record<string, WasiFunction> = {};
   for (const [name, fn] of Object.entries(table)) {
     out[name] = (...args: never[]) => {
-      imported++;
+      turn.imported++;
       try {
-        return fn(...args) ?? E.SUCCESS;
+        return turn.take(name, () => fn(...args) ?? E.SUCCESS);
       } catch (e) {
         if (e instanceof WasiExit) throw e;
         if (e instanceof WasiError) return wasiErrnoOf(e.code);

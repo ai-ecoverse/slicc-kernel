@@ -9,24 +9,13 @@ import { PortTransport, timed } from '../../src/mount/hostfs.ts';
 import { MountTable } from '../../src/mount/mount-fs.ts';
 import { diskFolder } from './disk-folder.mjs';
 import { memoryHost } from './hostfs-memory-host.mjs';
+import { clock, gate, moment, outcome } from './waking-clock.mjs';
 
 const { setTimeout: later } = globalThis;
-const turn = () => new Promise(setImmediate);
-const moment = () => new Promise((resolve) => later(resolve, 50));
-const outcome = (p) =>
-  p.then(
-    () => 'ok',
-    (err) => err.code
-  );
 const FOLDER = { kind: 'directory', size: 0, mtime: 0, mode: 0o40755 };
 const FILE = { kind: 'file', size: 4, mtime: 0, mode: 0o100644 };
 const TEXT = new TextEncoder().encode('text');
 const MB = 1024 * 1024;
-
-function gate() {
-  const { promise, resolve } = Promise.withResolvers();
-  return { closed: promise, open: resolve };
-}
 
 async function table(t, handlers, capabilities) {
   const base = new OpfsFs(memoryRoot());
@@ -146,21 +135,6 @@ async function port(t, ping) {
   const said = outcome(new PortTransport({ port: port1 }).call('getattr', {}));
   await moment();
   return { said, answer: () => answer() };
-}
-
-function clock(t) {
-  let now = 0;
-  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
-  t.mock.method(performance, 'now', () => now);
-  return async (seconds, step = 1) => {
-    for (let left = seconds; left > 0; left -= step) {
-      now += step * 1000;
-      t.mock.timers.tick(step * 1000);
-      await turn();
-      await turn();
-    }
-    await moment();
-  };
 }
 
 function background(t) {

@@ -84,6 +84,7 @@ const KERNEL_ONLY = [
   'holdWrite',
   'joinReleases',
   'keepRights',
+  'peered',
   'metaTransactions',
   'noLinks',
   'nproc',

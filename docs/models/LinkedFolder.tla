@@ -29,7 +29,7 @@
 
    Code (compared with this model; `npm run models -- --stamp LinkedFolder` after comparing again):
      src/mount/mount-fs.ts MountFs.wayTo c6543697
-     src/mount/mount-fs.ts MountFs.settle 85362401
+     src/mount/mount-fs.ts MountFs.settle 0af33e93
      src/mount/mount-fs.ts MountFs.openAt 2b763b97
      src/mount/mount-fs.ts MountFs.createMounted c77090cc
      src/mount/mount-fs.ts MountFs.removeEntry 623f3be8
