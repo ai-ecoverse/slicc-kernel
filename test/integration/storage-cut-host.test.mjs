@@ -280,7 +280,7 @@ test('a program whose worker script could not be loaded because of the loss is s
   made[1].failed();
   assert.deepEqual(made[1].sent[1], ['more', []]);
   assert.deepEqual(heard, ['ready', 'error']);
-  worker.terminate();
+  void worker.terminate();
   assert.equal(made[1].over, true);
 });
 
@@ -312,7 +312,7 @@ test('a worker script that can never be loaded is an error after three tries, or
     async () => {}
   );
   ended[0].failed();
-  over.terminate();
+  void over.terminate();
   await tick();
   assert.equal(ended.length, 1);
 });
