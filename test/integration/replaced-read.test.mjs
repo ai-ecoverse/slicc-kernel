@@ -189,10 +189,12 @@ for (const [host, setUp, argv] of HOSTS)
     }, async (t) => {
       const both = await tabs(t, { ...setUp, way });
       const ends = new Set();
-      for (const [was, now] of [
+      await both.kernel.writeFile('/tmp/other', OTHER);
+      for (const [was, now, put = 'writeFile'] of [
         [SMALL, LARGE],
         [LARGE, SMALL],
         [LARGE, OTHER],
+        [LARGE, OTHER, 'copyFile'],
       ])
         for (const heard of [false, true])
           await atEveryStep(
@@ -200,7 +202,10 @@ for (const [host, setUp, argv] of HOSTS)
             argv,
             was,
             heard,
-            () => both.peer.writeFile(PATH, now),
+            () =>
+              put === 'copyFile'
+                ? both.peer.copyFile('/tmp/other', PATH, {})
+                : both.peer.writeFile(PATH, now),
             ({ status, stdout, stderr }, step) => {
               const what = `${shown(was)} becomes ${shown(now)}: ${step}`;
               if (status === 0) assert.ok(stdout === was || stdout === now, what);

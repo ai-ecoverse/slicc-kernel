@@ -3518,6 +3518,16 @@ export class OpfsFs implements KernelFs {
     );
   }
 
+  private async putWhole(target: string, whole: { close(): Promise<void> }): Promise<void> {
+    this.remote?.replacing(target);
+    try {
+      await whole.close();
+    } catch (err) {
+      this.remote?.unreplaced(target);
+      throw err;
+    }
+  }
+
   private async rewrite(
     file: FileSystemFileHandle,
     target: string,
@@ -3526,7 +3536,6 @@ export class OpfsFs implements KernelFs {
     opened?: () => Promise<void>
   ): Promise<void> {
     let writable: FileSystemWritableFileStream | undefined;
-    let replacing = false;
     this.wrote(file);
     try {
       const size = () =>
@@ -3535,13 +3544,10 @@ export class OpfsFs implements KernelFs {
         writable = await this.io(file.createWritable());
         await opened?.();
         await writable.write(content as FileSystemWriteChunkType);
-        this.remote?.replacing(target);
-        replacing = true;
-        await writable.close();
+        await this.putWhole(target, writable);
       });
     } catch (err) {
       await writable?.abort().catch(() => undefined);
-      if (replacing) this.remote?.unreplaced(target);
       throw translate(err, path, 'commit', false);
     } finally {
       this.wrote(file);
@@ -6540,7 +6546,7 @@ export class OpfsFs implements KernelFs {
           await this.openedAs(options.over, target);
           await this.lengthening(source, 'shared', () => copy.write(file));
           await unchanged();
-          await copy.close();
+          await this.putWhole(target, copy);
         }
       );
     } catch (err) {
@@ -6551,7 +6557,7 @@ export class OpfsFs implements KernelFs {
     } finally {
       if (handle) this.wrote(handle);
     }
-    this.committed(target);
+    this.committed(target, true);
   }
 
   private checkListingTarget(at: string): undefined {

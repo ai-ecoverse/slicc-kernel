@@ -6,7 +6,7 @@
    disk is <<whole, edits>>: how many whole files were written, and how many changes in place since the
    start. count is how many whole files R has been told of; pending, that one is being written.
 
-   Begin     W tells of the new file right before it is there (RemoteWatch.replacing). FixBegin.
+   Begin     W tells of the new file right before it is there (OpfsFs.putWhole, RemoteWatch.replacing). FixBegin.
    Commit    the browser puts the new file at the name, one step (createWritable's close).
    End       W tells that it is there (RemoteWatch.wrote).
    Edit      a change in place, by any tab: append, pwrite, truncate. It only says "changed", or R
@@ -43,7 +43,9 @@
      src/fs/remote.ts RemoteWatch.replacedHeard 840f9ded
      src/fs/remote.ts RemoteWatch.replacing 55fd500c
      src/fs/remote.ts RemoteWatch.replacementOf 666caa10
-     src/fs/opfs.ts OpfsFs.rewrite 476f0138
+     src/fs/opfs.ts OpfsFs.putWhole 27638382
+     src/fs/opfs.ts OpfsFs.copyInto bae948c3
+     src/fs/opfs.ts OpfsFs.rewrite 893dcef4
      src/fs/opfs.ts OpfsFs.asOpened 2677f34b
      src/fs/opfs.ts OpfsFs.pread 69a02314
      src/fs/ranged.ts RangedFile.fetch 46fc2452
