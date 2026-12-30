@@ -47,15 +47,6 @@ export interface AsideSteps {
   step(): void;
 }
 
-export function leavesCopies(
-  scope: object = globalThis,
-  agent: string = navigator.userAgent
-): boolean {
-  const access = (scope as { FileSystemSyncAccessHandle?: { prototype: object } })
-    .FileSystemSyncAccessHandle;
-  return access !== undefined && !('mode' in access.prototype) && !/\bFirefox\//.test(agent);
-}
-
 export function bytesSource(content: Uint8Array | string): Source {
   const bytes = typeof content === 'string' ? new TextEncoder().encode(content) : content;
   return { size: bytes.length, part: (from, to) => bytes.subarray(from, to) };

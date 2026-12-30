@@ -1,6 +1,6 @@
+import { leavesCopies } from './leaves-copies.ts';
 import { openAccess } from './open-access.ts';
 import { TRIAL_PREFIX } from './room.ts';
-import { leavesCopies } from './write-aside.ts';
 
 interface Opened {
   write(): Promise<void>;

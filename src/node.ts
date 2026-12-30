@@ -16,13 +16,13 @@ import type { FacadeSpecs } from './facade/types.ts';
 import type { Attestation, AttestTombstone } from './fs/attest.ts';
 import type { DenialHook } from './fs/dac.ts';
 import { keepsOpenFiles } from './fs/keeps-open.ts';
+import { leavesCopies } from './fs/leaves-copies.ts';
 import type { MetaStore } from './fs/meta.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import type { Protection } from './fs/protect.ts';
 import { Room, rootProbe } from './fs/room.ts';
 import { DEFAULT_USERS, emptyWithMode, fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { pidOwner } from './fs/unlinked.ts';
-import { leavesCopies } from './fs/write-aside.ts';
 import type {
   ConnectOptions,
   DeviceAddOptions,
