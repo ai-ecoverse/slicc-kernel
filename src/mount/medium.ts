@@ -1,10 +1,29 @@
 import { type FilesystemHandlers, fsError } from './driver.ts';
-import type { DriverAttr, DriverStatfs } from './protocol.ts';
+import type { DriverAttr, DriverStatfs, PathKeys } from './protocol.ts';
 
 export type MediumHandlers = Required<
-  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo' | 'createChecked' | 'nofollow'>
+  Omit<
+    FilesystemHandlers,
+    | 'mount'
+    | 'statfs'
+    | 'link'
+    | 'mkfifo'
+    | 'createChecked'
+    | 'nofollow'
+    | 'keyed'
+    | 'opened'
+    | 'setOpened'
+  >
 > &
-  Pick<FilesystemHandlers, 'statfs' | 'createChecked'> & { nofollow?: MediumHandlers };
+  Pick<FilesystemHandlers, 'statfs' | 'createChecked' | 'opened' | 'setOpened'> & {
+    nofollow?: MediumHandlers;
+    keyed?: (keys: PathKeys) => MediumHandlers;
+  };
+
+function having<T>(handler: T | undefined): T {
+  if (!handler) throw fsError('ENOTSUP');
+  return handler;
+}
 
 export interface MediumSlot<K> {
   readonly handlers: FilesystemHandlers;
@@ -53,10 +72,9 @@ export function mediumSlot<K>(
       read: on((h) => h.read),
       write: on((h) => h.write),
       release: on((h) => h.release),
-      createChecked: on((h) => {
-        if (!h.createChecked) throw fsError('ENOTSUP');
-        return h.createChecked;
-      }),
+      createChecked: on((h) => having(h.createChecked)),
+      opened: on((h) => having(h.opened)),
+      setOpened: on((h) => having(h.setOpened)),
       mkdir: on((h) => h.mkdir),
       rmdir: on((h) => h.rmdir),
       unlink: on((h) => h.unlink),
@@ -67,12 +85,13 @@ export function mediumSlot<K>(
       statfs: () => (current ? statfs() : Promise.resolve(null)) as Promise<DriverStatfs>,
     };
   };
-  const straight = (h: MediumHandlers) => {
-    if (!h.nofollow) throw fsError('ENOTSUP');
-    return h.nofollow;
-  };
+  const straight = (h: MediumHandlers) => having(h.nofollow);
   return {
-    handlers: { ...served((h) => h), nofollow: served(straight) },
+    handlers: {
+      ...served((h) => h),
+      nofollow: served(straight),
+      keyed: (keys) => served((h) => having(h.keyed)(keys)),
+    },
     present: () => current !== undefined,
     insert(key, handlers) {
       current = { key, handlers };

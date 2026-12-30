@@ -55,6 +55,7 @@ import { Invalidations } from './meta-reads.ts';
 import { decodeText, nameSize } from './name-bytes.ts';
 import { noticeOf } from './notice.ts';
 import { type NprocStore, nprocStore } from './nproc.ts';
+import { openAccess } from './open-access.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap, SpelledMap } from './path-map.ts';
@@ -662,7 +663,7 @@ class Extent {
 }
 
 type SyncCapable = FileSystemFileHandle & {
-  createSyncAccessHandle?(options?: { mode?: string }): Promise<SyncAccess>;
+  createSyncAccessHandle(options?: { mode?: string }): Promise<SyncAccess>;
 };
 
 const LOCKED = new Set(['NotReadableError', 'NoModificationAllowedError', 'InvalidStateError']);
@@ -683,11 +684,10 @@ async function unlocked<T>(name: string, op: () => Promise<T>): Promise<T> {
 }
 
 async function openSync(handle: FileSystemFileHandle): Promise<SyncAccess | undefined> {
-  const sync = (handle as SyncCapable).createSyncAccessHandle;
-  if (!sync) return undefined;
+  if (!(handle as Partial<SyncCapable>).createSyncAccessHandle) return undefined;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await sync.call(handle, { mode: 'readwrite-unsafe' });
+      return await openAccess(handle as SyncCapable, { mode: 'readwrite-unsafe' });
     } catch (err) {
       const delay = SYNC_BACKOFF_MS[attempt];
       if (!LOCKED.has((err as { name?: unknown })?.name as string)) throw err;

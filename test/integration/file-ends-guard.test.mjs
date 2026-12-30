@@ -29,8 +29,22 @@ test('a test file whose process stays after its last row fails by name, with wha
     out,
     /fixtures\/file-ends\/stays\.test\.mjs: its last row ended 2 s ago, but its process is still there\. What it has open: .*\d+ Timeout.*node\S* \(pid \d+\)/
   );
+  assert.match(out, /No worker is left\./);
   assert.match(out, /✖ \S*fixtures\/file-ends\/stays\.test\.mjs/);
   assert.doesNotMatch(out, /late\.test\.mjs: its last row/);
+});
+
+test('a test file whose worker stays is told what that worker does', async () => {
+  const { out, status } = await run(['works'], 2000);
+  assert.equal(status, 1, out);
+  assert.match(
+    out,
+    /works\.test\.mjs: its last row ended 2 s ago, .*What it has open: .*1 MessagePort/
+  );
+  assert.match(
+    out,
+    /Workers left: 1\. The process uses \d+\.\d cores\.\s+worker 1: at spins \(\[worker eval\]/
+  );
 });
 
 test('npm test runs every test file with this guard', async () => {

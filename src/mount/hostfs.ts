@@ -9,6 +9,7 @@ import type {
   DriverEntry,
   DriverOwner,
   DriverStatfs,
+  PathKeys,
 } from './protocol.ts';
 
 export interface HostfsPortGrant {
@@ -113,6 +114,21 @@ function straightOf(client: HostfsTransport): HostfsTransport {
   return view;
 }
 
+function keyedOf(client: HostfsTransport, keys: PathKeys): HostfsTransport {
+  const { parent, fromParent, toParent, directory } = keys;
+  const keysOf = (op: string, body: Record<string, unknown> = {}) => {
+    if (!WALKS.has(op) || body.path === '') return op === 'list' && directory ? { directory } : {};
+    if (op === 'rename') return { fromParent, toParent };
+    if (op === 'list') return { ...(directory && { directory }) };
+    return { ...(parent && { parent }) };
+  };
+  const straight = straightOf(client);
+  const view = Object.create(straight) as HostfsTransport;
+  view.call = (op, body, handle) => straight.call(op, { ...keysOf(op, body), ...body }, handle);
+  bases.set(view, baseOf(client));
+  return view;
+}
+
 function rel(path: string): string {
   return path.replace(/^\/+/, '');
 }
@@ -122,6 +138,7 @@ interface Remote {
   token: string;
   fh: number;
   etag: string | undefined;
+  attr: DriverAttr | undefined;
   restore: Restore | undefined;
 }
 
@@ -383,7 +400,7 @@ async function createIn(
   path: string,
   parent: string,
   owner: DriverOwner | undefined
-): Promise<void> {
+): Promise<DriverAttr | undefined> {
   const mode = askedMode(owner);
   const opened = await createWithMode(client, mode, (how) =>
     client.call<Opened>('open', {
@@ -400,6 +417,7 @@ async function createIn(
   try {
     if (wasThere(opened)) throw fsError('EEXIST', path);
     await giveMode(client, path, opened, mode);
+    return opened.attr;
   } finally {
     await client.call('release', { fh: opened.fh }, true);
   }
@@ -436,7 +454,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     if (!remote) throw fsError('EBADF', `handle ${fh}`);
     return fresh(remote);
   };
-  const serving = (current: () => HostfsTransport): MediumHandlers => {
+  const serving = (current: () => HostfsTransport, keyed = false): MediumHandlers => {
     const call = <T>(op: string, body: Record<string, unknown> = {}) => current().call<T>(op, body);
     const handlers: MediumHandlers = {
       async getattr(path) {
@@ -460,7 +478,8 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
       async open(path: string, flags: OpenFlags) {
         const client = current();
         const token = client.token;
-        const mayCreate = flags.create && !flags.exclusive && flags.owner?.mode !== undefined;
+        const asked = flags.owner?.mode !== undefined || keyed;
+        const mayCreate = flags.create && !flags.exclusive && asked;
         const { opened, restore } = await (mayCreate ? openOrCreate : openAs)(
           lending,
           client,
@@ -472,6 +491,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
           token,
           fh: opened.fh,
           etag: flags.write ? undefined : opened.attr?.etag,
+          attr: opened.attr && { ...opened.attr, ...(restore && { mode: restore.mode }) },
           restore,
         });
         return nextFh;
@@ -491,6 +511,15 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         for (let at = 0; at < bytes.length; at += most) {
           await remote.client.write(remote.fh, offset + at, bytes.subarray(at, at + most));
         }
+      },
+      async opened(fh) {
+        const { attr } = live(fh);
+        if (!attr) throw fsError('ENOTSUP', 'the host said nothing about the file it opened');
+        return attr;
+      },
+      async setOpened(fh, attr) {
+        const { client, fh: open } = live(fh);
+        await baseOf(client).call('setattr', { fh: open, ...attr }, true);
       },
       async release(fh) {
         const remote = handles.get(fh);
@@ -514,7 +543,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);
         const client = current();
         const parent = hostDirectory(client, scope(client), path, parentId, 'checkedCreate');
-        await createIn(client, path, parent, owner);
+        return createIn(client, path, parent, owner);
       },
       rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
       unlink: async (path) => void (await call('unlink', { path: rel(path) })),
@@ -549,7 +578,19 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     };
     return handlers;
   };
-  return { ...serving(current), nofollow: serving(() => straightOf(current())) };
+  const keysFor = (keys: PathKeys): PathKeys => {
+    const client = current();
+    const own = ([name, key]: [string, unknown]) => [
+      name,
+      hostDirectory(client, scope(client), '/', key as string, 'checkedPaths'),
+    ];
+    return Object.fromEntries(Object.entries(keys).map(own));
+  };
+  return {
+    ...serving(current),
+    nofollow: serving(() => straightOf(current())),
+    keyed: (keys) => serving(() => keyedOf(current(), keysFor(keys)), true),
+  };
 }
 
 function hostDirectory(
@@ -557,7 +598,7 @@ function hostDirectory(
   prefix: string,
   path: string,
   id: number | string,
-  capability: 'checkedMkdir' | 'checkedCreate' | 'checkedChmod'
+  capability: 'checkedMkdir' | 'checkedCreate' | 'checkedChmod' | 'checkedPaths'
 ): string {
   if (client.capabilities[capability] !== true || typeof id !== 'string')
     throw fsError('ENOTSUP', `${path}: this folder has no ${capability}`);
@@ -1122,6 +1163,8 @@ export async function openHostfs(
     ...(active?.capabilities.checkedCreate === true ? { checkedCreate: true } : {}),
     ...(active?.capabilities.checkedChmod === true ? { checkedChmod: true } : {}),
     ...(active?.capabilities.nofollow === true ? { nofollow: true } : {}),
+    ...(active?.capabilities.checkedPaths === true ? { checkedPaths: true } : {}),
+    ...(active?.capabilities.setattrByHandle === true ? { setattrByHandle: true } : {}),
     ...(active ? { maxIo: Math.min(active.maxIo, HOSTFS_IO) } : {}),
   });
   const served = serveFilesystem(

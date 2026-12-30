@@ -63,13 +63,13 @@ export class PathMarks {
   private readonly topOf: (path: string) => string;
   private readonly stuck: (top: string) => boolean;
   private readonly turns: () => boolean;
-  readonly shared: () => boolean;
+  readonly shared: (path?: string) => boolean;
 
   constructor(
     topOf: (path: string) => string = () => '/',
     stuck: (top: string) => boolean = () => false,
     turns: () => boolean = () => true,
-    shared: () => boolean = () => false
+    shared: (path?: string) => boolean = () => false
   ) {
     this.shared = shared;
     this.topOf = topOf;
