@@ -32,19 +32,20 @@
    one gives up although others than its parents are in live.
 
    Left out: the time limit, which ends every wait after 30 seconds without an end, so that Settled has to
-   hold without it; the smaller maximum that is asked for first; a program that ends although a child of
-   it is still being started, by a thread or a signal: the start may then fail too early; and programs
+   hold without it; the smaller maximum that is asked for first; a program that is killed while a start of its
+   own waits: that start leaves the wait at once and isn't tried again (freed, admitted; ExecSignals has
+   it for an exec); and programs
    without a shared memory, for which WasmMemories counts.
 
    Code (compared with this model; `npm run models -- --stamp MemoryRoom` after comparing again):
      src/kernel/wasm-memories.ts BigMemories.starting c540e27e
      src/kernel/wasm-memories.ts BigMemories.began c2065216
      src/kernel/wasm-memories.ts BigMemories.left 74ede55e
-     src/kernel/wasm-memories.ts BigMemories.freed eb99cf97
+     src/kernel/wasm-memories.ts BigMemories.freed f8de96ee
      src/kernel/wasm-memories.ts BigMemories.hopeless 7733c8c6
      src/kernel/jobs.ts JobTable.above 3c5152f0
-     src/launcher.ts Launcher.admitted aec00cf5
-     src/launcher.ts Launcher.roomFor 9e2753e1
+     src/launcher.ts Launcher.admitted 3e698e02
+     src/launcher.ts Launcher.roomFor 9f8cd7cb
      src/process/wasi/wasi-runtime.ts newImportedMemory 93905f41
      src/process/wasi/wasi-runtime.ts sharedMemory c1c0f500
 *)

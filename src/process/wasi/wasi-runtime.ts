@@ -1060,6 +1060,7 @@ export async function runWasiProcess(
     }
     return TRAPPED;
   } finally {
+    gate.finish();
     host.flushAll();
     if (stats) report(stats, sys);
   }

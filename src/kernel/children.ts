@@ -56,6 +56,7 @@ export interface ChildSpawnRequest {
   terminalClaim?: TerminalClaim;
 
   exec?: boolean;
+  start?: Start;
 
   search?: false | string | undefined;
   blocked?: BlockedMask;
@@ -116,6 +117,40 @@ export interface SpawnGrant {
   asked?: string;
 }
 
+interface Image {
+  kill(): void;
+  exited: Promise<number>;
+}
+
+export class Start {
+  private readonly cut = new AbortController();
+  private readonly replaces: boolean;
+  private image: Image | undefined;
+
+  constructor(replaces: boolean) {
+    this.replaces = replaces;
+  }
+
+  get orphaned(): AbortSignal {
+    return this.cut.signal;
+  }
+
+  mayTry(again: boolean): boolean {
+    return !this.cut.signal.aborted || !(again || this.replaces);
+  }
+
+  tried(image: Image): void {
+    this.image = image;
+  }
+
+  end(): Promise<unknown> | undefined {
+    this.cut.abort();
+    if (!this.replaces) return undefined;
+    this.image?.kill();
+    return this.image?.exited;
+  }
+}
+
 export type ChildSpawner = (
   req: ChildSpawnRequest,
   fds: FdTable,
@@ -123,7 +158,7 @@ export type ChildSpawner = (
   cred?: Cred
 ) => Promise<ChildHandle>;
 
-export type ChildForker = (state: ForkState, fds: FdTable) => Promise<ChildHandle>;
+export type ChildForker = (state: ForkState, fds: FdTable, start?: Start) => Promise<ChildHandle>;
 
 interface Child {
   exited: Promise<number>;
@@ -230,6 +265,8 @@ export class ChildTable {
   private readonly spawner: ChildSpawner | undefined;
 
   private readonly forker?: ChildForker;
+  private readonly starts = new Set<Start>();
+  private ended = false;
 
   constructor(
     parentFds: FdTable,
@@ -247,7 +284,10 @@ export class ChildTable {
 
   async fork(state: ForkState): Promise<number> {
     if (!this.forker) throw new SpawnError('ENOSYS');
-    return this.track(state, this.parentFds.fork(), new Map(), this.forker);
+    const { forker } = this;
+    return this.starting(false, (start) =>
+      this.track(state, this.parentFds.fork(), new Map(), (s, fds) => forker(s, fds, start))
+    );
   }
 
   async spawn(
@@ -290,7 +330,25 @@ export class ChildTable {
       await fds.closeAll();
       throw e;
     }
-    return this.track(req, fds, captured, (r, f) => spawner(r, f, grant, prepared?.cred));
+    return this.starting(req.exec === true, (start) =>
+      this.track({ ...req, start }, fds, captured, (r, f) => spawner(r, f, grant, prepared?.cred))
+    );
+  }
+
+  private async starting(replaces: boolean, run: (start: Start) => Promise<number>) {
+    const start = new Start(replaces);
+    this.starts.add(start);
+    if (this.ended) void start.end();
+    try {
+      return await run(start);
+    } finally {
+      this.starts.delete(start);
+    }
+  }
+
+  async endStarts(): Promise<void> {
+    this.ended = true;
+    await Promise.all([...this.starts].map((start) => start.end()));
   }
 
   private async track<R>(

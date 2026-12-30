@@ -52,6 +52,8 @@ export class SignalGate {
 
   private unwinding = false;
 
+  private over = false;
+
   private quieted = 0;
 
   private delivered = 0;
@@ -106,7 +108,7 @@ export class SignalGate {
           for (;;) {
             const result = this.raw.call(this.handing(req), timeoutMs, label);
             if (result.ok && req.op === 'proc-spawn' && req.exec) this.replaced();
-            else this.deliver();
+            else this.deliver(false, true);
             if (
               result.ok ||
               result.errno !== 'EINTR' ||
@@ -151,6 +153,10 @@ export class SignalGate {
   private opens(): void {
     const open = !this.held && this.quieted === 0;
     if (this.process) Atomics.store(this.header, SAB_I_TAKES, open ? 1 : 0);
+  }
+
+  finish(): void {
+    this.over = true;
   }
 
   deliveries(): number {
@@ -230,13 +236,13 @@ export class SignalGate {
     return this.raised;
   }
 
-  deliver(own = false): void {
+  deliver(own = false, called = false): void {
     if (this.quieted > 0 || this.held) return;
     if (!own) this.share();
     const killed = Atomics.load(this.header, SAB_I_KILLED);
-    if (killed !== 0 && !this.unwinding && this.hooks.killed) {
+    if (killed !== 0 && !this.over && (called || !this.unwinding)) {
       this.unwinding = true;
-      this.hooks.killed(killed);
+      this.hooks.killed?.(killed);
     }
     const timers = Atomics.exchange(this.header, SAB_I_TIMERS, 0);
     const blocked = Atomics.load(this.header, SAB_I_BLOCKED);
