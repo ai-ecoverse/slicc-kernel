@@ -553,7 +553,7 @@ function openFile(ctx: EmContext, path: string, flags: number, mode: number): nu
   if (reopened !== undefined) return reopened;
   if (procFdDir(ctx, path) || path === '/dev/fd') {
     if ((flags & O_ACCMODE) !== 0 || flags & (O_CREAT | O_TRUNC)) throw new EmError(EM.ISDIR);
-    const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0);
+    const fd = fds.preopenAt(path, '', (flags & O_PATH) !== 0, 0);
     if (flags & O_CLOEXEC) fds.setCloexec(fd, true);
     return fd;
   }

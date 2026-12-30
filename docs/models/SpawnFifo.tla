@@ -45,16 +45,16 @@
    src/fs/unlinked.ts PathMarks.claimed aa710262
    src/mount/mount-fs.ts MountTable.atDirectory cd54c2b0
    src/fs/opfs.ts OpfsFs.withoutDirectoryChanges f3ea016b
-   src/kernel/process.ts WasmProcess.spawnOpen bb11467b
+   src/kernel/process.ts WasmProcess.spawnOpen 78960fd8
    src/kernel/process.ts WasmProcess.openNamed c849329e
-   src/kernel/process.ts WasmProcess.openChecked 87108c11
-   src/kernel/process.ts WasmProcess.openPlain d3c6fb38
+   src/kernel/process.ts WasmProcess.openChecked 2ae17a2d
+   src/kernel/process.ts WasmProcess.openPlain 92d94bc2
    src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
-   src/kernel/process.ts WasmProcess.openAt a9722fca
+   src/kernel/process.ts WasmProcess.openAt 0c0589eb
    src/kernel/process.ts WasmProcess.bindNamedFifo 14e866fc
    src/kernel/process.ts WasmProcess.bindFifoAt 253b1856
    src/kernel/process.ts WasmProcess.bindFifo 3b64b7c2
-   src/kernel/process.ts WasmProcess.openVfs f040ed38
+   src/kernel/process.ts WasmProcess.openVfs 94b85001
    src/kernel/process.ts WasmProcess.spawnFrame 66a5ff7b
    src/kernel/process.ts WasmProcess.die 2f77af4d
    src/kernel/spawn-setup.ts SpawnLane.step ad69ab89

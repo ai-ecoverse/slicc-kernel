@@ -9,8 +9,8 @@
    runs and the active acceptor has fd capacity; handshake success and per-worker FIFO are not promised.
 
    Code:
-     src/kernel/socket-syscalls.ts accept bb87fd7e
-     src/kernel/socket-syscalls.ts claimSecure aca0dbb9
+     src/kernel/socket-syscalls.ts accept fd16e9aa
+     src/kernel/socket-syscalls.ts claimSecure 06757986
      src/kernel/socket-syscalls.ts waitForClaim 532c9fe7
      src/kernel/net/tls-server.ts FixedSessions.put a55f0bcc
      src/kernel/net/tls-server.ts FixedSessions.take b74163e6
