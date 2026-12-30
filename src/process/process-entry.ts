@@ -1,5 +1,6 @@
+import { leavesCopies } from '../fs/leaves-copies.ts';
 import { useBootTime } from '../kernel/boot-time.ts';
-import { useLocalClock } from '../kernel/cpu-clock.ts';
+import { useLocalClock, useRawWait } from '../kernel/cpu-clock.ts';
 import { useDmi } from '../kernel/dmi.ts';
 import {
   JS_THREAD_EXIT,
@@ -75,6 +76,7 @@ export function processEntry(
       message: err instanceof Error ? (rawStack(err) ?? err.message) : String(err),
       ...(code === undefined ? {} : { code }),
     } satisfies WasmProcessErrorMsg);
+  if (leavesCopies()) useRawWait();
   let refused: { error: unknown } | null | undefined;
   const sealOnce = (): { error: unknown } | null => {
     if (refused === undefined) {

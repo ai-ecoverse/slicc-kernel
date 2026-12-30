@@ -388,8 +388,30 @@ export class VfsNode {
   }
 
   async keep(): Promise<void> {
-    const ranged = await this.prepare(false);
-    if (ranged) await this.followed(() => ranged.pin(), false);
+    await this.onRanged((ranged) => this.followed(() => ranged.pin(), false), false);
+  }
+
+  private async onRanged(
+    op: (ranged: AsyncRangedFile) => Promise<void>,
+    onFd?: boolean
+  ): Promise<boolean> {
+    for (let looks = 1; ; looks++) {
+      const ranged = await this.prepare(onFd);
+      if (!ranged) return false;
+      if (looks > LOOKS) ranged.stamp = undefined;
+      try {
+        await op(ranged);
+        return true;
+      } catch (err) {
+        if (!isStale(err) || ranged.stamp === undefined || this.revoked) throw err;
+        this.lookAgain(ranged);
+      }
+    }
+  }
+
+  private lookAgain(ranged: AsyncRangedFile): void {
+    if (this.dirty || this.orphaned) ranged.stamp = undefined;
+    else if (this.ranged === ranged) this.ranged = undefined;
   }
 
   readonly moving = new Set<Promise<void>>();
@@ -651,10 +673,9 @@ export class VfsNode {
       this.landed(at, bytes);
       return bytes.length;
     }
-    const ranged = await this.prepare();
-    if (ranged || this.detached) {
-      if (ranged) await this.followed(() => ranged.write(at, bytes));
-      else this.detached!.write(at, bytes);
+    const put = await this.onRanged((ranged) => this.followed(() => ranged.write(at, bytes)));
+    if (put || this.detached) {
+      if (!put) this.detached!.write(at, bytes);
       this.markDirty();
       return bytes.length;
     }
@@ -798,6 +819,7 @@ export class VfsNodes implements UnlinkHolder {
 
   saving: ((path: string) => Promise<void> | undefined) | undefined;
   syncing: ((path: string) => Promise<void> | undefined) | undefined;
+  refused: ((path: string) => void) | undefined;
 
   writing: ((node: VfsNode, on: boolean) => void) | undefined;
 
@@ -1708,7 +1730,13 @@ function description(
     return gate === undefined ? run() : gate.then(run);
   };
   const serial = <T>(op: () => Promise<T>) => held(() => bare(op));
+  const changing = <T>(op: () => Promise<T>) =>
+    serial(op).catch((err: unknown) => {
+      nodes?.refused?.(node.path);
+      throw err;
+    });
 
+  const appends = () => writable && ((open.statusFlags ?? 0) & O_APPEND) !== 0;
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
     metadataRef() {
@@ -1756,14 +1784,14 @@ function description(
       : undefined,
     write: writable
       ? (bytes) =>
-          serial(async () => {
-            if ((open.statusFlags ?? 0) & O_APPEND) offset = await node.append(bytes);
+          changing(async () => {
+            if (appends()) offset = await node.append(bytes);
             else offset += await node.pwrite(bytes, offset);
             return bytes.length;
           })
       : undefined,
     seek: (to, whence) =>
-      serial(async () => {
+      (whence === SEEK_END && appends() ? changing : serial)(async () => {
         let base = 0;
         if (whence === SEEK_CUR) base = offset;
         else if (whence === SEEK_END) base = await node.size();
@@ -1778,12 +1806,12 @@ function description(
         return read(max, at);
       }),
     pwrite: (bytes, at) =>
-      serial(() => {
+      changing(() => {
         if (!writable) throw new KernelError('EBADF');
         return node.pwrite(bytes, at);
       }),
     resize: (size, grow) =>
-      serial(() => {
+      changing(() => {
         if (!writable) throw new KernelError('EBADF');
         return node.truncate(size, false, grow);
       }),

@@ -5644,17 +5644,26 @@ export class Launcher {
     const { target, source } = spec;
     const ask = (handle?: MediumHandle) =>
       this.onMountPending?.({ target, source, ...(handle ? { handle } : {}) });
-    const { port1, port2 } = this.ports();
+    const changed = () => slot.served.invalidate(true);
     const medium = removableMedium(
       (handle) => {
         if (this.removable.get(target)?.medium !== medium) return;
         this.mounts.replaceMedium(target, false);
-        served.invalidate(true);
+        changed();
         ask(handle);
       },
-      { renames: this.media.renames, changed: () => served.invalidate(true) }
+      { renames: this.media.renames, changed }
     );
-    const served = serveFilesystem(port2, medium.handlers, fsaCapabilities());
+    let close = () => {};
+    const serve = () => {
+      const { port1, port2 } = this.ports();
+      close = () => {
+        port1.close();
+        port2.close();
+      };
+      return { port: port1, served: serveFilesystem(port2, medium.handlers, fsaCapabilities()) };
+    };
+    const { port, served } = serve();
     const id = source.slice('fsa:'.length);
     const slot: Removable = { id, medium, served };
     this.removable.set(target, slot);
@@ -5663,13 +5672,30 @@ export class Launcher {
     if (stored && (await granted(stored))) medium.insert(stored);
     else ask(stored);
     return {
-      port: port1,
+      port,
       present: () => medium.present(),
       leftRenames: () => medium.leftRenames(),
+      again: async () => {
+        await slot.served.ended();
+        const { handle } = slot;
+        const refused = handle && medium.present() && !(await granted(handle));
+        if (this.removable.get(target) !== slot) return undefined;
+        close();
+        const next = serve();
+        slot.served = next.served;
+        const empty = refused && slot.handle === handle;
+        if (empty) medium.eject();
+        return {
+          port: next.port,
+          back(kept) {
+            medium.keepOnly(kept);
+            if (empty) ask(handle);
+          },
+        };
+      },
       dispose: () => {
         if (this.removable.get(target) === slot) this.removable.delete(target);
-        port1.close();
-        port2.close();
+        close();
       },
     };
   }
@@ -6488,6 +6514,7 @@ export class Launcher {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
     nodes.saving = (path) => this.saved(path);
     nodes.syncing = (path) => this.synced(path);
+    nodes.refused = (path) => this.mounts.refused(path);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.writing = (node, on) => this.nodeWriting(node, on);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);

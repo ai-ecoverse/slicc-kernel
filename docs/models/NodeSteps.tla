@@ -23,7 +23,7 @@
                 object ends where the file ends (Pages.ended), as in ChangeRing. Here the other
                 tab only writes, so the file never gets shorter. If the file isn't the one the
                 object was made for, a step with nothing unsaved makes a new object and asks again,
-                as after Reread (readRanged, #3133: ReplacedRead).
+                as after Reread (readRanged, and onRanged for a write, #3133, #3160: ReplacedRead).
    Renew        a write that grows the file saves what the node holds back before it asks whether
                 the root has room for more (VfsNode.through, flush). Renewed: they are in the
                 file and the write goes on with the object it chose. RenewFail: the node is dirty
@@ -55,7 +55,7 @@
      src/kernel/vfs-file.ts VfsNode.reopened f8ecc573
      src/kernel/vfs-file.ts VfsNode.prepare 053c16f9
      src/kernel/vfs-file.ts VfsNode.pread 6759275a
-     src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
+     src/kernel/vfs-file.ts VfsNode.pwrite 4c21d595
      src/kernel/vfs-file.ts VfsNode.through c17e7727
      src/kernel/vfs-file.ts VfsNode.markDirty 29c7ffd9
      src/kernel/vfs-file.ts VfsNode.flush 0d852cdc

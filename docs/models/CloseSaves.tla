@@ -32,10 +32,10 @@
    sessions, where each write waits for its own release.
 
    Code (compared with this model; `npm run models -- --stamp CloseSaves` after comparing again):
-     src/mount/mount-fs.ts MountTable.session 00a4c417
-     src/mount/mount-fs.ts MountTable.commit 0a0396e1
+     src/mount/mount-fs.ts MountTable.session d5139ee2
+     src/mount/mount-fs.ts MountTable.commit c0624c44
      src/mount/mount-fs.ts MountTable.saved 9e76b70f
-     src/mount/mount-fs.ts MountTable.during e53f0151
+     src/mount/mount-fs.ts MountTable.during 1157f8b1
      src/mount/mount-fs.ts HeldPaths.holdOpen ad3c9ae6
      src/mount/mount-fs.ts HeldSet.ended fdafde20
      src/mount/mount-fs.ts HeldSet.execed 54fb6b91

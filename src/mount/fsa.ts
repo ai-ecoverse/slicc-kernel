@@ -247,7 +247,10 @@ function held(
   };
 }
 
-export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handlers {
+export function kernelFsHandlers(
+  fs: SessionFs,
+  renames?: PickedRenames
+): Handlers & Pick<Medium, 'keepOnly'> {
   const handles = new Map<number, Opened>();
   const keys = new WeakMap<object, string>();
   const parents = new Map<string, { path: string; ref: object }>();
@@ -395,7 +398,16 @@ export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handle
       }
     },
   };
-  return held(handlers, (fh) => handles.get(fh)?.path, renames);
+  return {
+    ...held(handlers, (fh) => handles.get(fh)?.path, renames),
+    keepOnly(kept) {
+      for (const [fh, { session }] of handles) {
+        if (kept.has(fh)) continue;
+        handles.delete(fh);
+        session?.then((it) => it.abort()).catch(quiet);
+      }
+    },
+  };
 }
 
 export interface Medium {
@@ -403,6 +415,7 @@ export interface Medium {
   present(): boolean;
   insert(handle: MediumHandle): void;
   eject(): void;
+  keepOnly(handles: ReadonlySet<number>): void;
   leftRenames(): readonly LeftRename[];
 }
 
@@ -425,6 +438,7 @@ export function removableMedium(
   { renames: store, locks, changed }: MediumOptions = {}
 ): Medium {
   let current: PickedRenames | undefined;
+  let drive: Pick<Medium, 'keepOnly'> | undefined;
   const slot = mediumSlot<MediumHandle>(
     async (err, handle) => denied(err) && !(await granted(handle)),
     onLost
@@ -440,9 +454,12 @@ export function removableMedium(
         onDisk: true,
         recordCopy: renames.recordCopy,
       });
-      slot.insert(handle, kernelFsHandlers(fs, renames));
+      const handlers = kernelFsHandlers(fs, renames);
+      drive = handlers;
+      slot.insert(handle, handlers);
     },
     leftRenames: () => current?.left ?? [],
     eject: slot.eject,
+    keepOnly: (handles) => drive?.keepOnly(handles),
   };
 }
