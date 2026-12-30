@@ -941,6 +941,7 @@ function restoreSignals(signals: WasiSignals, state: WasiSignalState | undefined
 function sharedMemory(init: WasmProcessInitMsg, port: SabPostLike): WebAssembly.Memory | undefined {
   const { fork } = init;
   const memory = createImportedMemory(init.program.memory, fork?.wasi ? fork.memory : undefined);
+  if (memory && fork) fork.memory = new Uint8Array(0);
   if (memory) port.postMessage({ type: WASM_PROCESS_READY });
   return memory;
 }

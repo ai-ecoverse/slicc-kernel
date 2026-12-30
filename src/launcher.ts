@@ -786,6 +786,7 @@ interface StartRequest {
   trusted?: boolean;
   pinned?: SudoFiles | undefined;
   quietOom?: boolean | undefined;
+  regain?: (memory: Uint8Array) => void;
   program: Program;
   argv0: string;
   exe?: string;
@@ -4286,6 +4287,12 @@ export class Launcher {
     }
   }
 
+  private refusedMemory({ regain, program, quietOom }: StartRequest, unused?: Uint8Array): boolean {
+    if (unused) regain?.(unused);
+    if (!reserves(program)) this.memories.learn();
+    return quietOom === true;
+  }
+
   private async roomFor(ppid: number | undefined, since: number): Promise<void> {
     if (await this.bigMemories.freed(this.jobs.above(ppid), since)) return;
     this.messages.told(
@@ -4411,10 +4418,7 @@ export class Launcher {
       createWorker: this.createWorker,
       admission: this.memories,
       onError: req.report,
-      onOom: () => {
-        if (!reserves(req.program)) this.memories.learn();
-        return req.quietOom === true;
-      },
+      onOom: (unused) => this.refusedMemory(req, unused),
       spawner: this.spawner(pid, req.report, context),
       forker: this.forker(pid, req, context),
       kill: (target, sig, info) => this.kill(target, sig, handle.cred(), pid, info),
@@ -5324,7 +5328,10 @@ export class Launcher {
           cwdSlot: slot,
           fds,
           ppid,
-          fork: forkInCwd(quietOom ? { ...state, memory: state.memory.slice() } : state, cwd),
+          fork: forkInCwd(state, cwd),
+          regain: (memory) => {
+            state.memory = memory;
+          },
           ignored: this.ignoredBy(ppid, true),
           dispositions: this.processes.get(ppid)?.dispositions?.(),
           blocked: this.blockedBy(ppid),

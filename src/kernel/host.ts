@@ -189,7 +189,7 @@ export interface SpawnWasmOptions {
   confined?: Confined | undefined;
   createWorker: () => WasmWorkerLike;
   onError?: (message: string) => void;
-  onOom?: () => boolean;
+  onOom?: (unused?: Uint8Array) => boolean;
   spawner?: ChildSpawner;
   forker?: ChildForker;
   fork?: ForkState;
@@ -318,6 +318,7 @@ interface WorkerSays {
   type?: string;
   code?: unknown;
   message?: unknown;
+  unused?: Uint8Array;
   thread?: WasmThread;
   id?: unknown;
   how?: unknown;
@@ -1044,7 +1045,7 @@ function readiness(abi: string | undefined): PromiseWithResolvers<boolean> {
 
 function outOfMemory(opts: SpawnWasmOptions, data: WorkerSays | undefined): boolean {
   if (data?.type !== WASM_PROCESS_ERROR || !WASM_OOM.test(String(data.message))) return false;
-  if (!opts.onOom?.()) {
+  if (!opts.onOom?.(data.unused)) {
     opts.onError?.(
       `${opts.argv0}: cannot allocate memory for a new process (too many processes at once)`
     );
