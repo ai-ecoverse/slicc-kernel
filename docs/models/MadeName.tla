@@ -59,9 +59,9 @@
      src/fs/opfs.ts OpfsFs.cleared a43a4b40
      src/fs/opfs.ts OpfsFs.childIdentity b360b55c
      src/fs/opfs.ts OpfsFs.stillClaimed 745f5507
-     src/fs/opfs.ts OpfsFs.creating ce116925
-     src/fs/opfs.ts OpfsFs.createDirectory 57d6587c
-     src/fs/opfs.ts OpfsFs.createExclusive 19b67ce0
+     src/fs/opfs.ts OpfsFs.creating 2d76becd
+     src/fs/opfs.ts OpfsFs.createDirectory 9edaf6ef
+     src/fs/opfs.ts OpfsFs.createExclusive 0a54ae41
      src/fs/opfs.ts OpfsFs.mkdir b8625034
      src/fs/opfs.ts OpfsFs.makeFolder a380a88d
      src/fs/opfs.ts OpfsFs.isFolder 752bea98

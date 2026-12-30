@@ -45,9 +45,9 @@
 
    Code (compared with this model; `npm run models -- --stamp NewRecord` after comparing again):
      src/fs/opfs.ts OpfsFs.recorded f89df64b
-     src/fs/opfs.ts OpfsFs.unmake f68f80a3
+     src/fs/opfs.ts OpfsFs.unmake 27e411be
      src/fs/opfs.ts OpfsFs.recordedMeanwhile d01fe1e6
-     src/fs/opfs.ts OpfsFs.unmade eddb189c
+     src/fs/opfs.ts OpfsFs.unmade 32b14eee
      src/fs/opfs.ts OpfsFs.recordFirst 9edcee8e
      src/fs/opfs.ts OpfsFs.unstored 664a9b55
      src/fs/opfs.ts OpfsFs.storeOrDrop e62b9fda

@@ -39,7 +39,7 @@ const JS = `export default async function main(ctx) {
     if (how === 'chmod') await fs.chmod(name, 0o600);
     else if (how === 'hold') {
       const file = await ctx.open(name, { write: true });
-      await ctx.write(1, 'open');
+      await ctx.fs.writeFile('/tmp/opened', '');
       while (!(await ctx.fs.exists('/tmp/go'))) await new Promise((go) => setTimeout(go, 5));
       await file.write(0, new TextEncoder().encode(text));
       await file.close();
@@ -192,9 +192,8 @@ async function prepared(
   for (const name of ['alice', 'bob']) await kernel.users.add({ name });
   const as = (user, script, cwd = '/srv', on = kernel) =>
     on.run(['bash', '-c', script], { user, cwd, env: { SOCKET } });
-  assert.deepEqual(await as('root', 'mkdir -m 755 /srv && mkdir -m 1777 /srv/shared', '/'), OK);
-  assert.deepEqual(await as('root', 'mkdir -m 777 /srv/own && chown alice /srv/own'), OK);
-  const key = 'umask 077; echo mine > shared/key; echo mine > own/key';
+  assert.deepEqual(await as('root', 'mkdir -m 777 /srv && mkdir -m 1777 /srv/shared', '/'), OK);
+  const key = 'mkdir -m 777 own; umask 077; echo mine > shared/key; echo mine > own/key';
   assert.deepEqual(await as('alice', key), OK);
   assert.equal((await as('alice', 'python3 -c 1 || true')).status, 0);
   const until = async (done) => {
@@ -206,6 +205,8 @@ async function prepared(
   return { kernel, meta, as, until };
 }
 
+const KILL =
+  'for p in /proc/[0-9]*; do [[ $(tr "\\0" " " < $p/cmdline) != python3* ]] || kill -9 ${p#/proc/}; done';
 const LOOK = "stat -c '%A %U' new";
 const names = async (as, cwd) => (await as('root', 'ls -A', cwd)).stdout;
 
@@ -284,10 +285,7 @@ for (const [root, boot] of Object.entries(ROOTS))
         const killed = python(kernel, ['waits']);
         await until(async () => (await names(as, '/srv/own')) === 'key\nnew\n');
         await sleep(100);
-        assert.equal(
-          (await as('root', 'kill -9 $(pgrep python3 || ps -C python3 -o pid=)')).status,
-          0
-        );
+        assert.deepEqual(await as('root', KILL), OK);
         await killed;
         await until(async () => (await names(as, '/srv/own')) === 'key\n');
       }
@@ -376,10 +374,7 @@ const MEANWHILE = {
   'has it open': {
     act: (other) =>
       other.run(['jsmk', 'hold', 'new', 'theirs'], { user: 'alice', cwd: '/srv/own' }),
-    until: async (as, other) =>
-      (await as('root', 'cat /proc/[0-9]*/cmdline | tr "\\0" " "', '/', other)).stdout.includes(
-        'hold new'
-      ),
+    until: async (as, other) => (await as('root', 'ls /tmp', '/', other)).stdout.includes('opened'),
     left: '-rw-r--r-- alice\ntheirs',
   },
   'has written into it': {
@@ -408,13 +403,13 @@ for (const [what, { act, waits, until: ready, left }] of Object.entries(MEANWHIL
     `a new file that there is no room to record stays where another tab ${what} in that moment`,
     timed(),
     async (t) => {
-      const { meta, as, other } = await twoTabs(t);
+      const { meta, as, other, until } = await twoTabs(t);
       let acting;
       meta.meanwhile = async (path) => {
         if (acting || path !== '/srv/own/new') return;
         acting = act(other);
         if (waits) await acting;
-        else if (ready) while (!(await ready(as, other))) await sleep(5);
+        else if (ready) await until(() => ready(as, other));
         await sleep(100);
       };
       meta.full = true;

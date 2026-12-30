@@ -50,9 +50,9 @@
      src/kernel/process.ts WasmProcess.openOrCreate 25fc1772
      src/kernel/vfs-file.ts VfsNodes.createNew 0dc279c3
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
-     src/fs/opfs.ts OpfsFs.createExclusive 19b67ce0
+     src/fs/opfs.ts OpfsFs.createExclusive 0a54ae41
      src/fs/opfs.ts OpfsFs.createInParent 965ae89d
-     src/fs/opfs.ts OpfsFs.creating ce116925
+     src/fs/opfs.ts OpfsFs.creating 2d76becd
      src/fs/opfs.ts OpfsFs.writeFile e96f25b5
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309

@@ -290,6 +290,7 @@ interface GivenRights {
   hold?: () => Promise<void>;
   again?: () => Promise<unknown>;
 }
+type Discard = () => Promise<boolean>;
 interface PrivateSwap {
   from: string;
   to: string;
@@ -3623,12 +3624,13 @@ export class OpfsFs implements KernelFs {
     path: string,
     handle: Handle,
     owner: NewOwner | undefined,
-    before: MetaEntry | undefined
+    before: MetaEntry | undefined,
+    discard?: Discard
   ): Promise<void> {
     try {
       const rows = await this.recoveryRead([path]).catch(nothing);
       const row = rows?.[0];
-      if (this.recordedMeanwhile(row, before) || (await this.unmade(path, handle))) return;
+      if (this.recordedMeanwhile(row, before) || (await this.unmade(path, handle, discard))) return;
       const fields = await this.newFields(path, owner, handle.kind === 'directory').catch(nothing);
       this.kept.keep(path, rightsOf(fields ?? owner), row, true);
     } finally {
@@ -3641,17 +3643,33 @@ export class OpfsFs implements KernelFs {
     return (hasRights(row) || landed(row)) && !sameFile(before, row);
   }
 
-  private async unmade(path: string, handle: Handle): Promise<boolean> {
+  private async unmade(path: string, handle: Handle, discard?: Discard): Promise<boolean> {
     const open =
       this.heldUnder(parentOf(path)).includes(path) || this.remote?.heldWithin(path).length;
     try {
+      if (!open && discard && !(await discard())) return true;
       if (handle.kind === 'file' && (await this.io(handle.getFile())).size > 0) return true;
-      if (open) return false;
+      if (open || discard) return false;
       await this.removePhysical(path, false, handle);
       return true;
     } catch (err) {
       return missing(err);
     }
+  }
+
+  private discarding(
+    dir: FileSystemDirectoryHandle,
+    name: string,
+    claim: Handle
+  ): Discard | undefined {
+    const parent = dir as FileSystemDirectoryHandle & {
+      discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
+    };
+    if (!parent.discardEmptyClaim) return undefined;
+    return async () => {
+      await parent.discardEmptyClaim?.(name, claim).catch(nothing);
+      return this.stillClaimed(dir, name, claim).catch(() => false);
+    };
   }
 
   unstored(path: string): (() => Promise<void>) | undefined {
@@ -3907,12 +3925,14 @@ export class OpfsFs implements KernelFs {
     kind: Handle['kind'],
     exclusive: boolean | 'unclaimed',
     checked: boolean,
+    owner: NewOwner | undefined,
     commit: (at: string, handle: Handle, ino?: number) => Promise<() => void>
   ): Promise<void> {
     await this.mayMake(path, kind === 'file' ? 'ENOENT' : undefined);
     const claimed =
       exclusive === true ? await this.claimNew(dir, name, kind, path, checked) : undefined;
     let at = path;
+    let made: Handle | undefined;
     let publish: () => void;
     try {
       if (claimed) at = await this.claimedLocation(dir, name, claimed, path);
@@ -3926,17 +3946,14 @@ export class OpfsFs implements KernelFs {
             ? dir.getFileHandle(name, { create: true })
             : dir.getDirectoryHandle(name, { create: true })
         ));
+      made = handle;
       publish = await commit(at, handle, ino);
     } catch (error) {
-      if (claimed) {
-        const parent = dir as FileSystemDirectoryHandle & {
-          discardEmptyClaim?(name: string, claim: Handle): Promise<void>;
-        };
-        try {
-          await parent.discardEmptyClaim?.(name, claimed);
-        } catch {}
-        this.forget(at);
-      }
+      const discard = claimed && this.discarding(dir, name, claimed);
+      if (made && UNSTORED.has((error as { code?: unknown }).code))
+        await this.unmake(at, made, owner, undefined, discard);
+      else await discard?.();
+      if (claimed) this.forget(at);
       const other = (error as { name?: unknown } | null)?.name === 'TypeMismatchError';
       throw other && exclusive ? this.taken(at, path) : error;
     }
@@ -3958,6 +3975,7 @@ export class OpfsFs implements KernelFs {
       'directory',
       exclusive,
       checked,
+      owner,
       async (path, handle, ino) => {
         if (!exclusive) this.remember(path, handle, true);
         const stamp = directoryStamp();
@@ -3965,31 +3983,27 @@ export class OpfsFs implements KernelFs {
         if (ino !== undefined && fields) {
           owner?.numbered?.(ino);
           const parent = parentOf(path);
-          await this.recorded(path, handle, owner, () =>
-            this.stampMade(path, async (leave) => {
-              let left = false;
-              await this.batched([
-                { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
-                {
-                  path,
-                  change: (entry) => {
-                    left = leave?.(entry) === true;
-                    return entry?.ino === ino && !left
-                      ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
-                      : entry;
-                  },
+          await this.stampMade(path, async (leave) => {
+            let left = false;
+            await this.batched([
+              { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
+              {
+                path,
+                change: (entry) => {
+                  left = leave?.(entry) === true;
+                  return entry?.ino === ino && !left
+                    ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
+                    : entry;
                 },
-              ]);
-              return !left;
-            })
-          );
+              },
+            ]);
+            return !left;
+          });
           return () => this.notifyDirectories([parent, path]);
         }
         if (fields)
-          await this.recorded(path, handle, owner, () =>
-            this.stampMade(path, (leave) =>
-              this.stampRow(path, fields, numbering(owner, newRecord), leave)
-            )
+          await this.stampMade(path, (leave) =>
+            this.stampRow(path, fields, numbering(owner, newRecord), leave)
           );
         return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
@@ -4109,15 +4123,24 @@ export class OpfsFs implements KernelFs {
 
   createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
     return this.createInParent(path, into?.parent, (dir, name, physical, checked) =>
-      this.creating(dir, name, physical, 'file', true, checked, async (made, handle, ino) => {
-        const stamp = directoryStamp();
-        const own = { ...stamp, file: true as const, ino };
-        void this.remember(made, handle, true);
-        await this.recorded(made, handle, owner, () =>
-          this.stampMade(made, (leave) => this.stampNew(made, owner, false, newRecord, leave))
-        );
-        return () => this.touchCreated(stamp, made, own);
-      })
+      this.creating(
+        dir,
+        name,
+        physical,
+        'file',
+        true,
+        checked,
+        owner,
+        async (made, handle, ino) => {
+          const stamp = directoryStamp();
+          const own = { ...stamp, file: true as const, ino };
+          void this.remember(made, handle, true);
+          await this.stampMade(made, (leave) =>
+            this.stampNew(made, owner, false, newRecord, leave)
+          );
+          return () => this.touchCreated(stamp, made, own);
+        }
+      )
     );
   }
 
