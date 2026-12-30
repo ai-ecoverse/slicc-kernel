@@ -1,7 +1,8 @@
 import { WakingLimits } from '../waking-limit.ts';
-import { checkLanding, fileAt, type Spot } from './landing.ts';
+import { checkLanding, type FileStamp, fileAt, type Spot } from './landing.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
+import { UNLINKED_DIR } from './unlinked.ts';
 
 export const BACK_MS = 10_000;
 const TRY_MS = 50;
@@ -16,16 +17,11 @@ type SyncFile = FileSystemFileHandle & {
   createSyncAccessHandle(options?: object): Promise<object>;
 };
 
-interface Stamp {
-  size: number;
-  lastModified: number;
-}
-
 interface Moved {
   kind: Native['kind'];
   from: string;
   to: string;
-  stamp: Stamp | undefined;
+  stamp: FileStamp | undefined;
 }
 
 export interface Link {
@@ -57,9 +53,10 @@ const coded = (err: unknown) => typeof (err as { code?: unknown } | null)?.code 
 const cutOff = (name: string) => new DOMException('the storage was cut off', name);
 const unclear = (path: string) =>
   fsError('EIO', `${path}: the browser's storage was cut off, and another tab was at work there`);
+const uniquelyNamed = (path: string) => path.startsWith(`/${UNLINKED_DIR}/`);
 const partsOf = (path: string) => path.split('/').filter(Boolean);
 
-const same = (a: Stamp, b: Stamp) => a.size === b.size && a.lastModified === b.lastModified;
+const same = (a: FileStamp, b: FileStamp) => a.size === b.size && a.lastModified === b.lastModified;
 
 function there<T>(lookup: Promise<T>): Promise<T | undefined> {
   return lookup.catch((err: unknown) => {
@@ -260,14 +257,14 @@ export class LastingStorage {
     return this.link === link && (await this.answers(link));
   }
 
-  async file(link: Link, handle: FileSystemFileHandle): Promise<[File, Stamp]> {
+  async file(link: Link, handle: FileSystemFileHandle): Promise<[File, FileStamp]> {
     const file = await handle.getFile();
     const { size, lastModified } = file;
     if (size === 0 && !(await this.still(link))) throw cutOff('UnknownError');
     return [file, { size, lastModified }];
   }
 
-  private async stampOf(link: Link, found: Native | undefined): Promise<Stamp | undefined> {
+  private async stampOf(link: Link, found: Native | undefined): Promise<FileStamp | undefined> {
     return found?.kind === 'file' ? (await this.file(link, found))[1] : undefined;
   }
 
@@ -324,9 +321,11 @@ export class LastingStorage {
   async unmoved(link: Link, moved: Moved, sent: number): Promise<boolean> {
     const { kind, from, to, stamp } = moved;
     const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
+    if (uniquelyNamed(to)) return !target;
     if (!source && target) return false;
-    if (!source && kind === 'file' && stamp)
+    if (!source && kind === 'file')
       await checkLanding(await spotAt(link.root, from), await spotAt(link.root, to), stamp);
+    if (uniquelyNamed(from)) return source !== undefined;
     if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
     const [mine, theirs] = [await this.stampOf(link, source), await this.stampOf(link, target)];
     if (mine && (mine.lastModified < sent || (stamp && same(mine, stamp)))) return true;
@@ -380,7 +379,6 @@ abstract class Lasting<T extends Native> {
   readonly lasting: LastingStorage;
   protected native: { link: Link; handle: T } | undefined;
   at: string;
-  stamp: Stamp | undefined;
 
   constructor(storage: LastingStorage, at: string, name: string, link?: Link, handle?: T) {
     this.lasting = storage;
@@ -404,21 +402,26 @@ abstract class Lasting<T extends Native> {
   }
 
   async move(dir: LastingDirectory, name: string): Promise<void> {
-    const { lasting, at, kind, stamp } = this;
+    const { lasting, at, kind } = this;
     const to = `${dir.at}/${name}`;
+    const stamp = uniquelyNamed(at) || uniquelyNamed(to) ? undefined : await this.stamped();
     const moved = { kind, from: at, to, stamp };
     await lasting.change(
       async (link) => {
         const [mine, into] = [await this.on(link), await dir.on(link)];
         await (mine as Native as Movable).move(into, name);
-        return this.landed(link, { dir: into, name });
+        return this.landed(link, { dir: into, name }, stamp);
       },
       (link, sent) => lasting.unmoved(link, moved, sent)
     );
     this.at = to;
   }
 
-  protected async landed(_link: Link, _to: Spot): Promise<unknown> {
+  protected async stamped(): Promise<FileStamp | undefined> {
+    return undefined;
+  }
+
+  protected async landed(_link: Link, _to: Spot, _stamp?: FileStamp): Promise<unknown> {
     return undefined;
   }
 }
@@ -428,10 +431,16 @@ export class LastingFile extends Lasting<FileSystemFileHandle> {
     return 'file';
   }
 
-  protected override async landed(link: Link, to: Spot): Promise<unknown> {
+  protected override stamped(): Promise<FileStamp> {
+    return this.lasting.step(
+      async (link) => (await this.lasting.file(link, await this.on(link)))[1]
+    );
+  }
+
+  protected override async landed(link: Link, to: Spot, stamp?: FileStamp): Promise<unknown> {
     if ((await fileAt(to)) === 'folder') {
       this.native = undefined;
-      await checkLanding(await spotAt(link.root, this.at), to);
+      await checkLanding(await spotAt(link.root, this.at), to, stamp);
     }
     return PROVED;
   }
@@ -439,9 +448,7 @@ export class LastingFile extends Lasting<FileSystemFileHandle> {
   getFile(): Promise<File> {
     return this.lasting.step(async (link) => {
       const [file, stamp] = await this.lasting.file(link, await this.on(link));
-      const bytes = new LastingBytes(this.lasting, this, link, file, stamp);
-      this.stamp = bytes.whole;
-      return bytes as unknown as File;
+      return new LastingBytes(this.lasting, this, link, file, stamp) as unknown as File;
     });
   }
 
@@ -465,7 +472,7 @@ class LastingBytes {
   file: File | Blob;
   private readonly storage: LastingStorage;
   private readonly of: LastingFile;
-  readonly whole: Stamp;
+  readonly whole: FileStamp;
   private readonly from: number;
   private link: Link;
 
@@ -474,7 +481,7 @@ class LastingBytes {
     of: LastingFile,
     link: Link,
     file: File | Blob,
-    whole: Stamp,
+    whole: FileStamp,
     [from, to] = [0, whole.size]
   ) {
     this.storage = storage;

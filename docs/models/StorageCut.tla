@@ -50,7 +50,7 @@
      src/fs/lasting.ts LastingStorage.lost 576e482e
      src/fs/lasting.ts LastingStorage.reopen e9c885b8
      src/fs/lasting.ts LastingStorage.live 50720c9d
-     src/fs/lasting.ts LastingStorage.unmoved 59edc224
+     src/fs/lasting.ts LastingStorage.unmoved c59bed92
      src/fs/lasting.ts LastingStorage.unremoved 0fb590d4
      src/fs/lasting-meta.ts LastingDb.mark bef041c0
      src/fs/lasting-meta.ts LastingDb.committed f37167bf

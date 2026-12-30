@@ -252,6 +252,27 @@ for (const [what, call, step, act, check, code] of PEER)
     for (const each of [tab, peer.tab]) each.end();
   });
 
+test('with a second tab, a save whose own file is as new as its move is done once, also if the storage breaks at the move', {
+  timeout: 60_000,
+}, async (t) => {
+  for (const what of ['replaces the content', 'writes a new large file']) {
+    const at = await stepNamed(CALLS[what], 'move');
+    const plain = await once(CALLS[what], []);
+    for (const done of [false, true]) {
+      const { fs, storage, tab, peer, disk, name } = await pair();
+      const now = Date.now();
+      const clock = t.mock.method(Date, 'now', () => now);
+      storage.plan({ at, done });
+      await CALLS[what](fs);
+      clock.mock.restore();
+      assert.equal(storage.state.cuts, 1);
+      await settled();
+      for (const each of [tab, peer.tab]) each.end();
+      assert.deepEqual(await seen(disk, name), plain.after, `${what}, done: ${done}`);
+    }
+  }
+});
+
 test('a file that WebKit moved into a folder goes back to its old name, whenever the storage breaks', {
   timeout: 120_000,
 }, async () => {
