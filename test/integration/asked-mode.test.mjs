@@ -194,28 +194,37 @@ for (const [what, argv] of Object.entries(PRIVATE))
     }
   );
 
-test(
-  'nobody else enters a folder that os.mkdir() makes with mode 700 right before its mode is stored',
-  TIMEOUT,
-  async (t) => {
-    const { cone, guest, meta } = await started(t);
-    const cwd = `${TOP}/right-before`;
-    await cone.run(['mkdir', '-m', '777', cwd], { cwd: '/' });
-    const enter = async () => (await guest.run(['bash', '-c', ENTER], { cwd })).stdout;
-    const said = [];
-    const update = meta.update.bind(meta);
-    meta.update = async (path, change) => {
-      const [row] = await meta.get([path]);
-      const mode = path === `${cwd}/dir` && change(row)?.mode;
-      if (mode === 0o700 && row?.mode !== mode) said.push(await enter());
-      return update(path, change);
-    };
-    const made = await cone.run(PRIVATE['os.mkdir() with mode 700'], { cwd });
-    assert.deepEqual([made.status, made.stderr, said], [0, '', ['']]);
-    assert.equal((await cone.run(['chmod', '755', 'dir'], { cwd })).status, 0);
-    assert.equal(await enter(), 'entered\n');
-  }
-);
+for (const [what, argv] of Object.entries(PRIVATE))
+  test(
+    `nobody else gets at what ${what} makes right before its mode is stored, also when that is the first thing its program makes`,
+    TIMEOUT,
+    async (t) => {
+      const { cone, guest, meta } = await started(t);
+      const [first, later] = ['first', 'later'].map((name) => `${TOP}/${name}`);
+      const folder = what.includes('mkdir');
+      const look = async (cwd) => {
+        const script = folder ? ENTER : 'for f in new tmp*; do : < $f && echo opened; done';
+        return (await guest.run(['bash', '-c', script], { cwd })).stdout;
+      };
+      const said = [];
+      const update = meta.update.bind(meta);
+      meta.update = async (path, change) => {
+        const [row] = await meta.get([path]);
+        const mine = said.length === 0 && path.startsWith(`${later}/`);
+        if (mine && [0o600, 0o700].includes(change(row)?.mode)) said.push(await look(later));
+        return update(path, change);
+      };
+      for (const cwd of [first, later]) {
+        await cone.run(['mkdir', '-m', '777', cwd], { cwd: '/' });
+        const made = await cone.run(argv, { cwd });
+        assert.deepEqual([made.status, made.stderr], [0, '']);
+      }
+      assert.deepEqual(said, ['']);
+      const [name, mode, seen] = folder ? ['dir', '755', 'entered\n'] : ['new', '644', 'opened\n'];
+      assert.equal((await cone.run(['chmod', mode, name], { cwd: later })).status, 0);
+      assert.equal(await look(later), seen);
+    }
+  );
 
 for (const [what, argv] of Object.entries(DEFAULT))
   test(
