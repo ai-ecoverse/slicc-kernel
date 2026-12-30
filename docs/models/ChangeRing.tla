@@ -134,9 +134,9 @@
      src/fs/ranged.ts watchedChange 8de247ff
      src/fs/ranged.ts RangedFile.constructor d7b40f0c
      src/fs/ranged.ts RangedFile.fresh 34a7c0fa
-     src/fs/ranged.ts RangedFile.reread 12a0e5d4
+     src/fs/ranged.ts RangedFile.reread 239d848e
      src/fs/ranged.ts RangedFile.wrote 63996b2c
-     src/fs/ranged.ts RangedFile.fetch 46fc2452
+     src/fs/ranged.ts RangedFile.fetch b6d3020b
      src/fs/ranged.ts RangedFile.read 94560ed6
      src/fs/ranged.ts RangedFile.write aa2514c2
      src/fs/ranged.ts RangedFile.truncate 43040cb7

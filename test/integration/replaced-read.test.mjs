@@ -337,6 +337,21 @@ test('a new file of the same size and the same millisecond: a program that has r
   assert.equal(begun.replaced, 0);
 });
 
+test('a file that is emptied and written again within a millisecond is never ESTALE (#3133)', () => {
+  const view = new ChangeView(new FileChanges().sab);
+  const stat = () => ({ size: 3, stamp: '0:7:3' });
+  for (let empty = 1; empty < 9; empty++) {
+    let left = empty;
+    const pread = (_path, _at, _n, stamp) => {
+      if (stamp !== undefined && left-- > 0)
+        throw Object.assign(new Error('ESTALE'), { code: 'ESTALE' });
+      return encoded('new');
+    };
+    const ranged = new RangedFile({ pread }, '/f', 3, undefined, { view, stat }, '0:7:3');
+    assert.deepEqual(ranged.read(0, 3), encoded('new'));
+  }
+});
+
 test('two descriptors of one file each remember what they have read (#3133)', async (t) => {
   const both = await tabs(t, { way: 'Chrome', packages: ['wasix-python'] });
   await both.kernel.writeFile(PATH, LARGE);

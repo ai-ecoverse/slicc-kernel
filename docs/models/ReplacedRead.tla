@@ -48,8 +48,8 @@
      src/fs/opfs.ts OpfsFs.rewrite 893dcef4
      src/fs/opfs.ts OpfsFs.asOpened 2677f34b
      src/fs/opfs.ts OpfsFs.pread 69a02314
-     src/fs/ranged.ts RangedFile.fetch 46fc2452
-     src/fs/ranged.ts RangedFile.reread 12a0e5d4
+     src/fs/ranged.ts RangedFile.fetch b6d3020b
+     src/fs/ranged.ts RangedFile.reread 239d848e
      src/kernel/vfs-file.ts VfsNode.sees 0484ca9d
      src/kernel/vfs-file.ts VfsNode.joined d36bd721
      src/kernel/vfs-file.ts VfsNode.readRanged e226e96e

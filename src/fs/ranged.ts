@@ -145,19 +145,20 @@ export class RangedFile {
     if (changed) this.reread();
   }
 
-  reread(): void {
+  reread(): boolean {
     const watch = this.watch;
-    if (!watch || this.pinned || this.changed) return;
+    if (!watch || this.pinned || this.changed) return true;
     let st: ReturnType<RangedWatch['stat']>;
     try {
       st = watch.stat(this.path);
     } catch {
-      return;
+      return true;
     }
-    if (watch.ino !== undefined && st.ino !== watch.ino) return;
+    if (watch.ino !== undefined && st.ino !== watch.ino) return false;
     this.version = st.version;
     this.sees(st.stamp);
     this.pages.refresh(st.size);
+    return true;
   }
 
   get changed(): boolean {
@@ -194,9 +195,8 @@ export class RangedFile {
         return;
       } catch (err) {
         if (!isStale(err) || stamp === undefined) throw err;
-        if (looks < LOOKS && !this.pinned && !this.changed) this.reread();
-        else this.stamp = undefined;
-        if (this.stamp === stamp) throw err;
+        if (looks >= LOOKS || this.pinned || this.changed) this.stamp = undefined;
+        else if (!this.reread()) throw err;
       }
     }
   }
