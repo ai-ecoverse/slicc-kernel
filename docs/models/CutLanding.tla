@@ -33,9 +33,9 @@
      src/fs/landing.ts checkLanding 92bc9aed
      src/fs/lasting.ts LastingFile.stamped 9166048b
      src/fs/lasting.ts LastingFile.landed 56eee34d
-     src/fs/lasting.ts Lasting.move 1ae1c2be
+     src/fs/lasting.ts Lasting.move 00fe0940
      src/fs/lasting.ts LastingStorage.change 5820798c
-     src/fs/lasting.ts LastingStorage.unmoved c59bed92
+     src/fs/lasting.ts LastingStorage.unmoved 3331f289
 *)
 EXTENDS Naturals
 

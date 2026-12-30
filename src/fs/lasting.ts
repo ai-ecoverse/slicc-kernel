@@ -9,6 +9,7 @@ const TRY_MS = 50;
 const TRY_MAX_MS = 1000;
 const AGAIN = 2;
 const PROVED = Symbol('proved');
+const FILE_CLOCK_MS = 1000;
 
 export type LastingHandle = LastingFile | LastingDirectory;
 type Native = FileSystemFileHandle | FileSystemDirectoryHandle;
@@ -56,7 +57,8 @@ const unclear = (path: string) =>
 const uniquelyNamed = (path: string) => path.startsWith(`/${UNLINKED_DIR}/`);
 const partsOf = (path: string) => path.split('/').filter(Boolean);
 
-const same = (a: FileStamp, b: FileStamp) => a.size === b.size && a.lastModified === b.lastModified;
+const same = (a: FileStamp | undefined, b: FileStamp | undefined) =>
+  a?.size === b?.size && a?.lastModified === b?.lastModified;
 
 function there<T>(lookup: Promise<T>): Promise<T | undefined> {
   return lookup.catch((err: unknown) => {
@@ -318,7 +320,7 @@ export class LastingStorage {
     return this.options.alone?.() ?? Promise.resolve(false);
   }
 
-  async unmoved(link: Link, moved: Moved, sent: number): Promise<boolean> {
+  async unmoved(link: Link, moved: Moved): Promise<boolean> {
     const { kind, from, to, stamp } = moved;
     const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
     if (uniquelyNamed(to)) return !target;
@@ -328,9 +330,8 @@ export class LastingStorage {
     if (uniquelyNamed(from)) return source !== undefined;
     if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
     const [mine, theirs] = [await this.stampOf(link, source), await this.stampOf(link, target)];
-    if (mine && (mine.lastModified < sent || (stamp && same(mine, stamp)))) return true;
-    if (theirs && stamp && same(theirs, stamp)) return false;
-    throw unclear(from);
+    if (same(mine, stamp) === same(theirs, stamp)) throw unclear(from);
+    return same(mine, stamp);
   }
 
   async unremoved(link: Link, path: string, whole: boolean, sent: number): Promise<boolean> {
@@ -338,8 +339,9 @@ export class LastingStorage {
     if (!found) return false;
     if ((found.kind === 'directory' && !whole) || (await this.alone())) return true;
     const now = await this.stampOf(link, found);
-    if (!now || now.lastModified === sent) throw unclear(path);
-    return now.lastModified < sent;
+    const second = sent - (sent % FILE_CLOCK_MS);
+    if (!now || now.lastModified === second) throw unclear(path);
+    return now.lastModified < second;
   }
 
   async stream(
@@ -412,7 +414,7 @@ abstract class Lasting<T extends Native> {
         await (mine as Native as Movable).move(into, name);
         return this.landed(link, { dir: into, name }, stamp);
       },
-      (link, sent) => lasting.unmoved(link, moved, sent)
+      (link) => lasting.unmoved(link, moved)
     );
     this.at = to;
   }

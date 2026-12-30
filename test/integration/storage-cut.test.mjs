@@ -6,6 +6,7 @@ import { openMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { IN_PLACE_BYTES } from '../../src/fs/write-aside.ts';
 import { cutStorage } from './cut-storage.mjs';
+import { sharedLocks } from './rename-keeps-rights.mjs';
 import { webkitDisk } from './webkit-opfs.mjs';
 
 const HIDDEN = '/.slicc-unlinked';
@@ -60,7 +61,7 @@ async function seen(disk, name) {
 const OWNER = { uid: 1000, gid: 1000, mode: 0o640 };
 
 async function prepared() {
-  const disk = webkitDisk();
+  const disk = webkitDisk(sharedLocks(), { seconds: true });
   disk.idb = new (await import('fake-indexeddb')).IDBFactory();
   const name = `cut-${crypto.randomUUID()}`;
   const tab = await tabOn(disk, name);
@@ -74,6 +75,7 @@ async function prepared() {
   await fs.writeFile('/tree/g', OLD, OWNER);
   await fs.mkdir('/empty');
   await new Promise((resolve) => setTimeout(resolve, 30));
+  disk.age(5000);
   return { ...tab, disk, name };
 }
 
@@ -173,16 +175,51 @@ const stepNamed = async (call, wanted, count = 1) => {
 
 const content = (disk, path) => disk.text(path);
 
+async function put({ tab }, path, data) {
+  const [dir, name] = path.slice(1).split('/');
+  const folder = await tab.root.getDirectoryHandle(dir);
+  const access = await (
+    await folder.getFileHandle(name, { create: true })
+  ).createSyncAccessHandle();
+  access.write(bytes(data), { at: 0 });
+  access.close();
+}
+
 const PEER = [
   [
     'a file that another tab makes at the name of a removed one stays',
     (fs) => fs.rm('/d/old'),
     'removeEntry',
-    async ({ peer }) => peer.fs.writeFile('/d/old', 'from the peer'),
+    async ({ peer, disk }) => {
+      await put(peer, '/d/old', 'from the peer');
+      disk.age(-1000, '/d/old');
+    },
     async ({ disk, fs }) => {
       assert.equal(content(disk, '/d/old'), 'from the peer');
       assert.equal(text(await fs.readFileBuffer('/d/old')), 'from the peer');
     },
+  ],
+  [
+    'a file that another tab makes at the name of a removed one within the same second stays, and the removal fails with EIO',
+    (fs) => fs.rm('/d/old'),
+    'removeEntry',
+    async ({ peer }) => put(peer, '/d/old', 'from the peer'),
+    async ({ disk }) => assert.equal(content(disk, '/d/old'), 'from the peer'),
+    'EIO',
+  ],
+  [
+    'a file of the same size and second that another tab makes at the old name of a renamed one stays, and the rename fails with EIO',
+    async (fs, disk) => {
+      disk?.age(-5000);
+      await fs.rename('/d/old', '/moved');
+    },
+    'move',
+    async ({ peer }) => put(peer, '/d/old', 'new '.repeat(100)),
+    async ({ disk }) => {
+      assert.equal(content(disk, '/d/old'), 'new '.repeat(100));
+      assert.equal(content(disk, '/moved'), OLD);
+    },
+    'EIO',
   ],
   [
     'a file that another tab makes at the old name of a renamed one stays, and the rename is done',
@@ -240,7 +277,7 @@ for (const [what, call, step, act, check, code] of PEER)
     const tabs = await pair();
     const { fs, storage, tab, peer, cut } = tabs;
     storage.plan({ at, done: true, down: 150 });
-    const running = call(fs);
+    const running = call(fs, tabs.disk);
     while (storage.state.cuts === 0) await new Promise((resolve) => setTimeout(resolve, 1));
     await cut();
     await new Promise((resolve) => setTimeout(resolve, 5));

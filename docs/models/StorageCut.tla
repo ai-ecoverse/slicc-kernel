@@ -36,8 +36,9 @@
    a 0 counts only after an answer as in Prove (file). A move() whose hidden file is only half: the file is filled and flushed before, and
    whole() begins again with a new one if that is cut (again). Several steps at once: the locks and
    gates that order them are held meanwhile. A stream, which can't be written again and fails with EIO.
-   The rename of a folder while another tab makes one at its old name: that is EIO too (unclear). Files of
-   the same millisecond: EIO, if there is another tab. Pages that write around the kernel.
+   The rename of a folder while another tab makes one at its old name: that is EIO too (unclear).
+   File times: WebKit has only whole seconds. So if another tab is open and a file is of the second of the
+   first Send, A can't tell whose it is: EIO. Pages that write around the kernel.
 
    Code (compared with this model; `npm run models -- --stamp StorageCut` after comparing again):
      src/fs/lasting.ts LastingStorage.change 5820798c
@@ -50,8 +51,8 @@
      src/fs/lasting.ts LastingStorage.lost 576e482e
      src/fs/lasting.ts LastingStorage.reopen e9c885b8
      src/fs/lasting.ts LastingStorage.live 50720c9d
-     src/fs/lasting.ts LastingStorage.unmoved c59bed92
-     src/fs/lasting.ts LastingStorage.unremoved 0fb590d4
+     src/fs/lasting.ts LastingStorage.unmoved 3331f289
+     src/fs/lasting.ts LastingStorage.unremoved 06d5c0d3
      src/fs/lasting-meta.ts LastingDb.mark bef041c0
      src/fs/lasting-meta.ts LastingDb.committed f37167bf
      src/fs/lasting-meta.ts LastingDb.transaction a94c6b66
