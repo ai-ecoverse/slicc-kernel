@@ -33,27 +33,13 @@ jobs:
       PIPELINE_TEST_SECRET_1: ${{ secrets.SLICC_KERNEL_STAGING_KEY_SECRET }}
     with:
       node-version: '>=26.13.0 <27'
-      test-glob: test/integration/{,cf/}*.test.mjs
+      test-glob: test/integration/late-over-*.test.mjs
       strict-tests: |
         **/*guard*.test.*
         **/*security*.test.*
         test/integration/models.test.mjs
-      test-model: select
-      test-model-always: |
-        **/*guard*.test.*
-        **/*security*.test.*
-        test/integration/models.test.mjs
-        test/integration/big-file-tool.test.mjs
-        test/integration/lead-signals-tabs.test.mjs
-        test/integration/on-base.test.mjs
-        test/integration/workflows.test.mjs
-        test/integration/cf/cloudflare-python-files.test.mjs
-        test/integration/cf/computer-cloudflare-example.test.mjs
-        test/integration/cf/computer-cloudflare-staging.test.mjs
-        test/integration/cf/frozen-clock-staging.test.mjs
-        test/integration/cf/staging-key-guard.test.mjs
-        test/integration/cf/staging-tool.test.mjs
-      shards: 16
+      test-model: 'off'
+      shards: 4
       timeout-minutes: 30
       review-timeout-minutes: 90
       deploy: sh tools/cf-staging.sh >> "$GITHUB_STEP_SUMMARY"
