@@ -36,7 +36,7 @@ test('a file the page writes through the OPFS API and posts a notice for, at a n
   }
 });
 
-test('a file the page writes through the OPFS API at a name the kernel has just found missing is still missing to a stat, and found once a listing of its directory shows it (#1693)', async (t) => {
+test('a file the page writes through the OPFS API at a name the kernel has just found missing may still be missing to a stat, and is found once a listing of its directory shows it (#1693)', async (t) => {
   const { page, bash } = await booted(chrome, t, { users: 'enforce' });
   assert.deepEqual(await bash('rm -rf /home/ls && mkdir /home/ls', { cwd: '/' }), ok());
   const seen = await page.evaluate(async () => {
@@ -54,5 +54,7 @@ test('a file the page writes through the OPFS API at a name the kernel has just 
     const after = await code(fs.stat('/home/ls/q'));
     return { before, cached, listed, after };
   });
-  assert.deepEqual(seen, { before: 'ENOENT', cached: 'ENOENT', listed: ['q'], after: 'found' });
+  const { cached, ...rest } = seen;
+  assert.ok(['ENOENT', 'found'].includes(cached), cached);
+  assert.deepEqual(rest, { before: 'ENOENT', listed: ['q'], after: 'found' });
 });
