@@ -6,6 +6,8 @@ export interface DriverCapabilities {
   checkedCreate?: boolean;
   checkedChmod?: boolean;
   nofollow?: boolean | 'always';
+  checkedPaths?: boolean;
+  setattrByHandle?: boolean;
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -85,6 +87,8 @@ export type DriverCall =
   | { op: 'read'; fh: number; offset: number; size: number }
   | { op: 'write'; fh: number; offset: number; bytes: Uint8Array }
   | { op: 'release'; fh: number }
+  | { op: 'opened'; fh: number }
+  | { op: 'set-opened'; fh: number; size?: number; mtime?: number }
   | ({
       op: 'create-checked';
       path: string;
@@ -113,7 +117,14 @@ export type DriverCall =
     }
   | { op: 'statfs' };
 
-export type DriverRequest = DriverCall & { id: number; nofollow?: true };
+export interface PathKeys {
+  parent?: string;
+  fromParent?: string;
+  toParent?: string;
+  directory?: string;
+}
+
+export type DriverRequest = DriverCall & { id: number; nofollow?: true; keys?: PathKeys };
 
 export interface DriverReply {
   id: number;

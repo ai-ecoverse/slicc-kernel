@@ -164,7 +164,7 @@ const WASI = `(module
     (if (local.get $r) (then (call $exit (local.get $r))))
     (drop (call $io (i32.const 1) (i32.const 128) (i32.load (i32.const 80)) (i32.const 1)))))`;
 
-const decoded = (v) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : (v ?? ''));
+export const decoded = (v) => (v instanceof Uint8Array ? new TextDecoder().decode(v) : (v ?? ''));
 const said = (run) => run.then((v) => `ok ${decoded(v)}`).catch((err) => String(err.code ?? err));
 const output = async (client, argv, cwd = '/') => {
   const { stdout, stderr } = await client.run(argv, { cwd });
@@ -293,6 +293,15 @@ async function command(kernel, name, described, file, bytes) {
   await kernel.writeFile(`/node_modules/${name}/${file}`, bytes);
 }
 
+export async function installPrograms(kernel, packages = []) {
+  for (const name of ['wasm-bash', 'wasm-coreutils', ...packages]) await install(kernel, name);
+  const mod = (await wabtInit()).parseWat('open-wasi.wat', WASI);
+  const bytes = new Uint8Array(mod.toBinary({}).buffer);
+  mod.destroy();
+  await command(kernel, 'open-js', { abi: 'js', module: 'main.mjs' }, 'main.mjs', JS);
+  await command(kernel, 'open-wasi', { abi: 'wasi', wasm: 'main.wasm' }, 'main.wasm', bytes);
+}
+
 export async function twoTabs(t, { options = {}, packages = [], stores } = {}) {
   const disk = namedStore();
   const [store, storeBeside] = stores ?? Array(2).fill(new MemoryMeta());
@@ -349,12 +358,7 @@ export async function twoTabs(t, { options = {}, packages = [], stores } = {}) {
   });
   t.after(() => other.terminate());
   setTestRootChannel(undefined);
-  for (const name of ['wasm-bash', 'wasm-coreutils', ...packages]) await install(kernel, name);
-  const mod = (await wabtInit()).parseWat('open-wasi.wat', WASI);
-  const bytes = new Uint8Array(mod.toBinary({}).buffer);
-  mod.destroy();
-  await command(kernel, 'open-js', { abi: 'js', module: 'main.mjs' }, 'main.mjs', JS);
-  await command(kernel, 'open-wasi', { abi: 'wasi', wasm: 'main.wasm' }, 'main.wasm', bytes);
+  await installPrograms(kernel, packages);
   await kernel.users.add({ name: 'cone' });
   await kernel.run(['mkdir', '-p', TOP], { cwd: '/' });
   await kernel.run(['chown', 'cone', TOP], { cwd: '/' });
