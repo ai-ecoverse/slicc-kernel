@@ -435,6 +435,7 @@ export type ModuleUrlMaker = (source: string) => ModuleUrl;
 const MODULE_URLS = 16;
 
 interface HeldUrl {
+  text: string;
   made: ModuleUrl;
   users: number;
   evicted: boolean;
@@ -3521,16 +3522,31 @@ export class Launcher {
     });
   }
 
-  private urlFor(source: string): ModuleUrl {
+  reopened(): void {
+    const held = [...this.urlsInUse.values()];
+    this.urlsInUse.clear();
+    for (const each of held) {
+      each.made = this.urlOf(each.text);
+      this.urlsInUse.set(each.made.url, each);
+    }
+    this.locks.reopened?.();
+  }
+
+  private urlOf(source: string): ModuleUrl {
+    return (this.moduleUrl ?? dataModuleUrl)(source);
+  }
+
+  private urlFor(source: string): HeldUrl {
     const known = this.moduleUrls.get(source);
     if (known) {
       this.moduleUrls.delete(source);
       this.moduleUrls.set(source, known);
       known.users++;
-      return known.made;
+      return known;
     }
     const held: HeldUrl = {
-      made: (this.moduleUrl ?? dataModuleUrl)(source),
+      text: source,
+      made: this.urlOf(source),
       users: 1,
       evicted: false,
     };
@@ -3542,7 +3558,7 @@ export class Launcher {
       entry.evicted = true;
       this.releaseUrl(entry);
     }
-    return held.made;
+    return held;
   }
 
   private heldUrl(program: Program): () => void {
@@ -3731,8 +3747,17 @@ export class Launcher {
     }
     const { asked } = target;
     if (target.abi === 'js') {
-      const { url, source } = this.urlFor(await this.text(target.wasm, caller, asked));
-      return { abi: 'js', glue: '', url, path: target.wasm, ...(source ? { source } : {}) };
+      const held = this.urlFor(await this.text(target.wasm, caller, asked));
+      const { source } = held.made;
+      return {
+        abi: 'js',
+        glue: '',
+        get url() {
+          return held.made.url;
+        },
+        path: target.wasm,
+        ...(source ? { source } : {}),
+      };
     }
     if (target.abi !== 'wasi' && this.emscripten === 'kernel') {
       return this.kernelProgram(target, caller);

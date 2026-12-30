@@ -16,6 +16,7 @@ import {
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import {
   attachSyncSabResponder,
+  type SabPortLike,
   type SyncSabDispatchRequest,
 } from '../realm/sync-sab-responder.ts';
 import {
@@ -82,6 +83,7 @@ import {
   type JsLane,
   type JsProcessInitMsg,
   type JsThreadSpawnMsg,
+  type LaneMessage,
   type ProcessInitMsg,
   type Program,
   WASM_MAX_THREADS,
@@ -577,26 +579,31 @@ function publishStops(process: WasmProcess, header: Int32Array): void {
   });
 }
 
-function transferOf(opts: SpawnWasmOptions, lane: JsLane | undefined): Transferable[] {
-  const transfer: Transferable[] = opts.fork ? [opts.fork.memory.buffer as ArrayBuffer] : [];
-  return lane ? [...transfer, lane.port] : transfer;
+function transferOf(opts: SpawnWasmOptions): Transferable[] {
+  return opts.fork ? [opts.fork.memory.buffer as ArrayBuffer] : [];
 }
 
 function openLane(
+  worker: WasmWorkerLike,
   token: string,
   dispatch: (req: SyncSabDispatchRequest) => Promise<SyncFsResult>
 ): { lane: JsLane; dispose(): void } {
   const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
-  const { port1, port2 } = new MessageChannel();
-  const responder = attachSyncSabResponder(port1, sab, token, { dispatch });
-  port1.start();
-  return {
-    lane: { sab, port: port2 },
-    dispose() {
-      responder.dispose();
-      port1.close();
+  let unwrap: ((event: MessageEvent) => void) | undefined;
+  const port: SabPortLike = {
+    addEventListener(type, handler) {
+      unwrap = ({ data }) => {
+        const { lane } = (data ?? {}) as Partial<LaneMessage>;
+        if (lane !== undefined) handler({ data: lane } as MessageEvent);
+      };
+      worker.addEventListener(type, unwrap);
+    },
+    removeEventListener(type) {
+      if (unwrap) worker.removeEventListener(type, unwrap);
     },
   };
+  const responder = attachSyncSabResponder(port, sab, token, { dispatch });
+  return { lane: { sab }, dispose: () => responder.dispose() };
 }
 
 export function processInit(
@@ -974,7 +981,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const responder = attachSyncSabResponder(worker, sab, token, {
     dispatch: clocks.timed(undefined, dispatch),
   });
-  const lane = opts.program.abi === 'js' ? openLane(token, dispatch) : undefined;
+  const lane = opts.program.abi === 'js' ? openLane(worker, token, dispatch) : undefined;
   const jsThreads = jsThreadsOf(opts, process, token, dispatch, clocks, header);
 
   const { promise: exited, resolve: settle } = Promise.withResolvers<number>();
@@ -1077,7 +1084,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };
-  worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts, lane?.lane));
+  worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts));
   const terminate = (code: number, sig: number): void => {
     if (opts.program.abi !== 'wasi' || done) finish(code, sig);
     else dying.start(code, sig, header, process, () => finish(code, sig));
@@ -1154,7 +1161,7 @@ function jsThreadsOf(
     createWorker: opts.createWorker,
     init: (sab, lane) =>
       processInit(opts, sab, process.umask, copyCred(process.cred), lane) as JsProcessInitMsg,
-    openLane: (laneDispatch) => openLane(token, laneDispatch),
+    openLane: (on, laneDispatch) => openLane(on, token, laneDispatch),
     attach: (worker, sab, threadDispatch) =>
       attachSyncSabResponder(worker, sab, token, { dispatch: threadDispatch }),
     dispatch,

@@ -25,6 +25,7 @@ import {
 import { JsKernel } from './js-kernel.ts';
 import { laneOf } from './js-sync.ts';
 import { outOfMemory, threadContext } from './js-thread.ts';
+import type { ImportModule } from './lasting-import.ts';
 import { lockdown } from './lockdown.ts';
 
 export type JsMain = (ctx: JsProgramContext) => unknown;
@@ -38,6 +39,7 @@ export interface JsRuntimeDeps {
   asyncContext?: () => JsAsyncContext;
   runScript?: JsRunScript;
   moduleSource?: (url: string, source: string) => void;
+  importModule?: ImportModule;
   promiseState?: JsPromiseProbe;
   stackFormatter?: JsStackHook | undefined;
   errorSource?: JsErrorSourceProbe | undefined;
@@ -154,7 +156,7 @@ async function runJs(
     ppid: id.ppid,
     cwd: init.cwd,
     exit: (status) => exited(statusOf(status)),
-    lane: laneOf(init.lane),
+    lane: laneOf(init.lane, port),
     changes: init.changes,
     fs: { owners: init.owners === true, links: init.links === true },
     strays,
@@ -188,7 +190,13 @@ async function runJs(
     (deps.lockdown ?? lockdown)();
     const { url, glue, source } = init.program;
     if (url && source !== undefined) deps.moduleSource?.(url, source);
-    main = mainOf(await (url ? import(url) : (deps.load ?? importSource)(glue)));
+    const importModule = deps.importModule ?? ((at) => import(at));
+    main = mainOf(
+      (await (url ? importModule(url, source) : (deps.load ?? importSource)(glue))) as Record<
+        string,
+        unknown
+      >
+    );
     deps.imported?.();
   } catch (err) {
     await say(message(err));

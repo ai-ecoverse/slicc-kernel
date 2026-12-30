@@ -59,6 +59,7 @@ export interface KernelLocks {
   holds(owner: number): boolean;
   shared?(): boolean;
   fresh?(): void;
+  reopened?(): void;
   dropFile(key: string, owner: number): void;
   release(pid: number): void;
   lock(pid: number, path: string, exclusive: boolean, fd: number): boolean;
@@ -375,6 +376,11 @@ export class LockService implements KernelLocks {
       this.departed.delete(kernel);
       this.seenAt.delete(kernel);
     }
+  }
+
+  reopened(): void {
+    if (this.leader) this.channel.postMessage({ reassert: true, from: this.kernel });
+    else this.reassert();
   }
 
   private reassert(): void {

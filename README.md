@@ -255,6 +255,16 @@ In browsers built on WebKit (Safari, the SLICC app), `createWritable()` leaves a
 
 If the power goes in the middle of a write there, a new file of up to 64 KiB can be empty or incomplete. A hidden file is flushed before it takes its name, so the old or the new file should be there whole, but nobody has tested that. In Chrome the new bytes are also stored apart first and then take the name.
 
+WebKit keeps a page's storage in a process of its own. If that process ends while the page lives on, for instance because an iPhone needs its memory, the kernel opens its files and its metadata again and goes on ([#3111](https://github.com/ai-ecoverse/slicc-kernel/issues/3111)):
+
+- Programs wait until the storage is back. After ten seconds their calls fail with `EIO`, and work again once it is back.
+- What `close` or `fsync` has reported as stored is stored.
+- A call that was under way is finished. It fails with `EIO` if another tab was at work on the same names and the kernel can't tell what happened.
+- A save on an OPFS folder that is mounted with `fsa` fails with `EIO` if it was cut, and the file can then be empty. Save it again.
+- If the browser has emptied the storage, the kernel ends. Every call on it is rejected with `slicc-kernel ended: …`, and the page can make a new one without a reload.
+
+Attached clients, dialled sockets, CDP sessions, facades, hostfs folders, drivers from packages and JS programs with threads still hang after such a loss, because WebKit cuts their `MessagePort`s without telling anyone ([#3121](https://github.com/ai-ecoverse/slicc-kernel/issues/3121)). If your page's CSP has a `connect-src`, allow `blob:` in it: a JS program that starts at that moment needs it to load its module again.
+
 ### Replacing files from the page
 
 A page or service worker that replaces or removes a file in the kernel's tree (an installer, a restore) should ask the kernel tabs to let go of it first:

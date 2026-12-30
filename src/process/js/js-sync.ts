@@ -1,5 +1,5 @@
 import { physicalPath } from '../../fs/physical-path.ts';
-import type { JsLane } from '../../kernel/protocol.ts';
+import type { JsLane, LaneMessage } from '../../kernel/protocol.ts';
 import { SIG } from '../../kernel/signals.ts';
 import {
   parseSyncFsStat,
@@ -8,7 +8,11 @@ import {
   type SyncFsBridgeStat,
   type SyncFsResult,
 } from '../../realm/sync-fs-wire.ts';
-import { createSyncSabTransport, type SyncSabTransport } from '../../realm/sync-sab-bridge.ts';
+import {
+  createSyncSabTransport,
+  type SabPostLike,
+  type SyncSabTransport,
+} from '../../realm/sync-sab-bridge.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import type { JsChild, JsSpawnOptions } from './js-children.ts';
 import {
@@ -194,11 +198,15 @@ const READ_ONLY: ReadonlySet<string> = new Set([...SYNC_FS_READ_ONLY, 'fd-path-f
 
 export function laneOf(
   lane: JsLane | undefined,
+  post: SabPostLike,
   silence = SYNC_FS_REQUEST_TIMEOUT_MS,
-  open: (sab: SharedArrayBuffer, port: JsLane['port']) => SyncSabTransport = createSyncSabTransport
+  open: (sab: SharedArrayBuffer, port: SabPostLike) => SyncSabTransport = createSyncSabTransport
 ): SyncCall {
   if (!lane) return noLane;
-  const transport = open(lane.sab, lane.port);
+  const transport = open(lane.sab, {
+    postMessage: (message, transfer) =>
+      post.postMessage({ lane: message } satisfies LaneMessage, transfer),
+  });
   return (req, sink) => {
     if (!READ_ONLY.has(req.op))
       return transport.call(req, Number.POSITIVE_INFINITY, req.op, undefined, sink);

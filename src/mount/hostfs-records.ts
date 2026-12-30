@@ -1,3 +1,4 @@
+import { keptOpen } from '../fs/kept-open.ts';
 import type { UsersMode } from '../fs/types.ts';
 import { fsError } from './driver.ts';
 
@@ -89,21 +90,26 @@ function endOthers(records: IDBObjectStore, record: HostfsRecord): void {
 }
 
 export async function openRecords(name: string, factory: IDBFactory): Promise<HostfsRecords> {
-  const request = factory.open(name, 1);
-  request.onupgradeneeded = () => {
-    request.result.createObjectStore(RECORDS);
-    request.result.createObjectStore(REFUSALS);
-  };
-  const db = await settled(request);
-  const read = (store: string, key: string) =>
-    settled(db.transaction(store).objectStore(store).get(key));
-  const write = (change: (records: IDBObjectStore, refusals: IDBObjectStore) => void) =>
-    new Promise<void>((resolve, reject) => {
+  const database = keptOpen(() => {
+    const request = factory.open(name, 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(RECORDS);
+      request.result.createObjectStore(REFUSALS);
+    };
+    return settled(request);
+  });
+  await database();
+  const read = async (store: string, key: string) =>
+    settled((await database()).transaction(store).objectStore(store).get(key));
+  const write = async (change: (records: IDBObjectStore, refusals: IDBObjectStore) => void) => {
+    const db = await database();
+    return new Promise<void>((resolve, reject) => {
       const tx = db.transaction([RECORDS, REFUSALS], 'readwrite', { durability: 'strict' });
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
       change(tx.objectStore(RECORDS), tx.objectStore(REFUSALS));
     });
+  };
   return {
     get: (token) => read(RECORDS, token) as Promise<HostfsRecord | undefined>,
     keep: (record) =>

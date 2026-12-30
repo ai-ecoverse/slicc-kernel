@@ -1,3 +1,4 @@
+import { keptOpen } from '../../fs/kept-open.ts';
 import { certificate, type DistinguishedName, ipv6, pem, randomSerial } from './x509.ts';
 export interface CaRecord {
   key: CryptoKey;
@@ -36,19 +37,11 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
   });
 }
 export function indexedDbCaStore(dbName = 'slicc-realm-ca'): CaStore {
-  let db: Promise<IDBDatabase> | undefined;
-  const open = () => {
-    db ??= new Promise((resolve, reject) => {
-      const req = indexedDB.open(dbName, 1);
-      req.onupgradeneeded = () => req.result.createObjectStore('ca');
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
-    });
-    db.catch(() => {
-      db = undefined;
-    });
-    return db;
-  };
+  const open = keptOpen(() => {
+    const req = indexedDB.open(dbName, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('ca');
+    return request(req);
+  });
   return {
     async get(owner) {
       const store = (await open()).transaction('ca').objectStore('ca');

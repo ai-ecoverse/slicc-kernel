@@ -19,6 +19,8 @@ import type { FacadeSpec } from './facade/types.ts';
 import type { Attestation, AttestOptions } from './fs/attest.ts';
 import type { Denial, DenialHook } from './fs/dac.ts';
 import type { IntegrityLookup } from './fs/integrity.ts';
+import type { LastingStorage } from './fs/lasting.ts';
+import type { Lasting } from './fs/lasting-meta.ts';
 import { LEASE_FS_ENTRIES } from './fs/memory-budget.ts';
 import { META_DB, MemoryMeta, type MetaStore } from './fs/meta.ts';
 import { dirsChannel } from './fs/notice.ts';
@@ -64,6 +66,7 @@ import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountRequest } from './mount/syscall.ts';
 import { leaseMemoryRoot } from './node/memory-root.ts';
 import type { WorkerScripts } from './pin.ts';
+import { localPorts } from './ports.ts';
 import { type SealedReply, sealedAsker } from './sealed-relay.ts';
 import type { ApproveHook, SudoReply } from './sudo.ts';
 import type { AddUser, RemoveUser } from './users.ts';
@@ -278,8 +281,13 @@ async function rootOf(deps: ServeDeps, req: InitRequest): Promise<FileSystemDire
 
 type InsertRequest = Extract<MountRequest, { op: 'insert' }>;
 
-async function insertedHandle(deps: ServeDeps, req: InsertRequest): Promise<MediumHandle> {
-  return 'path' in req ? directoryAt(await deps.storage(), req.path) : req.handle;
+async function insertedHandle(
+  deps: ServeDeps,
+  req: InsertRequest,
+  lasting: LastingStorage | undefined
+): Promise<MediumHandle> {
+  const handle = 'path' in req ? await directoryAt(await deps.storage(), req.path) : req.handle;
+  return lasting ? lasting.adopt(handle) : handle;
 }
 
 export function crossable(medium: PendingMedium): PendingMedium {
@@ -288,17 +296,20 @@ export function crossable(medium: PendingMedium): PendingMedium {
   return rest;
 }
 
+export type LastingHost = (metadata: string | false) => Promise<Lasting>;
+
 export interface ServeDeps {
   rootId?: (root: FileSystemDirectoryHandle) => Promise<string>;
   storage: () => Promise<FileSystemDirectoryHandle>;
   syncAccess?: boolean;
   leavesCopies?: boolean;
+  lasting?: LastingHost;
   createWorker: () => WasmWorkerLike;
   createDriverWorker?: () => WasmWorkerLike;
   pin?: (scripts: WorkerScripts | undefined) => void;
   moduleUrl?: ModuleUrlMaker;
   metadata?: (name: string) => Promise<MetaStore>;
-  media?: (name: string) => Promise<MediaStore>;
+  media?: (name: string, lasting?: LastingStorage) => Promise<MediaStore>;
   hostfsRecords?: (name: string) => Promise<HostfsRecords>;
   locks?: LockManagerLike | null;
 }
@@ -354,6 +365,35 @@ async function stores(
     ...(handles === false ? {} : { media: await deps.media?.(handles) }),
   };
 }
+
+async function rootFs(
+  deps: ServeDeps,
+  req: InitRequest,
+  found: FileSystemDirectoryHandle,
+  name: string | false,
+  { lasting, meta }: { lasting: Lasting | undefined; meta: MetaStore | undefined }
+): Promise<OpfsFs> {
+  const ranged = await inOpfs(deps, found);
+  const root = (await lasting?.storage.adopt(found)) ?? found;
+  const room = ranged ? new Room(opfsProbe(deps.storage)) : undefined;
+  return new OpfsFs(root, meta, dirsChannelOf(name), {
+    ranged,
+    room,
+    aside: deps.leavesCopies,
+    ...holdFilesOf(req),
+  });
+}
+
+type Media = NonNullable<ServeDeps['media']>;
+
+const overLasting = (deps: ServeDeps, lasting: Lasting | undefined): ServeDeps =>
+  lasting
+    ? {
+        ...deps,
+        metadata: async () => lasting.meta as MetaStore,
+        media: deps.media && ((name) => (deps.media as Media)(name, lasting.storage)),
+      }
+    : deps;
 
 async function hostfsHooks(
   deps: ServeDeps,
@@ -889,6 +929,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const leaseWorker = new LeaseWorker();
   let remote: RemoteTransport | undefined;
   let uplink: RemoteUplink | undefined;
+  let storage: LastingStorage | undefined;
   const reply = (id: number, body: object, transfer?: Transferable[]) =>
     port.postMessage({ id, ...body }, transfer);
   const clients = new Set<ServedClient>();
@@ -932,25 +973,21 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       await launcher;
       return 'cdp-lease-v1';
     }
-    launcher = rootOf(deps, req).then(async (root) => {
-      req = await rootNamed(deps, req, root);
+    launcher = rootOf(deps, req).then(async (found) => {
+      req = await rootNamed(deps, req, found);
       const name = req.metadata ?? META_DB;
-      const { meta, media } = await stores(deps, name, req.media);
+      const lasting = await deps.lasting?.(name);
+      storage = lasting?.storage;
+      const { meta, media } = await stores(overLasting(deps, lasting), name, req.media);
       const net = remotes(port, req);
       ({ transport: remote, uplink } = net);
-      const ranged = await inOpfs(deps, root);
-      const room = ranged ? new Room(opfsProbe(deps.storage)) : undefined;
-      const fs = new OpfsFs(root, meta, dirsChannelOf(name), {
-        ranged,
-        room,
-        aside: deps.leavesCopies,
-        ...holdFilesOf(req),
-      });
+      const fs = await rootFs(deps, req, found, name, { lasting, meta });
       await fs.reconcile();
       const started = new Launcher({
         fs,
         ...(name ? { packageLocks: name } : {}),
         ...workers(deps),
+        ...(lasting ? { ports: localPorts } : {}),
         ...(req.modules ? { modules: req.modules } : {}),
         ...(req.commands ? { commands: req.commands } : {}),
         ...(req.env ? { env: req.env } : {}),
@@ -975,6 +1012,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         caStore: caStore(deps.metadata ? caDb(req) : false),
       });
       await started.prepare();
+      lasting?.storage.onBack(() => started.reopened());
+      void lasting?.storage.gone.then(({ message }) => port.postMessage({ ended: message }));
       return started;
     });
     await launcher;
@@ -986,7 +1025,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     if (req.op === 'mount') return l.mount(req.spec, req.how);
     if (req.op === 'umount') return l.umount(req.target);
     if (req.op === 'insert')
-      return l.insert(req.target, await insertedHandle(deps, req), req.source);
+      return l.insert(req.target, await insertedHandle(deps, req, storage), req.source);
     return l.pageMounts();
   }
 

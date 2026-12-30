@@ -588,6 +588,17 @@ function hostedMessage(data: WorkerMessage, on: PageHosts): data is Exclude<Work
   return true;
 }
 
+function hasEnded(
+  data: WorkerMessage,
+  worker: Worker,
+  fail: (error: Error) => void
+): data is { ended: string } {
+  if (!('ended' in data)) return false;
+  fail(new Error(`slicc-kernel ended: ${data.ended}`));
+  worker.terminate();
+  return true;
+}
+
 function facadesInit(specs: FacadeSpecs | undefined) {
   if (!specs) return {};
   const facades: Record<string, { port: number; hook?: boolean }> = {};
@@ -718,6 +729,7 @@ type WorkerMessage =
   | Reply
   | TransportCall
   | UplinkCall
+  | { ended: string }
   | { medium: PendingMedium }
   | { hostfs: HostfsRequest }
   | { mountPolicy: { id: number; req: ProcessMountRequest } }
@@ -1162,6 +1174,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
   worker.addEventListener('message', ({ data }: MessageEvent<WorkerMessage>) => {
     if (aside(data)) return;
     if (approvals.handle(data)) return;
+    if (hasEnded(data, worker, fail)) return;
     if ('net' in data) return bridge?.answer(data);
     if ('uplink' in data) return uplinks?.answer(data);
     if (hostedMessage(data, hosts)) return;

@@ -25,7 +25,7 @@
      src/mount/hostfs-origins.ts HostfsOrigins.refused fd414ad7
      src/mount/hostfs-origins.ts HostfsOrigins.failed 290358ea
      src/mount/hostfs-origins.ts HostfsOrigins.forget 4f2148e0
-     src/mount/hostfs-records.ts openRecords d252f308
+     src/mount/hostfs-records.ts openRecords a1fe0629
      src/mount/mount-fs.ts MountTable.exclusive 9328f8ea
      src/launcher.ts Launcher.attachHostfs dd25949a
      src/launcher.ts Launcher.refusedLater 7049b4fe

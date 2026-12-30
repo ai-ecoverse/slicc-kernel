@@ -155,7 +155,10 @@ export interface WasmProcessInitMsg {
 
 export interface JsLane {
   sab: SharedArrayBuffer;
-  port: MessagePort;
+}
+
+export interface LaneMessage {
+  lane: unknown;
 }
 
 export type JsProcessInitMsg = Omit<WasmProcessInitMsg, 'program' | 'fork'> & {

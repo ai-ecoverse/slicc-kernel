@@ -39,7 +39,7 @@ async function streamOf(file, { keepExistingData = false } = {}) {
 }
 
 export function cutStorage(disk, { factory = new IDBFactory(), streams = false } = {}) {
-  const state = { steps: 0, names: [], cuts: 0 };
+  const state = { steps: 0, names: [], cuts: 0, refuses: 0 };
   let plans = [];
   let current;
 
@@ -244,6 +244,10 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
       };
       request.onsuccess = async () => {
         await state.until;
+        if (state.refuses-- > 0) {
+          mine.error = lost();
+          return mine.onerror?.();
+        }
         const at = link();
         const db = new EventTarget();
         db.name = name;

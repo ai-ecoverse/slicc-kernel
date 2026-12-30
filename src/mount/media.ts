@@ -1,3 +1,5 @@
+import { keptOpen } from '../fs/kept-open.ts';
+import type { LastingStorage } from '../fs/lasting.ts';
 import { directoryAt, portable } from '../fs/portable.ts';
 import type { MediumHandle } from './fsa.ts';
 import { type CutRename, expired, memoryRenames, type RenameStore } from './picked-rename.ts';
@@ -31,10 +33,16 @@ type Top = () => Promise<FileSystemDirectoryHandle>;
 
 const privateTop: Top = () => navigator.storage.getDirectory();
 
-async function stored(kept: unknown, top: Top): Promise<MediumHandle | undefined> {
+interface Private {
+  top: Top;
+  lasting?: Pick<LastingStorage, 'adopt'> | undefined;
+}
+
+async function stored(kept: unknown, { top, lasting }: Private): Promise<MediumHandle | undefined> {
   const path = (kept as { path?: unknown } | undefined)?.path;
-  if (!Array.isArray(path)) return kept as MediumHandle | undefined;
-  return directoryAt(await top(), path).catch(() => undefined);
+  if (Array.isArray(path)) return directoryAt(await top(), path).catch(() => undefined);
+  const handle = kept as MediumHandle | undefined;
+  return handle && lasting ? lasting.adopt(handle) : handle;
 }
 
 function openStore(factory: IDBFactory, name: string, store: string): Promise<IDBDatabase> {
@@ -43,15 +51,8 @@ function openStore(factory: IDBFactory, name: string, store: string): Promise<ID
   return settle(request, () => request.result);
 }
 
-function openRenames(name: string, factory: IDBFactory, top: Top): RenameStore {
-  let opened: Promise<IDBDatabase> | undefined;
-  const database = () => {
-    opened ??= openStore(factory, name, RENAME_STORE).catch((err: unknown) => {
-      opened = undefined;
-      throw err;
-    });
-    return opened;
-  };
+function openRenames(name: string, factory: IDBFactory, at: Private): RenameStore {
+  const database = keptOpen(() => openStore(factory, name, RENAME_STORE));
   const read = async <T>(ask: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> => {
     const request = ask((await database()).transaction(RENAME_STORE).objectStore(RENAME_STORE));
     return settle(request, () => request.result);
@@ -66,7 +67,7 @@ function openRenames(name: string, factory: IDBFactory, top: Top): RenameStore {
     });
   };
   const back = async (kept: CutRename | undefined): Promise<CutRename | undefined> => {
-    const root = kept && (await stored(kept.root, top));
+    const root = kept && (await stored(kept.root, at));
     return root && { ...kept, root };
   };
   return {
@@ -81,8 +82,8 @@ function openRenames(name: string, factory: IDBFactory, top: Top): RenameStore {
     },
     get: async (id) => back(await read((store) => store.get(id))),
     async put(record) {
-      const at = await portable(record.root, top);
-      const root = 'path' in at ? at : record.root;
+      const found = await portable(record.root, at.top);
+      const root = 'path' in found ? found : record.root;
       await write((store) => store.put({ ...record, root }, record.id));
     },
     drop: (id) => write((store) => store.delete(id)),
@@ -92,21 +93,24 @@ function openRenames(name: string, factory: IDBFactory, top: Top): RenameStore {
 export async function openMedia(
   name: string,
   factory: IDBFactory,
-  top: Top = privateTop
+  top: Top = privateTop,
+  lasting?: LastingStorage
 ): Promise<MediaStore> {
-  const db = await openStore(factory, name, MEDIA_STORE);
-  const store = (mode: IDBTransactionMode) =>
-    db.transaction(MEDIA_STORE, mode).objectStore(MEDIA_STORE);
+  const at = lasting ? { top: async () => lasting.root(), lasting } : { top };
+  const database = keptOpen(() => openStore(factory, name, MEDIA_STORE));
+  await database();
+  const store = async (mode: IDBTransactionMode) =>
+    (await database()).transaction(MEDIA_STORE, mode).objectStore(MEDIA_STORE);
   return {
     get: async (id) => {
-      const got = store('readonly').get(id);
-      return stored(await settle(got, () => got.result), top);
+      const got = (await store('readonly')).get(id);
+      return stored(await settle(got, () => got.result), at);
     },
     put: async (id, handle) => {
-      const at = await portable(handle, top);
-      const kept = 'path' in at ? at : handle;
-      await settle(store('readwrite').put(kept, id), () => undefined);
+      const found = await portable(handle, at.top);
+      const kept = 'path' in found ? found : handle;
+      await settle((await store('readwrite')).put(kept, id), () => undefined);
     },
-    renames: openRenames(`${name}:renames`, factory, top),
+    renames: openRenames(`${name}:renames`, factory, at),
   };
 }

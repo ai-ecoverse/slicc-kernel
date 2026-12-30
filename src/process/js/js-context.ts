@@ -88,7 +88,6 @@ import {
   type JsCred,
   type JsSyncContext,
   JsSyncKernel,
-  laneOf,
   noLane,
   type SyncCall,
   type SyncShared,
@@ -995,7 +994,7 @@ export function createContext(o: ContextOptions): CreatedContext {
     resolve,
     pid: o.pid,
   });
-  const lane = o.lane ?? laneOf(undefined);
+  const lane = o.lane ?? noLane;
   if (o.lane && o.lane !== noLane) kernel.syncLane = o.lane;
   const syncKernel = new JsSyncKernel(lane, kernel, unwind);
   held = heldOn(o.held, lane, syncKernel);

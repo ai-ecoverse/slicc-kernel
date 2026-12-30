@@ -65,7 +65,7 @@ export interface JsThreadDeps {
   wakes: Set<Int32Array>;
   createWorker: () => WasmWorkerLike;
   init: (sab: SharedArrayBuffer, lane: JsLane) => JsProcessInitMsg;
-  openLane: (dispatch: Dispatch) => { lane: JsLane; dispose(): void };
+  openLane: (worker: WasmWorkerLike, dispatch: Dispatch) => { lane: JsLane; dispose(): void };
   attach: (
     worker: WasmWorkerLike,
     sab: SharedArrayBuffer,
@@ -212,7 +212,7 @@ export class JsThreads {
       return result;
     };
     const responder = this.deps.attach(worker, sab, this.deps.clocks.timed(clock, dispatch));
-    const lane = this.deps.openLane(dispatch);
+    const lane = this.deps.openLane(worker, dispatch);
     const onMessage = (event: MessageEvent): void => {
       const data = event.data as ThreadSays | undefined;
       if (data?.type === JS_THREAD_EXIT) end(codeOf(data.code));
@@ -239,7 +239,7 @@ export class JsThreads {
       thread: { tid, port, data: msg.data, owned },
     };
     try {
-      worker.postMessage(init, [lane.lane.port, port, ...(msg.transfer ?? [])]);
+      worker.postMessage(init, [port, ...(msg.transfer ?? [])]);
     } catch {
       end(JS_THREAD_CRASHED);
       return;
