@@ -30,11 +30,15 @@ if sys.argv[2:]:
 else: work()
 `;
 const WHOLE = [
+  'cd /root/w',
   `for i in $(seq ${ROUNDS}); do`,
-  '  cp /root/w/$ME /root/w/shared || exit 1',
-  '  case $(sum < /root/w/shared) in "$(sum < /root/w/a)"|"$(sum < /root/w/b)") ;; *) exit 2;; esac',
+  '  cp $ME shared || exit 1',
+  '  cat shared > got.$ME || exit 3',
+  '  [ "$(head -c $(wc -c < got.$ME) a | sum)" = "$(sum < got.$ME)" ] || exit 2',
   'done; echo whole',
 ].join('\n');
+const ENDED =
+  'cd /root/w; case $(sum < shared) in "$(sum < a)"|"$(sum < b)") echo whole;; *) wc -c < shared;; esac';
 
 const streams = (page) =>
   page.evaluate(
@@ -90,6 +94,7 @@ for (const [what, options] of [
     );
     const both = await Promise.all([sh(page, `ME=a\n${WHOLE}`), sh(other, `ME=b\n${WHOLE}`)]);
     assert.deepEqual(both, [ok('whole\n'), ok('whole\n')]);
+    assert.deepEqual(await sh(page, ENDED), ok('whole\n'));
     const programs = [
       ['python3', '-c', PYTHON, '/root/w/py'],
       ['python3', '-c', PYTHON, '/root/w/thread', 'thread'],
