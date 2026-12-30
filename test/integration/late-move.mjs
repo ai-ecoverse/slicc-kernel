@@ -70,7 +70,8 @@ export function measured(how, minutes) {
       await Promise.all(Array.from({ length: AT_ONCE }, line));
       for (const lanes of new Set(LANES)) {
         const some = rounds.filter((one) => one.lanes === lanes);
-        const late = some.flatMap((one) => one.late);
+        const all = some.flatMap((one, i) => one.late.map((each) => ({ ...each, round: i })));
+        const late = all.filter((one) => !one.made);
         const by = late.map((one) => one.by).toSorted((x, y) => x - y);
         const firsts = some.map((one) => one.first).toSorted((x, y) => x - y);
         const sum = {
@@ -78,7 +79,8 @@ export function measured(how, minutes) {
           tries: some.length * lanes,
           flying: some.reduce((all, one) => all + one.flying, 0),
           late: late.length,
-          lateRounds: some.filter((one) => one.late.length > 0).length,
+          made: all.length - late.length,
+          lateRounds: new Set(late.map((one) => one.round)).size,
           lateMs: by.length ? [by[0], middle(by, 0.5), middle(by, 0.99), by.at(-1)] : [],
           afterFirstLook: late.filter((one) => one.look > 2).length,
           firstLookMs: [middle(firsts, 0.5), firsts.at(-1)],
@@ -90,7 +92,8 @@ export function measured(how, minutes) {
           twice: some.reduce((all, one) => all + one.twice.length, 0),
         };
         console.log(`LATE ${how} ${load} lanes=${lanes} ${JSON.stringify(sum)}`);
-        const last = late.toSorted((x, y) => y.by - x.by).slice(0, 12);
+        const seen = new Map(late.toSorted((x, y) => x.by - y.by).map((one) => [one.round, one]));
+        const last = [...seen.values()].toSorted((x, y) => y.by - x.by).slice(0, 40);
         for (const one of last) console.log(`LATE ${how} ${load} one ${JSON.stringify(one)}`);
       }
       console.log(

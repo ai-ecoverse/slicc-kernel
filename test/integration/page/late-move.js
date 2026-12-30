@@ -1,4 +1,4 @@
-const WATCH_MS = 3000;
+const WATCH_MS = 1000;
 const workers = new Map();
 const watches = new Map();
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,6 +60,8 @@ async function watched(id, root, a, b) {
         after: Math.round(last.began * 10) / 10,
         by: Math.round(now.ended * 10) / 10,
         look: looks,
+        made: name.startsWith('o') && now.found.has(name),
+        firstEnded: Math.round(first.ended * 10) / 10,
       });
     last = now;
     if (now.ended > 300) await pause(now.ended > 1000 ? 50 : 10);
