@@ -58,10 +58,10 @@
      src/kernel/host.ts EndingWorkers.end c3206783
      src/kernel/host.ts EndingWorkers.gone c961634a
      src/kernel/host.ts Exit.start bde36d45
-     src/async/remote-worker.ts KernelSide.syscall d0d4ee91
+     src/async/remote-worker.ts KernelSide.syscall 9744b4a2
      src/async/remote-worker.ts KernelSide.end 6c584ab3
      src/async/node-host.ts threadOpen fc8b3688
-     src/async/transport.ts createAsyncTransport 05b68594
+     src/async/transport.ts createAsyncTransport f65ecd36
      src/async/transport.ts Mirrors.end 360e42e2
 *)
 EXTENDS Naturals
