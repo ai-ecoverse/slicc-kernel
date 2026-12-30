@@ -100,7 +100,7 @@ test('on a terminal, /dev/stdin and /proc/self/fd/0 stat as a character device (
   assert.equal(await term.exited, 0);
   assert.equal(
     out,
-    '/dev/stdin: stat chr, lstat lnk, link /proc/self/fd/0\r\n/proc/self/fd/0: stat chr, lstat lnk, link /dev/tty\r\n'
+    '/dev/stdin: stat chr, lstat lnk, link /proc/self/fd/0\r\n/proc/self/fd/0: stat chr, lstat lnk, link /dev/tty1\r\n'
   );
 });
 
