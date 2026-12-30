@@ -44,6 +44,12 @@ const loadJs: JsLoader = () => import('./js/js-runtime.ts');
 
 const NOT_RUNNABLE = 126;
 
+function described(err: Error): string {
+  const stack = rawStack(err);
+  if (stack === undefined) return err.message;
+  return stack.includes(err.message) ? stack : `${err.name}: ${err.message}\n${stack}`;
+}
+
 function started(
   init: ProcessInitMsg,
   port: SabPostLike,
@@ -70,12 +76,16 @@ export function processEntry(
   js: JsLoader = loadJs,
   seal: () => void = () => {}
 ): (data: unknown) => void {
-  const failed = (err: unknown, code?: number): void =>
-    port.postMessage({
-      type: WASM_PROCESS_ERROR,
-      message: err instanceof Error ? (rawStack(err) ?? err.message) : String(err),
-      ...(code === undefined ? {} : { code }),
-    } satisfies WasmProcessErrorMsg);
+  const failed = (err: unknown, code?: number, unused?: Uint8Array): void =>
+    port.postMessage(
+      {
+        type: WASM_PROCESS_ERROR,
+        message: err instanceof Error ? described(err) : String(err),
+        ...(code === undefined ? {} : { code }),
+        ...(unused?.byteLength ? { unused } : {}),
+      } satisfies WasmProcessErrorMsg,
+      unused?.byteLength ? [unused.buffer as ArrayBuffer] : []
+    );
   if (leavesCopies()) useRawWait();
   let refused: { error: unknown } | null | undefined;
   const sealOnce = (): { error: unknown } | null => {
@@ -120,7 +130,7 @@ export function processEntry(
     if (refusal) return failed(refusal.error, NOT_RUNNABLE);
     started(data as ProcessInitMsg, port, run, wasi, js).then(
       (code) => port.postMessage({ type: WASM_PROCESS_EXIT, code } satisfies WasmProcessExitMsg),
-      failed
+      (err) => failed(err, undefined, (data as WasmProcessInitMsg).fork?.memory)
     );
   };
 }
