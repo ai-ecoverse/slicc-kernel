@@ -1,3 +1,4 @@
+import { WakingLimits } from '../waking-limit.ts';
 import { SHARED_TTL_MS } from './changes.ts';
 import { devCreation, generatedDev } from './dev-removal.ts';
 import { FileBindings } from './file-bindings.ts';
@@ -6618,17 +6619,21 @@ export class OpfsFs implements KernelFs {
 
   async patiently<T>(size: () => number | Promise<number>, op: () => Promise<T>): Promise<T> {
     if (this.watching.size === 0) return op();
-    const began = performance.now();
+    const time = new WakingLimits({ tidy: true }).limited(Number.POSITIVE_INFINITY, nothing);
     let allowed: number | undefined;
     const timer = setInterval(async () => {
       allowed ??= (await Promise.resolve(size()).catch(() => 0)) * (PART_MS / COPY_PART);
-      if (performance.now() - began < allowed) this.step();
-      else clearInterval(timer);
+      if (time.waited() < allowed) this.step();
+      else stop();
     }, PART_MS);
+    const stop = () => {
+      clearInterval(timer);
+      time.stop();
+    };
     try {
       return await op();
     } finally {
-      clearInterval(timer);
+      stop();
     }
   }
 
