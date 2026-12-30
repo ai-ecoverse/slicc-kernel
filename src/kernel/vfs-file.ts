@@ -8,6 +8,15 @@ import {
 } from '../fs/detached-inode.ts';
 import { DetachedWrites } from '../fs/detached-writes.ts';
 import { AsyncRangedFile, type AsyncRangedIo } from '../fs/ranged.ts';
+import {
+  certain,
+  isStale,
+  isUnsure,
+  nextStamp,
+  ReadRun,
+  replacedSince,
+  sameContent,
+} from '../fs/replaced.ts';
 import { Slack } from '../fs/room.ts';
 import {
   askRoom,
@@ -117,6 +126,7 @@ export interface VfsFileOptions {
   may?: Reach | undefined;
   nofollow?: true;
   stale?: true;
+  begun?: string;
 }
 
 export interface VersionPin {
@@ -125,6 +135,7 @@ export interface VersionPin {
 }
 
 export const WRITEBACK_MS = 250;
+const LOOKS = 4;
 
 const UNREACHABLE: ReadonlySet<string> = new Set(['ENOMEDIUM', 'ENOTCONN', 'ENODEV', 'EIO']);
 
@@ -336,11 +347,35 @@ export class VfsNode {
     this.note(at, st);
     if (this.orphaned) return this.ranged;
     if (io && st?.ranged) {
-      this.ranged = new AsyncRangedFile(io, this.path, st.size ?? 0, st.version);
+      this.ranged = this.fileOf(io, st);
       return this.ranged;
     }
     await this.load(onFd);
     return undefined;
+  }
+
+  replaced = 0;
+  private opened: string | undefined;
+  private begun = false;
+
+  private fileOf(
+    io: AsyncRangedIo,
+    st: { size?: number; version?: string; stamp?: string }
+  ): AsyncRangedFile {
+    this.sees(st.stamp);
+    return new AsyncRangedFile(io, this.path, st.size ?? 0, st.version, st.stamp && this.opened);
+  }
+
+  private sees(stamp: string | undefined): void {
+    if (replacedSince(this.opened, stamp)) this.replaced++;
+    this.opened = nextStamp(this.opened, stamp ?? this.opened, this.begun);
+  }
+
+  joined(begun: string | undefined): ReadRun {
+    if (begun === undefined) return new ReadRun();
+    this.begun = true;
+    if (this.opened === undefined || replacedSince(this.opened, begun)) this.sees(begun);
+    return new ReadRun(this.replaced - (replacedSince(begun, this.opened) ? 1 : 0));
   }
 
   async retainMetadata(): Promise<void> {
@@ -454,7 +489,7 @@ export class VfsNode {
     if (this.orphaned) return undefined;
     if (this.ranged) {
       if (size !== this.ranged.size()) {
-        this.ranged = new AsyncRangedFile(io, this.path, size, st.version);
+        this.ranged = this.fileOf(io, st);
       }
       return undefined;
     }
@@ -475,9 +510,39 @@ export class VfsNode {
     this.length = Math.max(this.length, end);
   }
 
-  async pread(max: number, at: number): Promise<Uint8Array> {
-    const ranged = await this.prepare();
-    if (ranged) return this.followed(() => ranged.read(at, max));
+  private async readRanged(
+    ranged: AsyncRangedFile,
+    max: number,
+    at: number,
+    expected: string | undefined
+  ): Promise<Uint8Array | undefined> {
+    const { stamp } = ranged;
+    const other = expected !== undefined && stamp !== undefined && !sameContent(expected, stamp);
+    if (other && !this.dirty) return undefined;
+    try {
+      if (isUnsure(expected)) await this.io()?.pread(this.path, 0, 0, expected);
+      const bytes = await this.followed(() => ranged.read(at, max));
+      if (this.opened !== undefined && ranged.stamp !== undefined)
+        this.opened = certain(this.opened);
+      this.begun = true;
+      return bytes;
+    } catch (err) {
+      if (!isStale(err) || stamp === undefined || this.revoked) throw err;
+      if (this.dirty || this.orphaned) ranged.stamp = undefined;
+      return undefined;
+    }
+  }
+
+  async pread(max: number, at: number, expected?: string): Promise<Uint8Array> {
+    for (let looks = 1; ; looks++) {
+      const ranged = await this.prepare();
+      if (!ranged) break;
+      if (looks > LOOKS && expected === undefined) ranged.stamp = undefined;
+      const bytes = await this.readRanged(ranged, max, at, expected);
+      if (bytes) return bytes;
+      if (looks > (expected === undefined ? LOOKS : 1)) throw new KernelError('ESTALE');
+      if (ranged.stamp !== undefined && this.ranged === ranged) this.ranged = undefined;
+    }
     if (this.detached) return this.detached.read(at, max, this.data);
     const bytes = await this.load();
     const n = Math.max(0, Math.min(max, this.length - at));
@@ -1387,7 +1452,7 @@ function heldIo(fs: KernelFs, nodes: VfsNodes, changed: (path: string) => void):
           ) => {
             const held = await node(path, options);
             return held
-              ? held.byName(() => held.pread(n, at))
+              ? held.byName(() => held.pread(n, at, version))
               : ranged.pread(path, at, n, version, options);
           },
           pwrite: (
@@ -1626,6 +1691,12 @@ function description(
     throw err;
   };
   let offset = opts.position;
+  const run = node.joined(opts.begun);
+  const read = async (max: number, at: number) => {
+    const out = await node.pread(max, at);
+    if (max > 0) run.read(at, node.replaced, node.path);
+    return out;
+  };
   const bare = <T>(op: () => Promise<T>) =>
     node.serial(() => {
       takeOpenError();
@@ -1678,7 +1749,7 @@ function description(
     read: readable
       ? (max) =>
           serial(async () => {
-            const out = await node.pread(max, offset);
+            const out = await read(max, offset);
             offset += out.length;
             return out;
           })
@@ -1704,7 +1775,7 @@ function description(
     pread: (max, at) =>
       serial(() => {
         if (!readable) throw new KernelError('EBADF');
-        return node.pread(max, at);
+        return read(max, at);
       }),
     pwrite: (bytes, at) =>
       serial(() => {

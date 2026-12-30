@@ -273,9 +273,9 @@ export async function epollSyscall(req: EpollSyscall, proc: EpollProcess): Promi
   const { fds } = proc;
   switch (req.op) {
     case 'epoll-create':
-      return ok(fds.install(new OpenFile(new EpollFile()), 3));
+      return ok(fds.lowest(new OpenFile(new EpollFile())));
     case 'eventfd-open':
-      return ok(fds.install(new OpenFile(new EventFd(BigInt(req.initial), req.semaphore)), 3));
+      return ok(fds.lowest(new OpenFile(new EventFd(BigInt(req.initial), req.semaphore))));
     case 'epoll-ctl':
       epollAt(fds, req.epfd).ctl(fds, req.how, req.fd, req.events, req.data);
       return ok();

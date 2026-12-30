@@ -1,6 +1,6 @@
 import { permits, R_OK, W_OK } from '../fs/access.ts';
 import { deny, type Guard } from '../fs/dac.ts';
-import type { UsersMode } from '../fs/types.ts';
+import type { Perm, UsersMode } from '../fs/types.ts';
 import { embedderFailure, interruptible, lineOf } from './embedder.ts';
 import {
   deviceAt,
@@ -234,8 +234,22 @@ export function devicesHook(hook: DeviceHook): DeviceHook {
   return { open: (request) => hook.open(request) };
 }
 
+export const TERMINAL_PATH = /^\/dev\/(?:pts\/|tty)\d+$/;
+export const BUILTIN_PERM: Readonly<Perm> = { uid: 0, gid: 0, mode: 0o666 };
+
+export function changedPerm(
+  node: Perm & { path: string },
+  change: DeviceMetaChange,
+  guard?: Guard
+): Perm {
+  const uid = change.uid === undefined || change.uid === -1 ? node.uid : change.uid >>> 0;
+  const gid = change.gid === undefined || change.gid === -1 ? node.gid : change.gid >>> 0;
+  if (guard) checkMeta(node, change, uid, gid, guard);
+  return { uid, gid, mode: change.mode === undefined ? node.mode : change.mode & 0o7777 };
+}
+
 function checkMeta(
-  node: DeviceNode,
+  node: Perm & { path: string },
   change: DeviceMetaChange,
   uid: number,
   gid: number,
@@ -355,13 +369,8 @@ export class DeviceNodes {
   meta(path: string, change: DeviceMetaChange, guard?: Guard): void {
     const node = this.find(path);
     if (!node) throw new KernelError('ENOENT');
-    const uid = change.uid === undefined || change.uid === -1 ? node.uid : change.uid >>> 0;
-    const gid = change.gid === undefined || change.gid === -1 ? node.gid : change.gid >>> 0;
-    if (guard) checkMeta(node, change, uid, gid, guard);
+    Object.assign(node, changedPerm(node, change, guard));
     const now = Date.now();
-    if (change.mode !== undefined) node.mode = change.mode & 0o7777;
-    node.uid = uid;
-    node.gid = gid;
     const at = (ms: number | null | undefined, kept: number): number =>
       ms === undefined || ms === null ? kept : change.now ? now : ms;
     node.atimeMs = at(change.atimeMs, node.atimeMs);

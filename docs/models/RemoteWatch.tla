@@ -143,7 +143,7 @@
      src/fs/remote.ts RemoteWatch.peered 26ea5f8e
      src/fs/remote.ts RemoteWatch.crowded eb1491e4
      src/fs/remote.ts RemoteWatch.recount 5004bd48
-     src/fs/remote.ts RemoteWatch.receive 720efff1
+     src/fs/remote.ts RemoteWatch.receive ad268938
      src/fs/remote.ts RemoteWatch.arrived ae8c2b77
      src/fs/remote.ts RemoteWatch.mourn e9ca0065
      src/fs/remote.ts RemoteWatch.greeted f1c8b657
@@ -156,7 +156,7 @@
      src/fs/remote.ts RemoteWatch.ask ecedfd32
      src/fs/remote.ts RemoteWatch.acked a8f861c9
      src/fs/remote.ts RemoteWatch.prune afcc7c7f
-     src/fs/remote.ts RemoteWatch.wrote 67a3773f
+     src/fs/remote.ts RemoteWatch.wrote 1dcce076
      src/fs/remote.ts RemoteWatch.acks 6d4e9f43
      src/fs/unlinked.ts UnlinkedKeeper.askPeers af6d65b8
      src/fs/unlinked.ts UnlinkedKeeper.peerKeep d3404a29
@@ -164,7 +164,7 @@
      src/fs/unlinked.ts UnlinkedKeeper.asideOne ab66a2a4
      src/fs/unlinked.ts UnlinkedKeeper.undoing 368810c4
      src/fs/opfs.ts OpfsFs.shared 438c05cd
-     src/fs/opfs.ts OpfsFs.committed 04043c6d
+     src/fs/opfs.ts OpfsFs.committed a5802ac3
      src/launcher.ts Launcher.peerKept 4114d8c0
      src/launcher.ts Launcher.announceHeld 8473e378
      src/launcher.ts Launcher.flushingPeers d5a43ddc
