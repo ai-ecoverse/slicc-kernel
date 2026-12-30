@@ -2613,8 +2613,9 @@ export class WasmProcess {
     return st && !st.isDirectory ? st[fileRef] : undefined;
   }
 
-  private sameFile(st: Pick<FsStat, 'ino' | 'dev'>): Reach | undefined {
-    const known = st.dev === undefined && this.claims?.shared() && reachLook(this.guarded());
+  private sameFile(st: Pick<FsStat, 'ino' | 'dev' | 'keyed'>): Reach | undefined {
+    const told = st.dev === undefined ? this.claims?.shared() : st.keyed;
+    const known = told && reachLook(this.guarded());
     return known ? reachSame(st.ino) : undefined;
   }
 
@@ -2631,12 +2632,12 @@ export class WasmProcess {
   ): Promise<Reach | undefined> {
     const g = req.handle === undefined ? this.guarded() : undefined;
     const look = reachLook(g);
-    if (!g || !look || !this.claims?.shared()) return undefined;
+    if (!g || !look || !this.claims?.shared(path)) return undefined;
     const st = (await fs.stat?.(path, { [reach]: look })) as FsStat | undefined;
-    if (!st?.isFile || st.dev !== undefined) return undefined;
+    if (!st?.isFile || (st.dev !== undefined && !st.keyed)) return undefined;
     const want = accessBits(openWants(req.flags, req.truncate));
-    if (made ? st.uid !== g.cred.euid : !permits(g.cred, permOf(st), want, false))
-      throw outdated(path);
+    const own = st.dev === undefined ? st.uid === g.cred.euid : st.justMade === true;
+    if (made ? !own : !permits(g.cred, permOf(st), want, false)) throw outdated(path);
     return reachSame(st.ino);
   }
 

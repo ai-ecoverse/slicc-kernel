@@ -828,11 +828,12 @@ async function heldAs(
 ): Promise<number | undefined> {
   const g = guardOf(entry);
   const look = reachLook(g);
-  if (!g || !look || !claimsOf(entry)?.shared()) return undefined;
+  if (!g || !look || !claimsOf(entry)?.shared(at)) return undefined;
   const st = await entry.fs.stat(at, { [reach]: look });
-  if (!st.isFile || st.dev !== undefined) return undefined;
+  if (!st.isFile || (st.dev !== undefined && !st.keyed)) return undefined;
   const want = (mode & HOLD_READ ? R_OK : 0) | (mode & HOLD_WRITE ? W_OK : 0);
-  const mine = (mode & HOLD_CREATED) !== 0 && st.uid === g.cred.euid;
+  const own = st.dev === undefined ? st.uid === g.cred.euid : st.justMade === true;
+  const mine = (mode & HOLD_CREATED) !== 0 && own;
   if (!mine && !permits(g.cred, permOf(st), want, false)) throw outdated(at);
   return st.ino;
 }
