@@ -214,6 +214,9 @@ export function webkitDisk(shared = sharedLocks()) {
   return {
     streams: () => streams.filter((path) => !path.startsWith(NODE_TRIALS)),
     tab,
+    later: (path) => {
+      nodes.get(path).lastModified += 1000;
+    },
     names: (dir = '') => under(dir).filter((at) => has(at, 'file')),
     text: (path) => {
       const node = nodes.get(path);
