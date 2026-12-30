@@ -1,3 +1,5 @@
+import { openAccess } from './open-access.ts';
+
 export const SLACK = 2 * 1024 * 1024;
 export const PROOF_MS = 20;
 export const HELD_MS = 100;
@@ -66,9 +68,7 @@ function reserved(access: Access, bytes: number): void {
 export function opfsProbe(top: () => Promise<FileSystemDirectoryHandle>): RoomProbe {
   return {
     bytes: 32 * 1024 * 1024,
-    store: trials(top, async (file, bytes) =>
-      reserved(await (file as InPlace).createSyncAccessHandle(), bytes)
-    ),
+    store: trials(top, async (file, bytes) => reserved(await openAccess(file as InPlace), bytes)),
   };
 }
 
