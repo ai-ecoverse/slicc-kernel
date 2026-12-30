@@ -417,27 +417,82 @@ async function hostfsHooks(
   return { hostfs, hostfsRecords };
 }
 
-function cdpOption(req: InitRequest, port: KernelPort): { cdp?: CdpHook; leaseTag?: string } {
+interface Held {
+  name: string;
+  release?: () => void;
+}
+
+async function ownLock(locks: LockManagerLike): Promise<Held> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const name = `slicc-kernel:${crypto.randomUUID()}`;
+  await new Promise<void>((granted) => {
+    void locks.request(name, () => {
+      granted();
+      return promise;
+    });
+  });
+  return { name, release: resolve };
+}
+
+class Losses {
+  private readonly open = new Set<() => void>();
+  private next = Promise.withResolvers<void>();
+  storage: LastingStorage | undefined;
+
+  readonly gone = (): Promise<void> => this.next.promise;
+
+  use(storage: LastingStorage | undefined, port: KernelPort, clients: Set<ServedClient>): void {
+    this.storage = storage;
+    storage?.onLost(() => {
+      const { resolve } = this.next;
+      this.next = Promise.withResolvers<void>();
+      resolve();
+      for (const close of [...this.open]) close();
+      for (const client of [...clients]) client.detach(false, CUT);
+      port.postMessage({ cut: true });
+    });
+  }
+
+  async over(): Promise<void> {
+    await this.storage?.live();
+  }
+
+  add(serve: (done: () => void) => () => void): void {
+    const close = serve(() => this.open.delete(close));
+    this.open.add(close);
+  }
+}
+
+function cdpOption(
+  req: InitRequest,
+  port: KernelPort,
+  losses: Losses
+): { cdp?: CdpHook; leaseTag?: string } {
   if (!req.cdp && !req.leaseTag) return {};
   return {
     ...(req.leaseTag ? { leaseTag: req.leaseTag } : {}),
-    cdp: portCdpHook((request, cdp) =>
-      port.postMessage({ cdpOpen: request, port: cdp }, [cdp as unknown as MessagePort])
+    cdp: portCdpHook(
+      (request, cdp) =>
+        port.postMessage({ cdpOpen: request, port: cdp }, [cdp as unknown as MessagePort]),
+      losses.storage && losses.gone
     ),
   };
 }
 
-function pageHooks(req: InitRequest, port: KernelPort) {
-  return { ...cdpOption(req, port), ...facadesOption(req, port) };
+function pageHooks(req: InitRequest, port: KernelPort, losses: Losses) {
+  return { ...cdpOption(req, port, losses), ...facadesOption(req, port, losses) };
 }
 
 function facadesOption(
   req: InitRequest,
-  port: KernelPort
+  port: KernelPort,
+  losses: Losses
 ): { facades?: Record<string, FacadeSpec> } {
   if (!req.facades) return {};
-  const hook = portFacadeHook((request, facade) =>
-    port.postMessage({ facadeOpen: request, port: facade }, [facade as unknown as MessagePort])
+  const hook = portFacadeHook(
+    (request, facade) =>
+      port.postMessage({ facadeOpen: request, port: facade }, [facade as unknown as MessagePort]),
+    losses.storage && losses.gone
   );
   const facades: Record<string, FacadeSpec> = {};
   for (const [name, spec] of Object.entries(req.facades)) {
@@ -465,10 +520,11 @@ function remotes(
   };
 }
 
-function dial(l: Launcher, req: DialRequest): MessagePort {
+async function dial(l: Launcher, req: DialRequest, losses: Losses): Promise<MessagePort> {
+  await losses.over();
   const socket = dialSocket(l.net, req.port, req.host);
   const { port1, port2 } = new MessageChannel();
-  serveSocket(socket, port1);
+  losses.add((done) => serveSocket(socket, port1, done));
   return port2;
 }
 
@@ -644,10 +700,13 @@ interface ConnectDeps {
   clients: Set<ServedClient>;
   requests: ReturnType<typeof embedderAsker>;
   devices: ReturnType<typeof devicesAsker>;
-  held: (() => Promise<string>) | undefined;
+  held: (() => Promise<Held>) | undefined;
+  losses: Losses;
   locks: LockManagerLike | undefined;
   supports: Supports;
 }
+
+const CUT = "the browser cut this client's connection to the slicc-kernel";
 
 let clientIds = 0;
 
@@ -669,6 +728,7 @@ async function connectClient(
     user = LEASE_USER;
   }
   const held = !l.leaseImage && deps.held ? await deps.held() : undefined;
+  await deps.losses.over();
   const client = ++clientIds;
   const endLease = l.cdp.bindClient(client, tag, bind || devices);
   const { port1, port2 } = new MessageChannel();
@@ -682,7 +742,7 @@ async function connectClient(
     ...(user !== undefined ? { user } : {}),
     ...(tag !== undefined ? { tag } : {}),
     ...(!l.leaseImage && deps.locks ? { locks: deps.locks } : {}),
-    ...(held ? { lock: held } : {}),
+    ...(held ? { lock: held.name } : {}),
   });
   deps.clients.add(served);
   const unbind =
@@ -693,6 +753,7 @@ async function connectClient(
     devices === true ? l.devices.register(client, deps.devices.hookFor(client)) : undefined;
   void served.closed.then(() => {
     endLease?.();
+    held?.release?.();
     deps.clients.delete(served);
     unbind?.();
     unbindDevices?.();
@@ -846,7 +907,7 @@ async function memoryLauncher(
   const l = new Launcher({
     fs,
     ...workers(deps),
-    ...cdpOption(req, port),
+    ...cdpOption(req, port, new Losses()),
     leaseImage: image,
     protect: { paths: ['/node_modules'] },
     users: 'enforce',
@@ -950,6 +1011,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
   const approvals = sudoApprovals(port);
   const locks = deps.locks === null ? undefined : (deps.locks ?? locksOf());
   const holdLock = lockHolder();
+  const losses = new Losses();
   let supports = pageSupports();
 
   const connect = (req: ConnectRequest) =>
@@ -959,7 +1021,10 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         clients,
         requests,
         devices,
-        held: locks && (() => holdLock(locks)),
+        held:
+          locks &&
+          (async () => (losses.storage ? ownLock(locks) : { name: await holdLock(locks) })),
+        losses,
         locks,
         supports,
       },
@@ -988,6 +1053,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       const name = req.metadata ?? META_DB;
       const lasting = await deps.lasting?.(name);
       storage = lasting?.storage;
+      losses.use(storage, port, clients);
       const { meta, media } = await stores(overLasting(deps, lasting), name, req.media);
       const net = remotes(port, req);
       ({ transport: remote, uplink } = net);
@@ -1017,7 +1083,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         ...(media ? { media } : {}),
         onMountPending: (medium) => port.postMessage({ medium: crossable(medium) }),
         ...(await hostfsHooks(deps, req, name, askGrant)),
-        ...pageHooks(req, port),
+        ...pageHooks(req, port, losses),
         ...mountPolicy(req.processMounts),
         caStore: caStore(deps.metadata ? caDb(req) : false),
       });
@@ -1059,7 +1125,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     if (req.op === 'routes' || req.op === 'transport-traits') {
       return networkOp(await ready(), req, remote);
     }
-    if (req.op === 'dial') return dial(await ready(), req);
+    if (req.op === 'dial') return dial(await ready(), req, losses);
     if (isMountRequest(req)) return mountOp(req);
     if (req.op === 'terminal') return processes.act(req);
     if (req.op === 'run') return processes.run(req);

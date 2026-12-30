@@ -74,7 +74,7 @@ export function serveFacadePort(
 
 export function portFacadeHook(
   ask: (request: FacadeOpenRequest, port: FacadePortLike) => void,
-  gone?: Promise<unknown>,
+  gone?: Promise<unknown> | (() => Promise<unknown>),
   ports: MakePortPair = messageChannel
 ): FacadeHook {
   return (stamp: ConnectorStamp, { name }) =>
@@ -111,7 +111,7 @@ export function portFacadeHook(
         }
       });
       port1.start();
-      void gone?.then(() => {
+      void (typeof gone === 'function' ? gone() : gone)?.then(() => {
         if (closed) return;
         shut();
         reject(new Error(FACADE_GONE));

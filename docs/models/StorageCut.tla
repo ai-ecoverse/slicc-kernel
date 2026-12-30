@@ -45,7 +45,7 @@
      src/fs/lasting.ts LastingStorage.failed 6f6a52d3
      src/fs/lasting.ts LastingStorage.still e5c3b3f0
      src/fs/lasting.ts LastingStorage.answers d99bb16e
-     src/fs/lasting.ts LastingStorage.lost 576e482e
+     src/fs/lasting.ts LastingStorage.lost c5e84de8
      src/fs/lasting.ts LastingStorage.reopen e9c885b8
      src/fs/lasting.ts LastingStorage.live 50720c9d
      src/fs/lasting.ts LastingStorage.unmoved 2d7a24a9

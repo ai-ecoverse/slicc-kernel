@@ -71,7 +71,7 @@ export interface ClientHost {
 }
 
 export interface ServedClient {
-  detach(kill?: boolean): void;
+  detach(kill?: boolean, bye?: string): void;
   readonly closed: Promise<void>;
 }
 

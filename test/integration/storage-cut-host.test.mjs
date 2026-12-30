@@ -180,14 +180,32 @@ test('an OPFS folder that is mounted as a drive goes on after the loss, and a sa
   assert.equal(await client.fs.readText('/mnt/drive/f'), 'one');
   await client.fs.writeFile('/mnt/drive/f', 'two');
   assert.equal(disk.text('/drive/f'), 'two');
-  storage.plan();
-  await client.fs.writeFile('/mnt/drive/f', LARGE);
-  const at = storage.state.names.lastIndexOf('close') + 1;
-  storage.plan({ at, done: false, late: 5 });
-  await assert.rejects(client.fs.writeFile('/mnt/drive/f', 'three'), { code: 'EIO' });
+  await client.fs.mkdir('/node_modules/save');
+  const command = { abi: 'js', module: 'm.mjs' };
+  const manifest = { name: 'save', slicc: { commands: { save: command } } };
+  await client.fs.writeFile('/node_modules/save/package.json', JSON.stringify(manifest));
+  await client.fs.writeFile(
+    '/node_modules/save/m.mjs',
+    `export default async function main(ctx) {
+      const said = await ctx.fs.writeFile('/mnt/drive/f', 'x'.repeat(Number(ctx.argv[1]))).then(
+        () => 'saved',
+        (err) => err.code
+      );
+      await ctx.write(1, new TextEncoder().encode(said));
+      return 0;
+    }`
+  );
+  const save = async (size) => {
+    const { result } = await ask({ op: 'run', argv: ['save', String(size)], options: {} });
+    return new TextDecoder().decode(result.stdout);
+  };
+  assert.equal(await save(LARGE.length), 'saved');
+  storage.plan({ on: 'close', done: false, late: 5 });
+  assert.equal(await save(5), 'EIO');
   assert.equal(storage.state.cuts, 1);
-  assert.ok(['', LARGE].includes(disk.text('/drive/f')));
-  await client.fs.writeFile('/mnt/drive/f', 'four');
+  assert.ok(['', 'x'.repeat(LARGE.length)].includes(disk.text('/drive/f')));
+  const again = await attached();
+  await again.fs.writeFile('/mnt/drive/f', 'four');
   assert.equal(disk.text('/drive/f'), 'four');
   assert.equal((await ask({ op: 'umount', target: '/mnt/drive' })).error, undefined);
 });

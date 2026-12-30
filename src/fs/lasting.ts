@@ -115,6 +115,7 @@ export class LastingStorage {
   private readonly asked = new WeakMap<Link, { now: Promise<boolean>; next?: Promise<boolean> }>();
   private readonly checks: Array<(link: Link) => Promise<void>> = [];
   private readonly listeners: Array<() => void> = [];
+  private readonly losses: Array<() => void> = [];
   private readonly over = Promise.withResolvers<StorageGone>();
   readonly gone: Promise<StorageGone> = this.over.promise;
 
@@ -144,6 +145,10 @@ export class LastingStorage {
 
   check(run: (link: Link) => Promise<void>): void {
     this.checks.push(run);
+  }
+
+  onLost(listener: () => void): void {
+    this.losses.push(listener);
   }
 
   onBack(listener: () => void): void {
@@ -185,6 +190,7 @@ export class LastingStorage {
     this.link = undefined;
     this.opening = this.reopen();
     this.opening.catch(() => undefined);
+    for (const listener of this.losses) listener();
   }
 
   private async reopen(): Promise<Link> {

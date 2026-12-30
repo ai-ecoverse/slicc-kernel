@@ -20,7 +20,13 @@ import { quiet } from '../kernel/signals.ts';
 import type { TraceEvent } from '../kernel/trace.ts';
 import type { MountEntry, MountSpec } from '../mount/mount-fs.ts';
 import type { SudoReplay } from '../sudo.ts';
-import { type DialledSocket, type DialOptions, dialStream } from './dial-stream.ts';
+import {
+  type DialHandle,
+  type DialledSocket,
+  type DialOptions,
+  dialStream,
+  errorWithCode,
+} from './dial-stream.ts';
 import { type LoopbackFetchOptions, loopbackFetch } from './loopback-fetch.ts';
 import {
   type ClientCall,
@@ -265,6 +271,7 @@ class Channel {
   private readonly cdpOpen = new Set<() => void>();
   readonly facadeHooks = new Map<number, FacadeHook>();
   private readonly facadeOpen = new Set<() => void>();
+  private readonly sockets = new Set<DialHandle>();
   protocol: readonly [number, number] = PROTOCOL;
   private nextId = 0;
   private readonly port: MessagePortLike;
@@ -292,6 +299,8 @@ class Channel {
     this.cdpOpen.clear();
     for (const close of [...this.facadeOpen]) close();
     this.facadeOpen.clear();
+    for (const socket of [...this.sockets])
+      socket.fail(errorWithCode('ECONNRESET: the client is gone'));
     for (const call of this.pending.values()) call.reject(error);
     this.pending.clear();
     this.release();
@@ -312,6 +321,12 @@ class Channel {
 
   call(call: ClientCall): Promise<unknown> {
     return this.request(call).done;
+  }
+
+  socket(port: MessagePort): DialledSocket {
+    const socket = dialStream(port, () => this.sockets.delete(socket));
+    this.sockets.add(socket);
+    return socket;
   }
 
   requests: { handle(data: unknown): boolean } | undefined;
@@ -505,7 +520,7 @@ async function traceOn(
 
 async function dialOn(channel: Channel, { port, host }: DialOptions): Promise<DialledSocket> {
   const req = { op: 'dial' as const, port, ...(host ? { host } : {}) };
-  return dialStream((await since(channel, 4, 'dial', () => channel.call(req))) as MessagePort);
+  return channel.socket((await since(channel, 4, 'dial', () => channel.call(req))) as MessagePort);
 }
 
 async function spawnOn(

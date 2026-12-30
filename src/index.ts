@@ -488,8 +488,8 @@ function dialer(call: (req: KernelCall) => Promise<unknown>) {
     open.add(handle);
     return handle;
   };
-  const reset = () => {
-    for (const handle of [...open]) handle.fail(errorWithCode('ECONNRESET: the kernel is gone'));
+  const reset = (why = 'the kernel is gone') => {
+    for (const handle of [...open]) handle.fail(errorWithCode(`ECONNRESET: ${why}`));
   };
   return { dial, reset };
 }
@@ -576,6 +576,7 @@ interface PageHosts {
   policy(data: { id: number; req: ProcessMountRequest }): Promise<void>;
   medium(medium: PendingMedium): void;
   hostfs(req: HostfsRequest): Promise<void>;
+  cut(): void;
 }
 
 function hostedMessage(data: WorkerMessage, on: PageHosts): data is Exclude<WorkerMessage, Reply> {
@@ -584,6 +585,7 @@ function hostedMessage(data: WorkerMessage, on: PageHosts): data is Exclude<Work
   else if ('mountPolicy' in data) void on.policy(data.mountPolicy);
   else if ('medium' in data) on.medium(data.medium);
   else if ('hostfs' in data) void on.hostfs(data.hostfs);
+  else if ('cut' in data) on.cut();
   else return false;
   return true;
 }
@@ -611,6 +613,12 @@ function facadesInit(specs: FacadeSpecs | undefined) {
   return { facades };
 }
 
+const cutter =
+  (dials: { reset(why: string): void }, hosts: ReadonlyArray<{ cut(): void }>) => () => {
+    dials.reset('the browser cut the connection');
+    for (const host of hosts) host.cut();
+  };
+
 function facadeBridge(specs: FacadeSpecs | undefined) {
   const open = new Set<() => void>();
   let closed = false;
@@ -625,9 +633,12 @@ function facadeBridge(specs: FacadeSpecs | undefined) {
       const close = serveFacadePort(port, hook, facadeOpen, () => open.delete(close));
       open.add(close);
     },
+    cut(): void {
+      for (const close of [...open]) close();
+    },
     close(): void {
       closed = true;
-      for (const close of [...open]) close();
+      this.cut();
     },
   };
 }
@@ -644,9 +655,12 @@ function cdpBridge(hook: CdpHook | undefined) {
       const close = serveCdpPort(port, hook, cdpOpen, () => open.delete(close));
       open.add(close);
     },
+    cut(): void {
+      for (const close of [...open]) close();
+    },
     close(): void {
       closed = true;
-      for (const close of [...open]) close();
+      this.cut();
     },
   };
 }
@@ -730,6 +744,7 @@ type WorkerMessage =
   | TransportCall
   | UplinkCall
   | { ended: string }
+  | { cut: true }
   | { medium: PendingMedium }
   | { hostfs: HostfsRequest }
   | { mountPolicy: { id: number; req: ProcessMountRequest } }
@@ -1124,10 +1139,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
   const approvals = approver(options.approve, worker);
   const fail = (error: Error) => {
     dials.reset();
-    cdp.close();
-    facades.close();
-    sealed.close();
-    approvals.close();
+    for (const each of [cdp, facades, sealed, approvals]) each.close();
     failure = error;
     bridge?.close();
     uplinks?.close();
@@ -1170,7 +1182,8 @@ export async function createKernel(options: KernelOptions = {}): Promise<Kernel>
     options.onDenial?.(data.denial);
     return true;
   };
-  const hosts = { cdp, facades, policy, medium: pendingMedium, hostfs: grantHostfs };
+  const relays = { cdp, facades, cut: cutter(dials, [cdp, facades]) };
+  const hosts = { ...relays, policy, medium: pendingMedium, hostfs: grantHostfs };
   worker.addEventListener('message', ({ data }: MessageEvent<WorkerMessage>) => {
     if (aside(data)) return;
     if (approvals.handle(data)) return;

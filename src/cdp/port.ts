@@ -67,7 +67,7 @@ export function serveCdpPort(
 
 export function portCdpHook(
   ask: (request: CdpRequest, port: CdpPortLike) => void,
-  gone?: Promise<unknown>,
+  gone?: Promise<unknown> | (() => Promise<unknown>),
   ports: MakePortPair = messageChannel
 ): CdpHook {
   return (request) =>
@@ -108,7 +108,7 @@ export function portCdpHook(
       };
       port1.addEventListener('close', () => lost('the CDP host closed its port'));
       port1.start();
-      void gone?.then(() => lost('the CDP host is gone'));
+      void (typeof gone === 'function' ? gone() : gone)?.then(() => lost('the CDP host is gone'));
       ask(request, port2 as unknown as CdpPortLike);
     });
 }
