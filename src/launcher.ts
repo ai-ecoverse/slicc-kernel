@@ -6527,6 +6527,7 @@ export class Launcher {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
     nodes.saving = (path) => this.saved(path);
     nodes.syncing = (path) => this.synced(path);
+    nodes.refused = (path) => this.mounts.refused(path);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.writing = (node, on) => this.nodeWriting(node, on);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
