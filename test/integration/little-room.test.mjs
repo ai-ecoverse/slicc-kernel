@@ -8,11 +8,13 @@ import { HOSTS } from './packages.mjs';
 const GROUP = (n) =>
   `for i in $(seq ${n}); do python3 /s/sleeps.py 1 & done; for p in $(jobs -p); do wait $p || echo failed; done`;
 
+const entry = new URL('little-room-async.mjs', import.meta.url).href;
 const hook = new URL('little-room.mjs', import.meta.url).href;
 const programs = fileURLToPath(new URL('little-room-programs.mjs', import.meta.url));
 
 async function inRoom(gib, options, argv, env = {}) {
-  const asked = JSON.stringify([{ wasmMemories: { idleMs: 20_000 }, ...options }, env, ...argv]);
+  const room = { wasmMemories: { idleMs: 20_000 }, asyncProcess: { entry }, ...options };
+  const asked = JSON.stringify([room, env, ...argv]);
   const args = ['--import', hook, programs, asked];
   const { stdout } = await promisify(execFile)(process.execPath, args, {
     env: { ...process.env, ROOM_GIB: String(gib) },
@@ -22,8 +24,8 @@ async function inRoom(gib, options, argv, env = {}) {
   return JSON.parse(stdout);
 }
 
-for (const { name, options } of HOSTS.filter((host) => host.options.blocking === 'sync')) {
-  const row = (what, body) => test(`${what} (${name}, #3179)`, { timeout: 170_000 }, body);
+for (const { name, options, skip } of HOSTS) {
+  const row = (what, body) => test(`${what} (${name}, #3179)`, { timeout: 170_000, skip }, body);
 
   row('programs with a large memory start with a smaller one, or wait for room', async () => {
     for (const gib of [9, 1.5]) {
