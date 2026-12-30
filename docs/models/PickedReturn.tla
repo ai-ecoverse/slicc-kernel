@@ -14,7 +14,8 @@
    Umount   somebody unmounts the folder while it is failed.
    Save     a program saves f with the text "new", and is told that it is saved.
    Write    the next part of g. If the folder is failed, the program gets EIO and the file has missed
-            something (WriteSession.lost, FixTold); from then on each write gets EIO.
+            something (WriteSession.lost, FixTold); from then on each write gets EIO. That is so too if
+            it was refused before it reached the mount, by a question about the size (VfsNodes.refused).
    Close    if g has missed something, the close says EIO and saves nothing. Otherwise it saves g, or
             says EIO because the folder is failed.
 
@@ -34,7 +35,9 @@
      src/mount/mount-fs.ts MountTable.commit c0624c44
      src/mount/mount-fs.ts MountTable.during 1157f8b1
      src/mount/mount-fs.ts MountTable.missed 4a1b3adf
-     src/mount/mount-fs.ts MountTable.changing ec281f70
+     src/kernel/vfs-file.ts description 073691e0
+     src/mount/mount-fs.ts MountTable.refused 3ad18a59
+     src/mount/mount-fs.ts MountTable.changing b6b6f361
      src/launcher.ts Launcher.fsaDriver f15e6432
 *)
 EXTENDS Naturals

@@ -1293,10 +1293,14 @@ export class MountTable {
     try {
       return await op();
     } catch (err) {
-      const session = this.sessions.get(normalizePath(path));
-      if (session) this.missed(session);
+      this.refused(path);
       throw err;
     }
+  }
+
+  refused(path: string): void {
+    const session = this.sessions.get(normalizePath(path));
+    if (session) this.missed(session);
   }
 
   async commitUnder(prefix: string): Promise<void> {

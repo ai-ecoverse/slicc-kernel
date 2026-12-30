@@ -733,6 +733,7 @@ export class VfsNodes implements UnlinkHolder {
 
   saving: ((path: string) => Promise<void> | undefined) | undefined;
   syncing: ((path: string) => Promise<void> | undefined) | undefined;
+  refused: ((path: string) => void) | undefined;
 
   writing: ((node: VfsNode, on: boolean) => void) | undefined;
 
@@ -1637,7 +1638,13 @@ function description(
     return gate === undefined ? run() : gate.then(run);
   };
   const serial = <T>(op: () => Promise<T>) => held(() => bare(op));
+  const changing = <T>(op: () => Promise<T>) =>
+    serial(op).catch((err: unknown) => {
+      nodes?.refused?.(node.path);
+      throw err;
+    });
 
+  const appends = () => writable && ((open.statusFlags ?? 0) & O_APPEND) !== 0;
   const open: OpenFile = new OpenFile({
     ...(opts.flags & PATH_ONLY ? { pathOnly: true } : {}),
     metadataRef() {
@@ -1685,14 +1692,14 @@ function description(
       : undefined,
     write: writable
       ? (bytes) =>
-          serial(async () => {
-            if ((open.statusFlags ?? 0) & O_APPEND) offset = await node.append(bytes);
+          changing(async () => {
+            if (appends()) offset = await node.append(bytes);
             else offset += await node.pwrite(bytes, offset);
             return bytes.length;
           })
       : undefined,
     seek: (to, whence) =>
-      serial(async () => {
+      (whence === SEEK_END && appends() ? changing : serial)(async () => {
         let base = 0;
         if (whence === SEEK_CUR) base = offset;
         else if (whence === SEEK_END) base = await node.size();
@@ -1707,12 +1714,12 @@ function description(
         return node.pread(max, at);
       }),
     pwrite: (bytes, at) =>
-      serial(() => {
+      changing(() => {
         if (!writable) throw new KernelError('EBADF');
         return node.pwrite(bytes, at);
       }),
     resize: (size, grow) =>
-      serial(() => {
+      changing(() => {
         if (!writable) throw new KernelError('EBADF');
         return node.truncate(size, false, grow);
       }),
