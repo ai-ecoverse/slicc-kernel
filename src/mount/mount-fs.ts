@@ -1,5 +1,5 @@
 import { fresh } from '../bytes.ts';
-import { ancestryOf, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
+import { ancestryOf, OWN_BITS, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
 import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-bytes.ts';
 import { chain } from '../fs/owners.ts';
@@ -39,8 +39,10 @@ import {
   redirectOf,
   refusesLinks,
   type TruncateOptions,
+  UNSETTLED,
 } from '../fs/types.ts';
 import type { KeptFile, UnlinkHolder } from '../fs/unlinked.ts';
+import { Unsettled } from '../fs/unsettled.ts';
 import { view } from '../fs/view.ts';
 import { joinName, realDir, realTarget } from '../fs/walk.ts';
 import { HOLD_WRITE } from '../realm/sync-fs-wire.ts';
@@ -853,6 +855,7 @@ export type AttachMount = (spec: MountSpec, fs: KernelFs) => Promise<MountEntry>
 
 export class MountTable {
   private readonly mounts = new Map<string, Mount>();
+  readonly unsettled = new Unsettled();
   private readonly sessions = new Map<string, WriteSession>();
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
   private readonly unsaved = new Map<string, unknown>();
@@ -1696,7 +1699,7 @@ class MountFs implements KernelFs {
     real: string,
     attr?: DriverAttr
   ): void {
-    const st = attr && statOf(attr, real, mount);
+    const st = attr && this.shown(real, statOf(attr, real, mount));
     const link = attr?.kind === 'symlink' ? '' : undefined;
     const inherited = above.at(-1) as Perm;
     const last: Perm = st ? { ...permOf(st, link), ino: st.ino, there: true } : inherited;
@@ -2286,7 +2289,43 @@ class MountFs implements KernelFs {
     return copyByBytes(this, source, to, options);
   }
 
-  async createExclusive(
+  private async asked(
+    path: string,
+    owner: NewOwner | undefined,
+    make: (owner: NewOwner | undefined) => Promise<void>
+  ): Promise<void> {
+    if (!owner?.unasked) return make(owner);
+    const { unasked, ...rest } = owner;
+    const { unsettled } = this.table;
+    const opens = this.at(path) || !this.base.peered?.() ? undefined : rest.mode;
+    const open =
+      opens === undefined ? {} : { opens, open: (at: string) => this.chmod(at, opens, true) };
+    unsettled.add(path, unasked, open);
+    try {
+      await make(opens === undefined ? rest : { ...rest, mode: opens & OWN_BITS });
+    } catch (err) {
+      await unsettled.settle(unasked.id, true);
+      throw err;
+    }
+  }
+
+  private shown(path: string, st: FsStat): FsStat {
+    const { unsettled } = this.table;
+    const real = normalizePath(path);
+    if (!unsettled.has(real)) return st;
+    const opens = unsettled.opensAt(real);
+    return {
+      ...st,
+      ...(opens !== undefined && { mode: (st.mode & ~0o7777) | opens }),
+      [UNSETTLED]: true,
+    };
+  }
+
+  createExclusive(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void> {
+    return this.asked(path, owner, (given) => this.makeExclusive(path, given, into));
+  }
+
+  private async makeExclusive(
     path: string,
     owner?: NewOwner,
     into?: CheckedParent,
@@ -2302,7 +2341,10 @@ class MountFs implements KernelFs {
         [path],
         redirects,
         () => exclusive(path, owner, into),
-        ([to], n) => this.createExclusive(to as string, owner, into, n)
+        ([to], n) => {
+          this.table.unsettled.moved(real, to as string);
+          return this.makeExclusive(to as string, owner, into, n);
+        }
       );
     }
     const there = await this.lstat(path).then(
@@ -2396,6 +2438,15 @@ class MountFs implements KernelFs {
   }
 
   async lstat(path: string, options?: Reaching, redirects = 0, exact = false): Promise<FsStat> {
+    return this.shown(path, await this.lookedAt(path, options, redirects, exact));
+  }
+
+  private async lookedAt(
+    path: string,
+    options: Reaching | undefined,
+    redirects: number,
+    exact: boolean
+  ): Promise<FsStat> {
     const found = this.at(path);
     if (!found) {
       return this.based(
@@ -2441,6 +2492,15 @@ class MountFs implements KernelFs {
 
   async stat(path: string, options?: BoundOptions, redirects = 0, exact = false): Promise<FsStat> {
     if (options?.bound) return this.base.stat(path, options);
+    return this.shown(path, await this.followed(path, options, redirects, exact));
+  }
+
+  private async followed(
+    path: string,
+    options: BoundOptions | undefined,
+    redirects: number,
+    exact: boolean
+  ): Promise<FsStat> {
     const real = await this.follow(path, 0, false, options?.[reach]);
     if (this.at(real)) return this.lstat(real, options, redirects, exact);
     return this.based(
@@ -2507,7 +2567,13 @@ class MountFs implements KernelFs {
     );
   }
 
-  async mkdir(path: string, options: MkdirOptions = {}, redirects = 0): Promise<void> {
+  mkdir(path: string, options: MkdirOptions = {}): Promise<void> {
+    return this.asked(path, options.owner, (owner) =>
+      this.makeDirectory(path, owner === options.owner ? options : { ...options, owner })
+    );
+  }
+
+  private async makeDirectory(path: string, options: MkdirOptions, redirects = 0): Promise<void> {
     const found = this.at(path);
     const parentId =
       options.parent &&
@@ -2517,7 +2583,10 @@ class MountFs implements KernelFs {
         [path],
         redirects,
         () => this.base.mkdir(path, options),
-        ([to], n) => this.mkdir(to as string, options, n)
+        ([to], n) => {
+          this.table.unsettled.moved(normalizePath(path), to as string);
+          return this.makeDirectory(to as string, options, n);
+        }
       );
     }
     const { mount, rel } = found;
@@ -2730,13 +2799,14 @@ class MountFs implements KernelFs {
       this.checkAttaching(entry, { recursive: true });
       if (this.table.under(entry)) throw errnoError('EBUSY', entry);
     }
+    const moved = () => this.table.unsettled.moved(normalizePath(from), normalizePath(to));
     const a = this.at(from);
     const b = this.at(to);
     if (!a && !b) {
       return this.based(
         [from, to],
         redirects,
-        () => this.base.rename(from, to, options),
+        () => this.base.rename(from, to, options).then(moved),
         ([f, t], n) => this.rename(source(f as string), t as string, options, n)
       );
     }
@@ -2753,6 +2823,7 @@ class MountFs implements KernelFs {
     try {
       const keys = await this.renameKeys([a, b], [from, to].map(normalizePath), options?.[reach]);
       await this.ask(a.mount, { op: 'rename', from: source(a.rel), to: b.rel }, keys);
+      moved();
     } finally {
       this.table.forget(a.mount, normalizePath(from));
       this.table.forget(a.mount, normalizePath(to));
@@ -2888,6 +2959,16 @@ class MountFs implements KernelFs {
   }
 
   async ancestry(path: string): Promise<Array<Perm | undefined>> {
+    const perms = await this.permsAlong(path);
+    const names = chain(normalizePath(path));
+    return perms.map((perm, i) =>
+      perm && this.table.unsettled.has(names[i] as string)
+        ? { ...perm, mode: (perm.mode ?? OWN_BITS) & OWN_BITS }
+        : perm
+    );
+  }
+
+  private async permsAlong(path: string): Promise<Array<Perm | undefined>> {
     const names = chain(normalizePath(path));
     const first = names.findIndex((name) => this.at(name));
     if (first < 0) return ancestryOf(this.base, path);

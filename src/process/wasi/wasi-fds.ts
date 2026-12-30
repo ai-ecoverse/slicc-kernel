@@ -1762,11 +1762,12 @@ export class WasiFds {
   }
 
   created = false;
+  settles: string | undefined;
 
   private made: { st: SyncFsBridgeStat; seen: number | undefined } | undefined;
 
   private creating(path: string, mode?: number, exclusive = true): void {
-    const st = this.fs.create?.(path, mode, true, exclusive);
+    const st = this.fs.create?.(path, mode, true, exclusive, this.settles);
     this.made = st ? { st, seen: st.seen } : undefined;
     this.created = true;
   }

@@ -3,7 +3,7 @@ import { sigbit } from '../../kernel/signals.ts';
 import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
 import { E, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
-import { WasiExit, type WasiFunction, type WasiHost, wrap } from './wasi-host.ts';
+import { WasiExit, type WasiFunction, type WasiHost } from './wasi-host.ts';
 import { libcVersion } from './wasi-module.ts';
 import { kernelBits } from './wasi-sigmask.ts';
 import type { WasiSignals } from './wasi-signals.ts';
@@ -193,7 +193,7 @@ export class WasixHost {
   }
 
   sliccSpawn(): Record<string, WasiFunction> {
-    return wrap({
+    return this.host.wrap({
       posix_spawn1: (...args: number[]) => {
         const [, , , , , , , , , , , , , flags, pgid, lo, hi, out] = args;
         if (flags & ~SPAWN_FLAGS) throw new WasiError('EINVAL');
@@ -210,7 +210,7 @@ export class WasixHost {
   }
 
   imports(): Record<string, WasiFunction> {
-    const table = wrap({
+    const table = this.host.wrap({
       ...this.startupImports(),
       ...this.fdImports(),
       ...this.processImports(),
@@ -257,7 +257,7 @@ export class WasixHost {
 
   preview1(): Record<string, WasiFunction> {
     const { fds } = this.host;
-    return wrap({
+    return this.host.wrap({
       fd_renumber: (from: number, to: number) => void fds.renumber(from, to, true),
       fd_close: (fd: number) => {
         const e = fds.get(fd);

@@ -2008,6 +2008,10 @@ export class OpfsFs implements KernelFs {
     return { stored, current, next, heir };
   }
 
+  peered(): boolean {
+    return this.amongPeers();
+  }
+
   async keepRights(path: string, change: OwnerChange): Promise<boolean> {
     const found = await this.locate(path, false);
     this.refuse(found.path);

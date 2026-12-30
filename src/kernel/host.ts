@@ -4,6 +4,7 @@ import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
+import type { Unsettled } from '../fs/unsettled.ts';
 import { type AtRoot, HeldPaths, type HeldSet, type MountedFileExtent } from '../mount/mount-fs.ts';
 import { lost } from '../mount/unsaved.ts';
 import { holdsThread } from '../process/wasi/wasi-threads.ts';
@@ -124,6 +125,7 @@ export interface SpawnWasmOptions {
   dmi?: Dmi | undefined;
   admission: Admission;
   atRoot?: AtRoot;
+  unsettled?: Unsettled;
   changes?: SharedArrayBuffer;
   cwds?: SharedArrayBuffer;
   trackDirectory?: TrackDirectory;
@@ -714,6 +716,9 @@ function holdingToken(
     made: process.made,
     directoryPath: (fd, id, signal) => process.directoryPath(fd, id, signal),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
+    ...(opts.dac?.enforcing && opts.unsettled
+      ? { settle: opts.unsettled.settle.bind(opts.unsettled) }
+      : {}),
     ...(opts.links !== undefined ? { links: opts.links } : {}),
     ...(opts.fresh ? { fresh: (path: string) => opts.fresh?.(path, caller.umask()) } : {}),
     ...(opts.source ? { source: opts.source } : {}),
@@ -759,6 +764,11 @@ function holdingToken(
     revoked: (path) => holds.isRevoked(path),
     renamed: (from, to) => holds.renamed(from, to),
   });
+}
+
+function ended(token: string, { unsettled }: SpawnWasmOptions): void {
+  revokeSyncFsToken(token);
+  void unsettled?.ended(token);
 }
 
 function linksOf(opts: SpawnWasmOptions): { links?: number } {
@@ -1073,7 +1083,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     close();
     responder.dispose();
     lane?.dispose();
-    revokeSyncFsToken(token);
+    ended(token, opts);
     exit.start(worker, opts.held?.ended(holds) ?? [], settle, code);
   };
   const exitNow = (code: number): void => {

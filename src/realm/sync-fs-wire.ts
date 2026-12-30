@@ -35,6 +35,7 @@ export const SYNC_FS_OPS = [
   'access',
   'renames',
   'tops',
+  'settle',
 ] as const;
 
 export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow' | 'move';
@@ -121,6 +122,7 @@ export interface SyncFsRequest {
   exclusive?: boolean;
   keepsMode?: true;
   made?: true;
+  settles?: string;
   identity?: boolean;
   now?: boolean;
   nofollow?: boolean;
@@ -266,7 +268,8 @@ export interface SyncFsPosixBridge {
   openStat?(path: string, follow: boolean, want: number): SyncFsBridgeStat;
   readdir(path: string): string[];
   exists(path: string): boolean;
-  mkdir(path: string, mode?: number): void;
+  mkdir(path: string, mode?: number, settles?: string): void;
+  settle?(path: string, id: string, asked: boolean): void;
   rm(path: string): void;
   rename(from: string, to: string): number | undefined | void;
   link(from: string, to: string, follow?: boolean): void;
@@ -305,7 +308,8 @@ export interface SyncFsPosixBridge {
     path: string,
     mode?: number,
     opening?: boolean,
-    exclusive?: boolean
+    exclusive?: boolean,
+    settles?: string
   ): SyncFsCreated | undefined | void;
   mkfifo?(path: string, mode: number): void;
   copy?(from: string, to: string, mode: number, exclusive: boolean, keepsMode?: boolean): void;
