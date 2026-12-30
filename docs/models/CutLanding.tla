@@ -6,16 +6,17 @@
 
    s and t are what is at S and T: "mine", "peer", "folder" or "none"; in is what is in the folder under
    the old name, "mine" or "theirs". gen counts the storage processes, conn is the one A is connected to.
-   A knows its file by the size and time that it had right before the move (stamped).
+   A knows its file by the size that it had right before the move (stamped). A file that lands in a folder
+   is a copy in WebKit and gets a new time.
 
    Send, Do, Answer    the move (LastingFile.move). Without a result it says "done" also if it was cut.
    Landed   A asks what is at T (landed). Only a living process answers. A file: the move is done. A
             folder: A looks inside (checkLanding). FixAsk: without it, "done" is believed. FixStamp: only
-            a file with its size and time is its own; without it, any file of the old name is.
+            a file of its size is its own; without it, any file of the old name is.
    Back     the file in the folder goes back to S, if S is free. Else it stays, and A says EISDIR.
    BackLook A asks what is at S. FixProve: without it, the way back is believed.
-   Reopen, Look   after a loss A connects again and looks at the disk (unmoved). Its file is at S: it
-            moves it again. A file at T: done. Neither: FixInside: it looks into a folder at T and takes
+   Reopen, Look   after a loss A connects again and looks at the disk (unmoved). Its file is at S: if a
+            folder is at T, that is EISDIR, else it moves it again. A file at T: done. Neither: FixInside: it looks into a folder at T and takes
             back its own file. Without it, or if another file is at S, it
             can't tell and says EIO.
    Folder, Peer   another page makes a folder at T, or a file at S, once, as soon as there is none.
@@ -25,17 +26,18 @@
    if another page did more than to make a folder. Kept: the file is always somewhere, unless it was removed,
    and the other page's file stays where it is. Live: A answers in the end.
 
-   Left out: files in the hidden folder, whose names nobody else has: they need no size and time.
+   Left out: files in the hidden folder, whose names nobody else has: they need no size.
+   Another page's file in the folder that has the same name and size: it is taken for A's.
    Someone who changes or moves the file in the folder. Something that comes to S between the look and the way
    back, as in RenameMeets.
 
    Code (compared with this model; `npm run models -- --stamp CutLanding` after comparing again):
-     src/fs/landing.ts checkLanding 92bc9aed
+     src/fs/landing.ts checkLanding b53e9ca6
      src/fs/lasting.ts LastingFile.stamped 9166048b
-     src/fs/lasting.ts LastingFile.landed 56eee34d
+     src/fs/lasting.ts LastingFile.landed 4cccd6f4
      src/fs/lasting.ts Lasting.move 00fe0940
      src/fs/lasting.ts LastingStorage.change 5820798c
-     src/fs/lasting.ts LastingStorage.unmoved 3331f289
+     src/fs/lasting.ts LastingStorage.unmoved 27bc0b5c
 *)
 EXTENDS Naturals
 
@@ -85,7 +87,7 @@ BackLook == /\ a = "backlook" /\ a' = (IF Dead THEN "cut" ELSE "EISDIR")
 
 Reopen == /\ a = "cut" /\ a' = "look" /\ conn' = gen /\ UNCHANGED <<Disk, gen, did, Others>>
 Look == /\ a = "look"
-        /\ a' = (IF Dead THEN "cut" ELSE IF s = "mine" THEN "send"
+        /\ a' = (IF Dead THEN "cut" ELSE IF s = "mine" THEN (IF t = "folder" THEN "EISDIR" ELSE "send")
                  ELSE IF t = "mine" THEN "ok"
                  ELSE IF FixInside /\ s = "none" /\ t = "folder" /\ Own THEN "back" ELSE "EIO")
         /\ UNCHANGED <<Disk, gen, conn, did, Others>>

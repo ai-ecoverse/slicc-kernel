@@ -3,11 +3,6 @@ export interface Spot {
   name: string;
 }
 
-export interface FileStamp {
-  size: number;
-  lastModified: number;
-}
-
 type Movable = FileSystemFileHandle & {
   move(parent: FileSystemDirectoryHandle, name: string): Promise<void>;
 };
@@ -24,20 +19,18 @@ export async function fileAt({ dir, name }: Spot): Promise<Movable | 'folder' | 
   }
 }
 
-async function ours(spot: Spot, stamp: FileStamp | undefined): Promise<Movable | undefined> {
+async function ours(spot: Spot, size: number | undefined): Promise<Movable | undefined> {
   const file = await fileAt(spot);
   if (file === undefined || file === 'folder') return undefined;
-  if (stamp === undefined) return file;
-  const { size, lastModified } = await file.getFile();
-  return size === stamp.size && lastModified === stamp.lastModified ? file : undefined;
+  return size === undefined || (await file.getFile()).size === size ? file : undefined;
 }
 
-export async function checkLanding(from: Spot, to: Spot, stamp?: FileStamp): Promise<void> {
+export async function checkLanding(from: Spot, to: Spot, size?: number): Promise<void> {
   if ((await fileAt(to)) !== 'folder') return;
   const folder = await to.dir.getDirectoryHandle(to.name);
-  const inside = await ours({ dir: folder, name: from.name }, stamp);
+  const inside = await ours({ dir: folder, name: from.name }, size);
   if (!inside) {
-    if (!(await ours(from, stamp))) return;
+    if (!(await ours(from, size))) return;
   } else if ((await fileAt(from)) === undefined) {
     await inside.move(from.dir, from.name);
     await fileAt(from);

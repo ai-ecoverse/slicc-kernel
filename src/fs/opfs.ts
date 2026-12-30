@@ -4241,7 +4241,8 @@ export class OpfsFs implements KernelFs {
       const folder = source.handle?.kind === 'directory';
       if (target && (target.kind === 'directory') !== folder)
         return fsError(folder ? 'ENOTDIR' : 'EISDIR', to);
-      return folder ? err : RETRY;
+      if (folder) return err;
+      return (domName ?? name) === 'InvalidModificationError' ? fsError('EISDIR', to) : RETRY;
     } catch (why) {
       return missing(why) ? why : err;
     }

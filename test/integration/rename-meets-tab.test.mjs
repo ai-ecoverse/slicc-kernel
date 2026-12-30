@@ -245,12 +245,12 @@ test('a file that landed in a folder goes back only to a name that is free (#312
   await checkLanding({ dir, name: 'f' }, { dir, name: 'none' });
 });
 
-test('a look that breaks off at any step is finished by the next one, and only a file with the same stamp is taken back (#3125)', async () => {
+test('a look that breaks off at any step is finished by the next one, and only a file of the same size is taken back (#3125)', async () => {
   const placed = async (options) => {
     const disk = webkitDisk();
     const dir = await disk.tab().root.getDirectoryHandle('d', { create: true });
     const file = await dir.getFileHandle('f', { create: true });
-    const { size, lastModified } = await file.getFile();
+    const { size } = await file.getFile();
     const folder = await dir.getDirectoryHandle('new', { create: true });
     await file.move(dir, 'new');
     const mine = await disk.tab(options).root.getDirectoryHandle('d');
@@ -259,28 +259,55 @@ test('a look that breaks off at any step is finished by the next one, and only a
       folder,
       from: { dir: mine, name: 'f' },
       to: { dir: mine, name: 'new' },
-      stamp: { size, lastModified },
+      size,
     };
   };
   const refused = { name: 'InvalidModificationError' };
   for (let at = 2; ; at++) {
     let steps = 0;
-    const { disk, from, to, stamp } = await placed({
+    const { disk, from, to, size } = await placed({
       before: async () => {
         if (++steps === at) throw new DOMException('Connection is lost', 'UnknownError');
       },
     });
-    const first = await checkLanding(from, to, stamp).catch((err) => err.name);
+    const first = await checkLanding(from, to, size).catch((err) => err.name);
     const broke = steps >= at;
     steps = at;
     if (broke) assert.equal(first, 'UnknownError', `step ${at}`);
-    await assert.rejects(checkLanding(from, to, stamp), refused, `step ${at}`);
+    await assert.rejects(checkLanding(from, to, size), refused, `step ${at}`);
     assert.deepEqual(disk.names(), ['/d/f'], `step ${at}`);
     if (!broke) break;
   }
   const other = await placed();
-  await checkLanding(other.from, other.to, { ...other.stamp, size: 7 });
+  await checkLanding(other.from, other.to, 7);
   assert.deepEqual(other.disk.names(), ['/d/new/f']);
+});
+
+test('a rename whose file comes back out of a folder is EISDIR, though the folder is always gone by then (#3125)', async () => {
+  const disk = webkitDisk();
+  const page = disk.tab().root;
+  let landings = 0;
+  const fs = await tabs(
+    disk,
+    true
+  )({
+    before: async (name, path) => {
+      if (name !== 'move' && !(landings > 0 && name === 'getFileHandle' && path === '/d/f')) return;
+      const dir = await page.getDirectoryHandle('d');
+      if (path === '/d/f' && name === 'move') {
+        landings++;
+        await dir.getDirectoryHandle('new', { create: true });
+      } else if (name === 'getFileHandle' && disk.names().includes('/d/f'))
+        await dir.removeEntry('new', { recursive: true }).catch(() => {});
+    },
+  });
+  await fs.mkdir('/d');
+  await fs.writeFile('/d/f', 'mine');
+  landings = 0;
+  await assert.rejects(fs.rename('/d/f', '/d/new'), { code: 'EISDIR' });
+  assert.equal(landings, 1);
+  assert.deepEqual(disk.names(), ['/d/f']);
+  assert.equal(await fs.exists('/d/new'), false);
 });
 
 test('a rename that keeps failing for no reason to be found is EIO in the end (#3125)', async (t) => {

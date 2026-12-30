@@ -1,5 +1,5 @@
 import { WakingLimits } from '../waking-limit.ts';
-import { checkLanding, type FileStamp, fileAt, type Spot } from './landing.ts';
+import { checkLanding, fileAt, type Spot } from './landing.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 import { UNLINKED_DIR } from './unlinked.ts';
@@ -17,6 +17,11 @@ type Movable = Native & { move(dir: FileSystemDirectoryHandle, name: string): Pr
 type SyncFile = FileSystemFileHandle & {
   createSyncAccessHandle(options?: object): Promise<object>;
 };
+
+interface FileStamp {
+  size: number;
+  lastModified: number;
+}
 
 interface Moved {
   kind: Native['kind'];
@@ -325,8 +330,8 @@ export class LastingStorage {
     const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
     if (uniquelyNamed(to)) return !target;
     if (!source && target) return false;
-    if (!source && kind === 'file')
-      await checkLanding(await spotAt(link.root, from), await spotAt(link.root, to), stamp);
+    if (!target && kind === 'file')
+      await checkLanding(await spotAt(link.root, from), await spotAt(link.root, to), stamp?.size);
     if (uniquelyNamed(from)) return source !== undefined;
     if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
     const [mine, theirs] = [await this.stampOf(link, source), await this.stampOf(link, target)];
@@ -442,7 +447,7 @@ export class LastingFile extends Lasting<FileSystemFileHandle> {
   protected override async landed(link: Link, to: Spot, stamp?: FileStamp): Promise<unknown> {
     if ((await fileAt(to)) === 'folder') {
       this.native = undefined;
-      await checkLanding(await spotAt(link.root, this.at), to, stamp);
+      await checkLanding(await spotAt(link.root, this.at), to, stamp?.size);
     }
     return PROVED;
   }
