@@ -10,6 +10,7 @@ import {
   driverVersionError,
   type KernelDriverHello,
   type MountRequestInfo,
+  type PathKeys,
 } from './protocol.ts';
 
 export type {
@@ -19,6 +20,7 @@ export type {
   DriverOwner,
   DriverStatfs,
   MountRequestInfo,
+  PathKeys,
 } from './protocol.ts';
 
 import { fresh } from '../bytes.ts';
@@ -48,7 +50,7 @@ export interface FilesystemHandlers {
     parentId: number | string,
     kind: 'file' | 'fifo',
     owner?: DriverOwner
-  ): Promise<void>;
+  ): Promise<unknown>;
   mkdir(path: string, owner?: DriverOwner, parentId?: number | string): Promise<void>;
   rmdir(path: string): Promise<void>;
   unlink(path: string): Promise<void>;
@@ -60,11 +62,14 @@ export interface FilesystemHandlers {
   setattr?(path: string, attr: DriverSetAttr, alive?: () => void): Promise<void>;
   statfs?(): Promise<DriverStatfs>;
   nofollow?: PathHandlers;
+  keyed?(keys: PathKeys): PathHandlers;
+  opened?(fh: number): Promise<DriverAttr>;
+  setOpened?(fh: number, attr: Pick<DriverSetAttr, 'size' | 'mtime'>): Promise<void>;
 }
 
 export type PathHandlers = Omit<
   FilesystemHandlers,
-  'mount' | 'read' | 'write' | 'release' | 'statfs' | 'nofollow'
+  'mount' | 'read' | 'write' | 'release' | 'statfs' | 'nofollow' | 'keyed' | 'opened' | 'setOpened'
 >;
 
 export interface DriverSetAttr {
@@ -166,7 +171,28 @@ function handlersFor(
   if (!req.nofollow) return h;
   if (caps.nofollow !== true || !h.nofollow)
     throw fsError('ENOTSUP', 'this driver has no nofollow');
+  if (req.keys) {
+    if (!caps.checkedPaths || !h.keyed) throw fsError('ENOTSUP', 'this driver checks no parents');
+    return h.keyed(req.keys) as FilesystemHandlers;
+  }
   return h.nofollow as FilesystemHandlers;
+}
+
+function setOpened(
+  h: FilesystemHandlers,
+  { fh, size, mtime }: Extract<DriverRequest, { op: 'set-opened' }>,
+  caps: DriverCapabilities
+): Promise<void> {
+  if (!caps.setattrByHandle || !h.setOpened) throw fsError('ENOTSUP');
+  return h.setOpened(fh, {
+    ...(size !== undefined && { size }),
+    ...(mtime !== undefined && { mtime }),
+  });
+}
+
+function opened(h: FilesystemHandlers, fh: number): Promise<DriverAttr> {
+  if (!h.opened) throw fsError('ENOTSUP');
+  return h.opened(fh);
 }
 
 async function dispatch(
@@ -202,6 +228,10 @@ async function dispatch(
       return h.write(req.fh, req.offset, req.bytes, alive);
     case 'release':
       return h.release(req.fh, alive);
+    case 'opened':
+      return opened(h, req.fh);
+    case 'set-opened':
+      return setOpened(h, req, caps);
     case 'create-checked':
       return checkedCreate(h, req, caps);
     case 'mkdir':

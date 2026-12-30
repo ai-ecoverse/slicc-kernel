@@ -8,6 +8,7 @@ import {
   type DriverReply,
   driverVersionError,
   type MountRequestInfo,
+  type PathKeys,
 } from './protocol.ts';
 
 export interface DriverPortLike {
@@ -150,11 +151,14 @@ export class DriverConnection {
     return new DriverConnection(port, hello.capabilities ?? {}, waiting, timeoutMs, heard, options);
   }
 
-  straight(call: DriverCall, transfer: Transferable[] = []): Promise<unknown> {
-    return this.call({ ...call, nofollow: true }, transfer);
+  straight(call: DriverCall, transfer: Transferable[] = [], keys?: PathKeys): Promise<unknown> {
+    return this.call({ ...call, nofollow: true, ...(keys && { keys }) }, transfer);
   }
 
-  call(call: DriverCall & { nofollow?: true }, transfer: Transferable[] = []): Promise<unknown> {
+  call(
+    call: DriverCall & { nofollow?: true; keys?: PathKeys },
+    transfer: Transferable[] = []
+  ): Promise<unknown> {
     if (this.capabilities.anyName || 'fh' in call) return this.send(call, transfer);
     let named: DriverCall;
     try {

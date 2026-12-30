@@ -65,6 +65,8 @@ export interface FsStat {
   fid?: string;
   nlink?: number;
   dev?: number;
+  keyed?: true;
+  justMade?: true;
   readonly?: boolean;
   maxFile?: number;
   metered?: true;
