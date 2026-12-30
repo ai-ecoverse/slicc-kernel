@@ -2686,6 +2686,8 @@ class Turn {
   }
 
   take(name: string, call: () => number): number {
+    if (name === 'umask') return call();
+    this.imported++;
     const asks = this.due !== undefined && ASKS.has(name);
     if (!asks) this.settled(false);
     const said = call();
@@ -2698,7 +2700,6 @@ function wrap(table: Record<string, WasiFunction>, turn: Turn): Record<string, W
   const out: Record<string, WasiFunction> = {};
   for (const [name, fn] of Object.entries(table)) {
     out[name] = (...args: never[]) => {
-      turn.imported++;
       try {
         return turn.take(name, () => fn(...args) ?? E.SUCCESS);
       } catch (e) {

@@ -158,9 +158,19 @@ function plainRoot(t) {
 }
 
 const ROOTS = {
-  'a root as Chrome has it': (t, options) => createNodeKernel({ root: plainRoot(t), ...options }),
-  'a root as WebKit has it': (_, options) => createKernelOn(webkitDisk(), options),
-  'a root of Node': (_, options) => createNodeKernel(options),
+  'a root as Chrome has it': (t, options) => {
+    const root = plainRoot(t);
+    return [root, createNodeKernel({ root, ranged: true, ...options })];
+  },
+  'a root as WebKit has it': (_, options) => {
+    const disk = webkitDisk();
+    const tab = disk.tab();
+    return [tab.root, createKernelOn(disk, options, tab)];
+  },
+  'a root of Node': (_, options) => {
+    const root = memoryRoot();
+    return [root, createNodeKernel({ root, ...options })];
+  },
 };
 
 async function command(kernel, name, abi, file, bytes) {
@@ -181,7 +191,8 @@ async function prepared(
   meta = new TightMeta()
 ) {
   t.mock.method(console, 'warn', () => {});
-  const kernel = await boot(t, { meta, users: 'enforce', ...options });
+  const [root, booting] = boot(t, { meta, users: 'enforce', ...options });
+  const kernel = await booting;
   t.after(() => kernel.terminate());
   for (const name of ['wasm-bash', 'wasm-coreutils', ...packages]) await install(kernel, name);
   await command(kernel, 'jsmk', 'js', 'main.mjs', JS);
@@ -202,7 +213,14 @@ async function prepared(
       await sleep(10);
     }
   };
-  return { kernel, meta, as, until };
+  const stored = async (path) => {
+    const names = path.split('/').filter(Boolean);
+    const name = names.pop();
+    let dir = root;
+    for (const at of names) dir = await dir.getDirectoryHandle(at);
+    return (await (await dir.getFileHandle(name)).getFile()).size;
+  };
+  return { kernel, meta, as, until, stored };
 }
 
 const KILL =
@@ -243,21 +261,30 @@ for (const [root, boot] of Object.entries(ROOTS).slice(0, 2))
 const python = (kernel, how, cwd = '/srv/own') =>
   kernel.run(['python3', '-c', PYTHON, ...how], { user: 'alice', cwd });
 
+const REFUSALS = {
+  'at once': {
+    refused: 'open write No-space-left-on-device close ',
+    later: ['open write No-space-left-on-device write close ', 'mine'],
+  },
+  'when it is closed': {
+    refused: 'open write close No-space-left-on-device ',
+    later: ['open write write close ', 'minemine'],
+  },
+};
+
 for (const [root, boot] of Object.entries(ROOTS))
   for (const [host, options] of [HOSTS[0], HOSTS[2]])
     test(
       `a file whose mode a WASIX program can't store takes no byte before it is stored, is closed to others until then, and is gone once the program ends without it: ${host}, ${root}`,
       timed(options),
       async (t) => {
-        const { kernel, meta, as, until } = await prepared(t, boot, options);
-        const physical = async () => {
-          meta.full = false;
-          return (await as('root', 'stat -c %s new', '/srv/own')).stdout;
-        };
+        const { kernel, meta, as, until, stored } = await prepared(t, boot, options);
+        const { refused, later } =
+          REFUSALS[root.includes('WebKit') ? 'at once' : 'when it is closed'];
         for (const how of [[], ['thread']]) {
           meta.full = true;
-          const refused = await python(kernel, how);
-          assert.equal(refused.stdout, 'open write No-space-left-on-device close ', refused.stderr);
+          const { stdout: said, stderr } = await python(kernel, how);
+          assert.equal(said, refused, stderr);
           await until(async () => (await names(as, '/srv/own')) === 'key\n');
 
           const running = python(kernel, [...how, 'waits']);
@@ -268,12 +295,12 @@ for (const [root, boot] of Object.entries(ROOTS))
           await sleep(100);
           const seen = await as('bob', 'cat new', '/srv/own');
           assert.deepEqual([seen.stdout, seen.status], ['', 1]);
-          assert.equal(await physical(), '0\n');
+          assert.equal(await stored('/srv/own/new'), 0);
+          meta.full = false;
           assert.deepEqual(await as('root', 'touch /tmp/go'), OK);
-          const { stdout } = await running;
-          assert.equal(stdout, 'open write No-space-left-on-device write close ');
+          assert.equal((await running).stdout, later[0]);
           assert.equal((await as('bob', LOOK, '/srv/own')).stdout, '-rw------- alice\n');
-          assert.equal((await as('alice', 'cat new; rm new', '/srv/own')).stdout, 'mine');
+          assert.equal((await as('alice', 'cat new; rm new', '/srv/own')).stdout, later[1]);
           assert.deepEqual(await as('root', 'rm /tmp/go'), OK);
 
           meta.full = true;
@@ -364,7 +391,7 @@ async function twoTabs(t) {
     }
   };
   const meta = new TightMeta(Number.POSITIVE_INFINITY, entries);
-  const mine = await prepared(t, boot, {}, [], meta);
+  const mine = await prepared(t, (...how) => [root, boot(...how)], {}, [], meta);
   const other = await boot(t, { meta: new MemoryMeta(Number.POSITIVE_INFINITY, entries) });
   t.after(() => other.terminate());
   return { ...mine, other };
@@ -390,7 +417,7 @@ const MEANWHILE = {
   },
   'makes it too': {
     act: (other) =>
-      other.run(['bash', '-c', 'umask 027; set -C; echo theirs > new'], {
+      other.run(['bash', '-c', 'umask 027; echo theirs | dd of=new conv=excl status=none'], {
         user: 'alice',
         cwd: '/srv/own',
       }),

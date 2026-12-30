@@ -194,6 +194,29 @@ for (const [what, argv] of Object.entries(PRIVATE))
     }
   );
 
+test(
+  'nobody else enters a folder that os.mkdir() makes with mode 700 right before its mode is stored',
+  TIMEOUT,
+  async (t) => {
+    const { cone, guest, meta } = await started(t);
+    const cwd = `${TOP}/right-before`;
+    await cone.run(['mkdir', '-m', '777', cwd], { cwd: '/' });
+    const enter = async () => (await guest.run(['bash', '-c', ENTER], { cwd })).stdout;
+    const said = [];
+    const update = meta.update.bind(meta);
+    meta.update = async (path, change) => {
+      const [row] = await meta.get([path]);
+      const mode = path === `${cwd}/dir` && change(row)?.mode;
+      if (mode === 0o700 && row?.mode !== mode) said.push(await enter());
+      return update(path, change);
+    };
+    const made = await cone.run(PRIVATE['os.mkdir() with mode 700'], { cwd });
+    assert.deepEqual([made.status, made.stderr, said], [0, '', ['']]);
+    assert.equal((await cone.run(['chmod', '755', 'dir'], { cwd })).status, 0);
+    assert.equal(await enter(), 'entered\n');
+  }
+);
+
 for (const [what, argv] of Object.entries(DEFAULT))
   test(
     `${what} makes a file that another user can open at every step, like a lock file or in make -j`,
