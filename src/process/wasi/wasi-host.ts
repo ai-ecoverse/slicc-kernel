@@ -7,7 +7,7 @@ import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
 import { localCpuNanos } from '../../kernel/cpu-clock.ts';
 import { type Cred, type CredChange, MAX_GROUPS } from '../../kernel/cred.ts';
-import { DEVICE_NAME, type DeviceMetaChange } from '../../kernel/devices.ts';
+import type { DeviceMetaChange } from '../../kernel/devices.ts';
 import type { DeviceMeta, KernelFdKind } from '../../kernel/fd-table.ts';
 import { followingCwd, type HeldCwd } from '../../kernel/held-cwd.ts';
 import type { ProcOwner } from '../../kernel/proc-info.ts';
@@ -1239,7 +1239,8 @@ export class WasiHost {
     return (
       (ref.entry.type === 'dir' && ref.entry.held === true) ||
       ref.kind === 'file' ||
-      this.serialFd(ref)
+      ref.kind === 'tty' ||
+      ref.entry.type === 'device'
     );
   }
 
@@ -2312,18 +2313,7 @@ export class WasiHost {
     );
   }
 
-  private serialFd({ fd, kind }: FdRef): boolean {
-    if (kind !== 'tty') return false;
-    const { terminal } = this.o.kernel.call({ op: 'fd-info', fd }) as FdInfo;
-    return terminal?.startsWith('/dev/') === true && DEVICE_NAME.test(terminal.slice(5));
-  }
-
-  private devChange(
-    path: string,
-    follow: boolean,
-    change: DeviceMetaChange,
-    plain: () => void
-  ): void {
+  devChange(path: string, follow: boolean, change: DeviceMetaChange, plain: () => void): void {
     const dev = {
       json: (req: Parameters<WasiHost['o']['kernel']['call']>[0]) => this.o.kernel.call(req),
     };

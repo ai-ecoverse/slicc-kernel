@@ -89,7 +89,14 @@ import {
 } from './children.ts';
 import type { ClipboardBroker, ClipboardChannel, ClipboardStamp } from './clipboard.ts';
 import { type Cred, type CredChange, changeCred, copyCred, ROOT } from './cred.ts';
-import type { DeviceMetaChange, DeviceNodes, DeviceStamp } from './devices.ts';
+import {
+  BUILTIN_PERM,
+  changedPerm,
+  type DeviceMetaChange,
+  type DeviceNodes,
+  type DeviceStamp,
+  TERMINAL_PATH,
+} from './devices.ts';
 import type { DirectoryTickets } from './directory-tickets.ts';
 import type { Dmi } from './dmi.ts';
 import { EMBEDDER_PATH, type EmbedderBroker, type EmbedderCaller } from './embedder.ts';
@@ -2068,15 +2075,23 @@ export class WasmProcess {
   }
 
   private devMeta(path: string, change: DeviceMetaChange): SyncFsResult {
-    if (
-      (deviceAt(path) || path === '/dev/ptmx' || ptsNumber(path) !== undefined) &&
-      'mtimeMs' in change
-    )
-      return this.devTimes(path, change);
+    const builtin = deviceAt(path) !== undefined || path === '/dev/ptmx' || path === '/dev/tty';
+    if (builtin || TERMINAL_PATH.test(path)) {
+      if ('mtimeMs' in change) return this.devTimes(path, change);
+      if (builtin) changedPerm({ ...BUILTIN_PERM, path }, change, this.guarded());
+      else this.terminalMeta(this.terminalByName(path), path, change);
+      return { ok: true, kind: 'void' };
+    }
     const devices = this.options.devices;
     if (!devices) throw new KernelError('ENOENT');
     devices.meta(path, change, this.guarded());
     return { ok: true, kind: 'void' };
+  }
+
+  private terminalMeta(tty: KernelTty, path: string, change: DeviceMetaChange): void {
+    const mode = ptsNumber(path) === undefined ? BUILTIN_PERM.mode : 0o620;
+    const now = tty.owner ?? { ...BUILTIN_PERM, mode };
+    tty.owner = changedPerm({ ...now, path }, change, this.guarded());
   }
 
   private async devIoctl(
@@ -3863,6 +3878,15 @@ export class WasmProcess {
     return fs.stat(this.heldPath(vfs));
   }
 
+  private specialPerm(file: KernelFile, change: DeviceMetaChange) {
+    const { heldMeta, pty, tty } = file;
+    if (heldMeta && 'device' in heldMeta) return this.devMeta(`/dev/${heldMeta.device}`, change);
+    if (pty) return this.devMeta('/dev/ptmx', change);
+    if (!tty) return undefined;
+    this.terminalMeta(tty, tty.name ?? '/dev/tty', change);
+    return { ok: true, kind: 'void' } as const;
+  }
+
   private specialFileMetadata(open: OpenFile, req: VfsSyscall) {
     if (!changesDirectory(req)) return undefined;
     const dir = directories.get(open);
@@ -3888,7 +3912,10 @@ export class WasmProcess {
       };
       return this.replacements?.metadata ? this.replacements.metadata(path, apply) : apply();
     }
-    if (req.op !== 'fd-utimes') return undefined;
+    if (req.op !== 'fd-utimes') {
+      const { op: _, fd: __, ...change } = req;
+      return this.specialPerm(file, change);
+    }
     if (!file.stat && file.clock && file.clockOwner) {
       file.clock.update(req, file.clockOwner, 'pipe', this.guarded());
       return { ok: true, kind: 'void' } as const;
