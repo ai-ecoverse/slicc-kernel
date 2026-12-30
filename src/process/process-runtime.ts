@@ -221,8 +221,8 @@ export function kernelSys(transport: SyncSabTransport): ProcessSys & PtyKernel &
       const n = json(call(req, `fd-write ${fd}`, ownedBuffer(body, bytes)));
       return typeof n === 'number' ? n : bytes.length;
     },
-    close(fd) {
-      call({ op: 'fd-close', fd }, `fd-close ${fd}`);
+    close(fd, quiet) {
+      call({ op: 'fd-close', fd, ...(quiet && { quiet }) }, `fd-close ${fd}`);
     },
     pipe() {
       return json(call({ op: 'fd-pipe' }, 'fd-pipe')) as [number, number];

@@ -53,6 +53,8 @@ const SAID = [
 
 const WASIX_IMPORT = '(import "wasix_32v1" "proc_id" (func $pid (param i32) (result i32)))';
 
+const ATTRIBUTES_KEPT_MS = 1000;
+
 const probes = new Map();
 
 async function wasiProbe(extra) {
@@ -140,6 +142,17 @@ async function mounted(t, options, hosts) {
 const opens = (host, path) => host.calls.filter((c) => c.op === 'open' && c.path === path);
 const creates = (host, path) => opens(host, path).filter((c) => c.create);
 
+function replacedBeforeEach(host, folder, name) {
+  const keys = [];
+  const swap = () => {
+    keys.push(host.keyOf(folder));
+    host.replace(folder);
+    host.before(`${folder}/${name}`, swap);
+  };
+  host.before(`${folder}/${name}`, swap);
+  return keys;
+}
+
 const RUNTIMES = [
   ['with its glue, JS, WASI and WASIX', {}, ['js', 'sync-js', 'wasi', 'wasix', 'coreutils']],
   ["with emscripten: 'kernel'", { emscripten: 'kernel' }, ['coreutils']],
@@ -174,17 +187,17 @@ for (const [name, options, routes] of RUNTIMES)
         route
       );
       assert.deepEqual(host.list(`shared/${route}`), ['made'], route);
-      host.before(`shared/${route}/late`, () => host.replace(`shared/${route}`));
+      const replaced = replacedBeforeEach(host, `shared/${route}`, 'late');
       assert.equal(await create[route](`/mnt/h/shared/${route}/late`), 'ESTALE', route);
+      assert.equal(replaced[0], parent, route);
       const late = opens(host, `shared/${route}/late`);
-      assert.ok(late.length > 0, route);
+      assert.equal(late.length, replaced.length, route);
       assert.deepEqual(
-        late.filter((c) => c.parent !== parent || !c.exclusive),
+        late.filter((c, i) => !replaced.slice(0, i + 1).includes(c.parent) || !c.exclusive),
         [],
         route
       );
       assert.deepEqual(host.list(`shared/${route}`), [], route);
-      assert.deepEqual(host.list(`shared/${route}-old`), ['made'], route);
       assert.equal(await create[route](`/mnt/l/shared/${route}`), 'EACCES', route);
       assert.equal(await create[route](`/mnt/l/${route}`), 'ok', route);
       assert.deepEqual(opens(legacy, `shared/${route}`), [], route);
@@ -196,6 +209,42 @@ for (const [name, options, routes] of RUNTIMES)
     }
     assert.equal(host.held(), 0);
     assert.equal(legacy.held(), 0);
+  });
+
+for (const [name, options, routes] of RUNTIMES.filter(([, , all]) => all.includes('wasi')))
+  test(`a WASI program whose folder is replaced makes its file in the new folder only after the kernel has looked at that one, ${name} (#2798)`, async (t) => {
+    const host = memoryHost(serveHostfsPort, { creates: true });
+    t.after(() => host.close());
+    const { create } = await mounted(
+      t,
+      { ...options, users: 'enforce' },
+      { project: () => host.grant() }
+    );
+    for (const route of routes.filter((r) => r.startsWith('wasi'))) {
+      host.make(route);
+      const old = host.keyOf(route);
+      const late = `${route}/late`;
+      let refused = false;
+      host.before(late, () => host.replace(route));
+      host.during(async ({ op, path }) => {
+        if (op !== 'open' || path !== late || refused) return;
+        refused = true;
+        await new Promise((resolve) => setTimeout(resolve, ATTRIBUTES_KEPT_MS + 100));
+      });
+      assert.equal(await create[route](`/mnt/h/${late}`), 'ok', route);
+      const calls = host.calls.filter((c) => c.path === route || (c.path === late && c.create));
+      const looked = calls.findLastIndex((c) => c.op === 'stat');
+      const asked = calls.flatMap((c, i) => (c.op === 'open' ? [[c.parent, i > looked]] : []));
+      assert.deepEqual(
+        asked,
+        [
+          [old, false],
+          [host.keyOf(route), true],
+        ],
+        route
+      );
+      assert.deepEqual([host.list(route), host.list(`${route}-old`)], [['late'], []], route);
+    }
   });
 
 test("a checked hostfs create leaves a file that appeared meanwhile untouched, and the folder's owner creates as before (#2798)", async (t) => {

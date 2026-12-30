@@ -72,8 +72,10 @@ import {
   type DirectoryRoute,
   HOLD_CREATED,
   HOLD_CURRENT,
+  HOLD_QUIET,
   HOLD_READ,
   HOLD_RELOOKUP,
+  HOLD_SYNC,
   HOLD_WRITE,
   type SyncFsOp,
   type SyncFsRequest,
@@ -589,7 +591,11 @@ function validHandle(entry: SyncFsTokenEntry, req: SyncFsRequest): boolean {
   if (req.op === 'stat' || req.op === 'kept' || (req.op === 'access' && req.arg2 === 'resize'))
     return true;
   if (req.op === 'hold')
-    return req.mode === 2 || ((req.mode === 0 || req.mode === 1) && (access & HOLD_WRITE) !== 0);
+    return (
+      ((req.mode as number) & ~HOLD_QUIET) === 2 ||
+      req.mode === HOLD_SYNC ||
+      ((req.mode === 0 || req.mode === 1) && (access & HOLD_WRITE) !== 0)
+    );
   if (CHOWN_OPS.has(req.op)) return access !== 0;
   const need = CONTENT_NEEDS.get(req.op);
   return need !== undefined && (access & need) === need;
@@ -725,6 +731,10 @@ const ACCESS_BITS = HOLD_READ | HOLD_WRITE;
 async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest) {
   const mode = req.mode ?? 0;
   const [on, open] = [(mode & 1) === 1, (mode & 2) === 2];
+  if (mode === HOLD_SYNC) {
+    await entry.synced?.(path);
+    return done;
+  }
   const claims = claimsOf(entry);
   if (req.handle === undefined && entry.confined && !(claims && on && open)) {
     const shown = async () => entry.confined?.content(path, !req.nofollow);
@@ -732,6 +742,7 @@ async function holdOp(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest)
   }
   if (!(on && open)) {
     entry.hold?.(path, on, open, undefined, req.handle);
+    if (open) await entry.saved?.((mode & HOLD_QUIET) !== 0);
     return done;
   }
   const r = entry.replacements;

@@ -85,7 +85,11 @@ for (const holdFiles of [false, true])
       'made\n'
     );
     await started(page, WRITER, 'root/rc/ready');
-    const mover = await sh(other, MOVER);
+    const mover = await other.run(
+      { label: 'the 120 moves', maxMs: 480_000 },
+      (script) => window.kernel.run(['bash', '-c', script], { cwd: '/' }),
+      MOVER
+    );
     const writer = await page.evaluate(() => window.writer);
     const backed = await settled(backing(page, 'root/rc'));
     console.log(`writer: ${writer.stdout.trim()} ${writer.stderr.trim()}`);
