@@ -223,7 +223,7 @@ export function createJsWasi(deps: JsWasiDeps, o: JsWasiOptions = {}): JsWasi {
       }
       if (!confined(name, raw)) return E.NOTCAPABLE;
       const out = RESULTS[name];
-      if (out !== undefined && (raw[out] >>> 0) + 4 > host.mem.size()) return E.FAULT;
+      if (out !== undefined && !host.mem.reaches((raw[out] >>> 0) + 4)) return E.FAULT;
       const errno = (fn as (...a: number[]) => number)(...args);
       if (errno !== E.SUCCESS) return errno;
       if (out !== undefined) opens(raw[out] >>> 0, roots.get(raw[0]));

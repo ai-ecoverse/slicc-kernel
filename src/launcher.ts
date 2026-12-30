@@ -246,6 +246,7 @@ import {
   granted,
   type Medium,
   type MediumHandle,
+  overlap,
   removableMedium,
 } from './mount/fsa.ts';
 import {
@@ -476,6 +477,10 @@ interface Removable {
   handle?: MediumHandle;
   medium: Medium;
   served: ServedFilesystem;
+  readonly target: string;
+  readonly handles: Set<MediumHandle>;
+  readonly over: PromiseWithResolvers<void>;
+  before?: Promise<void> | undefined;
 }
 
 export interface RunOptions {
@@ -1467,6 +1472,7 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
+  private readonly drives = new Set<Removable>();
   private readonly hostfs: Pick<
     LauncherOptions,
     'hostfs' | 'hostfsTiming' | 'ports' | 'mountPorts'
@@ -5671,15 +5677,20 @@ export class Launcher {
         port1.close();
         port2.close();
       };
-      return { port: port1, served: serveFilesystem(port2, medium.handlers, fsaCapabilities()) };
+      const served = serveFilesystem(port2, medium.handlers, fsaCapabilities(), {
+        before: () => slot.before,
+      });
+      return { port: port1, served };
     };
-    const { port, served } = serve();
     const id = source.slice('fsa:'.length);
-    const slot: Removable = { id, medium, served };
+    const over = Promise.withResolvers<void>();
+    const { port, served } = serve();
+    const slot: Removable = { id, medium, served, target, handles: new Set(), over };
     this.removable.set(target, slot);
+    this.drives.add(slot);
     const stored = this.inserted.get(id) ?? (await this.media.get(id));
     if (stored) slot.handle = stored;
-    if (stored && (await granted(stored))) medium.insert(stored);
+    if (stored && (await granted(stored))) this.putIn(slot, stored);
     else ask(stored);
     return {
       port,
@@ -5705,9 +5716,36 @@ export class Launcher {
       },
       dispose: () => {
         if (this.removable.get(target) === slot) this.removable.delete(target);
+        void slot.served.ended().then(() => {
+          this.drives.delete(slot);
+          over.resolve();
+        });
         close();
       },
     };
+  }
+
+  private putIn(slot: Removable, handle: MediumHandle): void {
+    const before = this.earlier(slot, handle).finally(() => {
+      if (slot.before === before) slot.before = undefined;
+    });
+    slot.before = before;
+    slot.handles.add(handle);
+    slot.medium.insert(handle);
+  }
+
+  private async earlier(slot: Removable, handle: MediumHandle): Promise<void> {
+    const ending = [...this.drives].map(async (drive) => {
+      if (drive === slot) return;
+      const mounted =
+        this.removable.get(drive.target) === drive && this.mounts.mounted(drive.target);
+      if (mounted && mounted.state !== 'failed') return;
+      for (const other of drive.handles) {
+        if (!(await overlap(other, handle).catch(() => true))) continue;
+        return mounted ? drive.served.ended() : drive.over.promise;
+      }
+    });
+    await Promise.all(ending);
   }
 
   async revokeIntegrity(path?: string): Promise<void> {
@@ -6066,7 +6104,7 @@ export class Launcher {
       if (previous !== slot.handle) continue;
       this.mounts.replaceMedium(at, !same);
       slot.handle = handle;
-      slot.medium.insert(handle);
+      this.putIn(slot, handle);
       this.inserted.set(slot.id, handle);
       break;
     }

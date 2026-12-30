@@ -41,6 +41,7 @@ import {
   type ProgramImports,
   type Raw,
 } from './wasi-imports.ts';
+import type { WasiMemory } from './wasi-memory.ts';
 import { type ForeignResults, type ImportedMemory, RESERVED_NAMESPACES } from './wasi-module.ts';
 import { ProcTree, procfsBridge } from './wasi-procfs.ts';
 import { ptsBridge } from './wasi-ptsfs.ts';
@@ -512,11 +513,15 @@ function isWasix(module: WebAssembly.Module): boolean {
 const MIN_THREAD_STACK = 4096;
 const START_ARGS_SLACK = 64;
 
-export function threadStackLow(memory: DataView, start: number): number | undefined {
-  if (start < 0 || start + START_ARGS_SLACK > memory.byteLength) return undefined;
+export function threadStackLow(
+  mem: Pick<WasiMemory, 'reaches' | 'view'>,
+  start: number
+): number | undefined {
+  if (start < 0 || !mem.reaches(start + START_ARGS_SLACK)) return undefined;
+  const memory = mem.view();
   const stack = memory.getUint32(start + START_STACK, true);
   const size = memory.getUint32(start + START_STACK_SIZE, true);
-  if (size < MIN_THREAD_STACK || size > memory.byteLength || size > stack) return undefined;
+  if (size < MIN_THREAD_STACK || size > stack) return undefined;
   if (stack % 16 !== 0 || stack > start + START_ARGS_SLACK || stack + START_ARGS_SLACK < start) {
     return undefined;
   }
@@ -1179,7 +1184,7 @@ export async function runWasiThread(
   host.signals = signals;
   wireSignals(host, gate);
   host.onRaise = (sig) => signals.raised(sig);
-  const low = isWasix(module) ? threadStackLow(host.mem.view(), thread.arg) : undefined;
+  const low = isWasix(module) ? threadStackLow(host.mem, thread.arg) : undefined;
   if (low !== undefined && ownStack(driver, instance, linkedStack, low)) {
     driver.bind(instance.exports);
     host.threadEntry = { tid: thread.tid, arg: thread.arg, low };
