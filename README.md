@@ -1,5 +1,7 @@
 # slicc-kernel
 
+![Sliccy, a felt ice-cream cone, connects two terminals through a waffle switchboard inside a browser tab.](https://raw.githubusercontent.com/ai-ecoverse/slicc-kernel/main/docs/hero.webp)
+
 A Unix-like kernel for WebAssembly programs, running in a browser tab. It runs ordinary command-line software directly against the page's [Origin Private File System](https://developer.mozilla.org/en-US/docs/Web/API/File_System_API/Origin_private_file_system) (OPFS): GNU bash, coreutils, git, pnpm, Python, Rust and Zig programs, and Node-style JavaScript. It has processes, `fork` and `exec`, pipes, signals and job control, terminals, users and permissions, sockets and an HTTP(S) network stack.
 
 It is the kernel that [seven](https://seven.sliccy.ai), [slicc-bios](https://github.com/ai-ecoverse/slicc-bios) and every slicc package run on, published on npm as `@ai-ecoverse/slicc-kernel`.

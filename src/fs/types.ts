@@ -1,6 +1,7 @@
 import type { Cred } from '../kernel/cred.ts';
 import type { NprocStore } from './nproc.ts';
 import type { QuotaUsage } from './quota.ts';
+import type { Unasked } from './unsettled.ts';
 
 export interface HeardChange {
   removed?: FsStat;
@@ -40,9 +41,11 @@ export interface MkdirOptions extends Partial<CheckedParent>, Reaching {
 }
 
 export const HIDDEN_BITS = Symbol('permission bits a mount hides');
+export const UNSETTLED = Symbol('a new file whose mode its program may still set');
 
 export interface FsStat {
   [HIDDEN_BITS]?: number;
+  [UNSETTLED]?: true;
   [directoryRef]?: object | null;
   [fileRef]?: object;
   [publishForOpen]?: () => Promise<void>;
@@ -146,6 +149,8 @@ export interface NewOwner extends Owner, Reaching {
   existing?: true;
   plainCreate?: true;
   fresh?: true;
+  unasked?: Unasked;
+  numbered?: (ino: number) => void;
 }
 
 export function outdated(path: string): Error & { code: string; outdated: true } {
@@ -251,6 +256,7 @@ export interface KernelFs {
   hasOwner?(path: string): Promise<boolean>;
   hasMode?(path: string): Promise<boolean>;
   keepRights?(path: string, change: OwnerChange): Promise<boolean>;
+  peered?(): boolean;
   chmod(path: string, mode: number, exact?: boolean, options?: Reaching): Promise<void>;
   chmodDirectory?(
     ref: object,

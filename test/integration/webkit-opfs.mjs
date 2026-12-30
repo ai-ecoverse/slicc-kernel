@@ -225,6 +225,9 @@ export function webkitDisk(shared = sharedLocks(), { seconds = false } = {}) {
       for (const [at, node] of nodes)
         if (node.kind === 'file' && at.startsWith(path)) node.lastModified -= ms;
     },
+    later: (path) => {
+      nodes.get(path).lastModified += 1000;
+    },
     names: (dir = '') => under(dir).filter((at) => has(at, 'file')),
     text: (path) => {
       const node = nodes.get(path);

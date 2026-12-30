@@ -64,6 +64,7 @@ export class Dac {
   otherGroups?: (uid: number) => Promise<ReadonlySet<number>>;
   tagOf: (pid: number) => string | undefined = () => undefined;
   fenced: (pid: number, path: string) => boolean = () => false;
+  settled: (path: string) => Promise<void> | undefined = () => undefined;
 
   constructor(
     mode: 'report' | 'enforce',
@@ -315,7 +316,12 @@ export async function need(
   shown = path
 ): Promise<Walked> {
   if (want & W_OK && shown === path) await fence(g, op, path);
-  const walked = await access(g.fs, g.cred, path, want, linked(g, options));
+  let walked = await access(g.fs, g.cred, path, want, linked(g, options));
+  const settles = walked.denied === undefined ? undefined : g.dac.settled(walked.denied);
+  if (settles !== undefined) {
+    await settles;
+    walked = await access(g.fs, g.cred, path, want, linked(g, options));
+  }
   if (want & W_OK) g.changing?.(op, walked.path);
   if (walked.denied !== undefined) deny(g, op, walked.link ? walked.denied : shown);
   else if (want & R_OK && g.fs.commandTarget) {
