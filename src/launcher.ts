@@ -1575,8 +1575,8 @@ export class Launcher {
     });
     this.mounts = new MountTable({
       open: (type, spec) => this.driver(type, spec),
-      busy: (target) =>
-        [...this.openFiles].some((nodes) => nodes.holds(target)) || heldUnder(this.held, target),
+      busy: (target) => this.inUse(target),
+      writing: (path) => this.writing(path),
       changed: (...paths) => {
         if (paths.some((path) => this.pnpmChain.has(path))) this.pnpmStale();
         this.watchers.changed(...paths);
@@ -5428,11 +5428,15 @@ export class Launcher {
       [...this.held].some((holds) => holds.holding(at)) ||
       [...this.openFiles].some((open) => open.holdsAt(at));
     if (!holding) void this.rootFs.announceHolds?.([], [at], false);
-    if (!this.written(at)) void this.mounts.commit(at).catch(() => undefined);
+    if (!this.writing(at)) void this.mounts.commit(at).catch(() => undefined);
   }
 
   private written(at: string): boolean {
     return [...this.openFiles].some((nodes) => nodes.writes(at)) || heldUnder(this.held, at);
+  }
+
+  private writing(at: string): boolean {
+    return this.written(at) || this.held.writes(at);
   }
 
   private saved(path: string): Promise<void> | undefined {

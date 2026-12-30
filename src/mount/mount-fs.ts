@@ -85,6 +85,7 @@ export interface OpenedDriver {
 export interface MountDeps {
   open(type: string, spec: MountSpec): Promise<OpenedDriver>;
   busy(target: string): boolean;
+  writing?(path: string): boolean;
   changed?(...paths: string[]): void;
   doubted?(target: string): void;
   reshaped?(target: string): void;
@@ -265,6 +266,11 @@ export class HeldSet extends Set<HeldPaths> {
       for (const path of paths) holds.doubt(path, true);
       if (over !== undefined) holds.doubt(over);
     }
+  }
+
+  writes(path: string): boolean {
+    for (const holds of this) if (holds.writtenPaths().includes(path)) return true;
+    return false;
   }
 
   replace(path: string): void {
@@ -813,6 +819,7 @@ interface WriteSession {
   extents: Array<[number, number]>;
   truncated: boolean;
   writes: Set<Promise<unknown>>;
+  cut?: { size: number; at: number };
 }
 
 export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
@@ -824,6 +831,7 @@ export class MountTable {
   private readonly sessions = new Map<string, WriteSession>();
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
   private readonly unsaved = new Map<string, unknown>();
+  private readonly emptied = new Map<string, number>();
   private devices = 0;
   private rootGeneration = 0;
   private rootUsers = 0;
@@ -1132,12 +1140,39 @@ export class MountTable {
           straight
         ) as Promise<number>;
       const before = this.committing.get(real)?.done ?? Promise.resolve();
-      const fh = before.then(open, open);
-      session = { mount, fh, extents: [], truncated: false, writes: new Set() };
+      const opened = before.then(open, open);
+      const again = this.emptied.delete(real);
+      const fh = again ? opened.then((it) => this.cutTo(mount, rel, 0).then(() => it)) : opened;
+      session = { mount, fh, extents: [], truncated: again, writes: new Set() };
+      if (again) session.cut = { size: 0, at: Date.now() };
       this.sessions.set(real, session);
       fh.catch(() => this.sessions.delete(real));
     }
     return session;
+  }
+
+  private cutTo(mount: Mount, rel: string, size: number): Promise<unknown> {
+    return mount.conn.call({ op: 'setattr', path: rel, size });
+  }
+
+  async cut(mount: Mount, real: string, rel: string, size: number, straight: boolean) {
+    const session = this.session(mount, real, rel, straight);
+    session.truncated = true;
+    session.cut = { size, at: Date.now() };
+    session.extents = session.extents
+      .filter(([from]) => from < size)
+      .map(([from, end]) => [from, Math.min(end, size)]);
+    await this.during(session, () => this.cutTo(mount, rel, size));
+  }
+
+  cuts(mount: Mount, real: string): boolean {
+    if (!mount.caps.sessions || !mount.caps.cutsInSession) return false;
+    return this.sessions.has(real) || this.deps.writing?.(real) === true;
+  }
+
+  unstored(real: string): { size: number; at: number } | undefined {
+    const at = this.emptied.get(real);
+    return this.sessions.get(real)?.cut ?? (at === undefined ? undefined : { size: 0, at });
   }
 
   writing(real: string): WriteSession | undefined {
@@ -1156,6 +1191,7 @@ export class MountTable {
         await session.mount.conn.call({ op: 'release', fh });
       } catch (err) {
         this.unsaved.set(real, err);
+        if (session.cut && this.deps.writing?.(real)) this.emptied.set(real, session.cut.at);
         throw err;
       } finally {
         this.forget(session.mount, real);
@@ -1172,10 +1208,16 @@ export class MountTable {
 
   async saved(real: string): Promise<void> {
     await this.commit(real).catch(() => undefined);
+    if (!this.deps.writing?.(real) && this.emptied.delete(real)) this.forgetAt(real);
     if (!this.unsaved.has(real)) return;
     const err = this.unsaved.get(real);
     this.unsaved.delete(real);
     throw new UnsavedError(real, err);
+  }
+
+  private forgetAt(real: string): void {
+    const found = this.locate(real);
+    if (found) this.forget(found.mount, real);
   }
 
   async during<T>(session: WriteSession, op: (fh: number) => Promise<T>): Promise<T> {
@@ -1292,7 +1334,7 @@ export class MountTable {
     return this.getattr(mount, path, rel, false, true).then(
       (attr) =>
         !attr.pathIno && attr.ino === ino && this.locate(path)?.mount === mount && mount.dev === dev
-          ? { dev, size: attr.size }
+          ? { dev, size: this.unstored(path)?.size ?? attr.size }
           : undefined,
       () => undefined
     );
@@ -1692,6 +1734,7 @@ class MountFs implements KernelFs {
   }
 
   private async readWhole(mount: Mount, real: string, rel: string): Promise<Uint8Array> {
+    if (this.table.unstored(real)?.size === 0) return new Uint8Array(0);
     await this.table.commit(real);
     const attr = await this.table.getattr(mount, real, rel, this.rejectLinks);
     if (attr.kind === 'directory') throw errnoError('EISDIR', real);
@@ -1831,6 +1874,8 @@ class MountFs implements KernelFs {
     ) {
       throw errnoError('EISDIR', real);
     }
+    if (offset >= (this.table.unstored(real)?.size ?? Number.POSITIVE_INFINITY))
+      return new Uint8Array(0);
     await this.table.commitOverlapping(real, offset, length);
     const fh = (await this.ask(mount, {
       op: 'open',
@@ -1926,6 +1971,7 @@ class MountFs implements KernelFs {
       const end = offset + bytes.length;
       await this.table.during(session, (fh) => this.writeRuns(mount, fh, offset, bytes, transfer));
       noteExtent(session.extents, offset, end);
+      if (session.cut) session.cut = { size: Math.max(session.cut.size, end), at: Date.now() };
       this.table.forget(mount, real);
       return;
     }
@@ -1989,6 +2035,12 @@ class MountFs implements KernelFs {
     this.writable(mount, real);
     this.fits(mount, real, size);
     this.table.forget(mount, real);
+    if (!grow && this.table.cuts(mount, real)) {
+      await this.table
+        .cut(mount, real, rel, size, this.rejectLinks)
+        .finally(() => this.table.forget(mount, real));
+      return;
+    }
     const session = this.table.writing(real);
     if (session) session.truncated = true;
     const resize = () => this.ask(mount, { op: 'setattr', path: rel, size, ...grow });
@@ -2149,7 +2201,8 @@ class MountFs implements KernelFs {
       );
     }
     const real = normalizePath(path);
-    if (this.table.writing(real)?.truncated) await this.table.commit(real);
+    const session = this.table.writing(real);
+    if (session?.truncated && !session.cut) await this.table.commit(real);
     return this.statWriting(
       await this.table.getattr(found.mount, real, found.rel, this.rejectLinks, true),
       real,
@@ -2159,7 +2212,11 @@ class MountFs implements KernelFs {
 
   private statWriting(attr: DriverAttr, real: string, mount: Mount): FsStat {
     const ends = (this.table.writing(real)?.extents ?? []).map(([, end]) => end);
-    const st = statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
+    const cut = this.table.unstored(real);
+    const now = cut
+      ? { size: cut.size, mtime: Math.max(attr.mtime, cut.at) }
+      : { size: Math.max(attr.size, ...ends) };
+    const st = statOf({ ...attr, ...now }, real, mount);
     if (attr.pendingIdentity)
       st[publishForOpen] = async () => {
         const found = this.at(real);
