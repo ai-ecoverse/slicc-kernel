@@ -39,11 +39,11 @@
 
    Code (compared with this model; `npm run models -- --stamp OpenCreate` after comparing again):
      src/kernel/process.ts WasmProcess.openNamed c849329e
-     src/kernel/process.ts WasmProcess.openChecked 87108c11
-     src/kernel/process.ts WasmProcess.openPlain d3c6fb38
+     src/kernel/process.ts WasmProcess.openChecked 2ae17a2d
+     src/kernel/process.ts WasmProcess.openPlain 92d94bc2
      src/kernel/process.ts WasmProcess.openClaimed 1a4f5e0d
      src/kernel/process.ts WasmProcess.openTarget 1213a778
-     src/kernel/process.ts WasmProcess.openAt a9722fca
+     src/kernel/process.ts WasmProcess.openAt 0c0589eb
      src/kernel/process.ts WasmProcess.protectOpen 4e7f09f3
      src/kernel/vfs-file.ts refuseReadonly d603aedd
      src/kernel/process.ts WasmProcess.openOrCreate 25fc1772
@@ -52,7 +52,7 @@
      src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
      src/fs/opfs.ts OpfsFs.createInParent 965ae89d
      src/fs/opfs.ts OpfsFs.creating ce116925
-     src/fs/opfs.ts OpfsFs.writeFile 1170c23e
+     src/fs/opfs.ts OpfsFs.writeFile e96f25b5
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309
 *)

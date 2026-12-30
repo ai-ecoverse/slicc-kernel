@@ -3,6 +3,7 @@ import { type DetachedShown, detachedInode } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath, inDevTree, inSys } from '../../fs/dev-removal.ts';
 import { MAX_LINKS } from '../../fs/limits.ts';
 import { linkedWatch } from '../../fs/ranged.ts';
+import { begunOn } from '../../fs/replaced.ts';
 import { parentOf } from '../../fs/walk.ts';
 import type { Cred } from '../../kernel/cred.ts';
 import { BY_ID } from '../../kernel/devices.ts';
@@ -86,6 +87,7 @@ function stdioAlias(path: string): number | undefined {
   return m[1] ? 0 : m[2] ? 1 : m[3] ? 2 : Number(m[4]);
 }
 
+const FIRST_PREOPEN = 3;
 const DEVICE_PATH = /^\/dev\/tty(?:USB|ACM)\d+$/;
 
 export const SEALED_PATH = '/dev/sealed';
@@ -194,7 +196,7 @@ export class WasiFds {
   ): void {
     for (const fd of [0, 1, 2]) this.adoptStdio(fd);
     const preopens = this.preopens(cwd, root);
-    const top = 3 + preopens.length;
+    const top = FIRST_PREOPEN + preopens.length;
     for (const { fd, kind, dir, flags, device } of inherited) {
       let at = fd;
       if (fd < top) {
@@ -223,8 +225,12 @@ export class WasiFds {
       });
     }
     for (const [i, entry] of preopens.entries()) {
-      this.kernel.call({ op: 'fd-reserve', fd: 3 + i, meta: metaOf(entry) as HeldMeta });
-      this.table.set(3 + i, entry);
+      this.kernel.call({
+        op: 'fd-reserve',
+        fd: FIRST_PREOPEN + i,
+        meta: metaOf(entry) as HeldMeta,
+      });
+      this.table.set(FIRST_PREOPEN + i, entry);
     }
   }
 
@@ -234,16 +240,19 @@ export class WasiFds {
     return at;
   }
 
-  preopenAt(path: string, name: string, pathOnly = false): number {
+  preopenAt(path: string, name: string, pathOnly = false, min = FIRST_PREOPEN): number {
     const at = normalize(path);
     if (!name || name === '.' || name === './')
-      return this.install({
-        type: 'dir',
-        path: at,
-        preopen: name,
-        ...(pathOnly && { pathOnly: true }),
-      });
-    return this.install(namedPreopen(at, name, this.fs.stat(at)));
+      return this.install(
+        {
+          type: 'dir',
+          path: at,
+          preopen: name,
+          ...(pathOnly && { pathOnly: true }),
+        },
+        min
+      );
+    return this.install(namedPreopen(at, name, this.fs.stat(at)), min);
   }
 
   private preopens(cwd: string, root: boolean): WasiEntry[] {
@@ -519,7 +528,7 @@ export class WasiFds {
 
   private install(
     e: WasiEntry,
-    min = 3,
+    min = 0,
     directoryId?: string,
     parent?: DirectoryBasis,
     floor?: number
@@ -529,7 +538,7 @@ export class WasiFds {
       op: 'fd-reserve',
       ...(directoryId !== undefined ? { directoryId } : {}),
       ...(parent && { parent }),
-      ...(min > 3 ? { min } : {}),
+      ...(min > 0 ? { min } : {}),
       ...(floor !== undefined && { floor }),
       ...(meta ? { meta } : {}),
     }) as number;
@@ -547,7 +556,7 @@ export class WasiFds {
     let at: number;
     const floor = min > 0 ? { floor: min } : {};
     if (e.type !== 'file') {
-      at = this.kernel.call({ op: 'fd-dup', fd, min: Math.max(3, min), ...floor }) as number;
+      at = this.kernel.call({ op: 'fd-dup', fd, min, ...floor }) as number;
       this.table.set(at, { ...e });
     } else {
       e.file.refs++;
@@ -1377,7 +1386,7 @@ export class WasiFds {
       ...(id !== undefined && { held: true as const, heldId: id, heldKey: st.directoryKey }),
     };
     const seen = this.fs.changes?.renames();
-    const fd = this.install(e, 3, id, id !== undefined ? parent : undefined);
+    const fd = this.install(e, 0, id, id !== undefined ? parent : undefined);
     if (id !== undefined && seen !== undefined) this.dirEpoch.set(e, seen);
     return fd;
   }
@@ -1399,7 +1408,7 @@ export class WasiFds {
       heldKey: e.heldKey,
       ...(e.detached && { detached: e.detached }),
     };
-    const at = this.install(copy, 3, e.heldId, { fd, id: e.heldId, suffix: '' });
+    const at = this.install(copy, 0, e.heldId, { fd, id: e.heldId, suffix: '' });
     if (seen !== undefined) this.dirEpoch.set(copy, seen);
     return at;
   }
@@ -1681,10 +1690,16 @@ export class WasiFds {
         st
       );
     const size = ranged ?? (want === 2 ? st.size : undefined);
-    const buffer = new FileBuffer(io, path, empty, st.maxFile, size, st.version, watch).emptied(
-      (oflags & OFLAGS.TRUNC) !== 0,
-      made
-    );
+    const buffer = new FileBuffer(
+      io,
+      path,
+      empty,
+      st.maxFile,
+      size,
+      st.version,
+      watch,
+      st.stamp
+    ).emptied((oflags & OFLAGS.TRUNC) !== 0, made);
     buffer.slack.opened(st.metered, st.slack !== undefined);
     buffer.room = () => roomLeft(this.fs, buffer.path, buffer.handle);
     buffer.moved = (missing) => this.followRenames(missing);
@@ -1975,6 +1990,7 @@ function promoteRequest(fd: number, f: LocalFile): Extract<WasmSyscall, { op: 'f
     ...(f.buffer.pin !== undefined
       ? { pin: { version: f.buffer.pin, size: f.buffer.size() } }
       : {}),
+    ...begunOn(f.run, f.buffer),
 
     ...(handle !== undefined ? { handle } : {}),
     ...(handle !== undefined && f.ino !== undefined ? { ino: f.ino } : {}),

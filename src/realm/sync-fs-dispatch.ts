@@ -119,6 +119,7 @@ export interface SyncFsStatJson {
   linkable?: boolean;
   hidesOther?: true;
   version?: string;
+  stamp?: string;
   uid?: number;
   gid?: number;
 }
@@ -149,6 +150,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     ...(s.ranged ? { ranged: true } : {}),
     ...(s.linkable ? { linkable: true } : {}),
     ...(s.version !== undefined ? { version: s.version } : {}),
+    ...(s.stamp !== undefined ? { stamp: s.stamp } : {}),
     ...(s.uid !== undefined ? { uid: s.uid } : {}),
     ...(s.gid !== undefined ? { gid: s.gid } : {}),
     ...(s[HIDDEN_BITS] !== undefined && {

@@ -60,7 +60,7 @@
 
    Code (compared with this model; `npm run models -- --stamp HeldEnd` after comparing again):
      src/fs/opfs.ts OpfsFs.append 728bcf86
-     src/fs/opfs.ts OpfsFs.ending 43a3403a
+     src/fs/opfs.ts OpfsFs.ending cbec5e4d
      src/fs/opfs.ts OpfsFs.pwrite f7af7951
      src/fs/opfs.ts OpfsFs.writeAt 079fb575
      src/fs/opfs.ts OpfsFs.wrote 941a2a44
@@ -71,7 +71,7 @@
      src/fs/opfs.ts OpfsFs.glance bac3593a
      src/fs/opfs.ts OpfsFs.snapshot 63336a22
      src/fs/opfs.ts OpfsFs.fileOf 8f7ae402
-     src/fs/opfs.ts OpfsFs.statOf f2a46263
+     src/fs/opfs.ts OpfsFs.statOf 13020a40
      src/fs/opfs.ts OpfsFs.flushFileTimes af81dd15
      src/fs/opfs.ts OpfsFs.handle 2af85e64
      src/fs/opfs.ts OpfsFs.holdsMoved 79cc0476
@@ -80,7 +80,7 @@
      src/fs/remote.ts RemoteWatch.heldBy cd79cf75
      src/kernel/vfs-file.ts VfsNode.size 94440089
      src/kernel/vfs-file.ts VfsNode.peerHeld ab744ada
-     src/kernel/vfs-file.ts VfsNode.exact 669247aa
+     src/kernel/vfs-file.ts VfsNode.exact 574338df
      src/kernel/vfs-file.ts VfsNode.pwrite f8d6ac81
      src/kernel/vfs-file.ts VfsNode.landed 75ff6f9a
      src/kernel/vfs-file.ts VfsNode.markDirty 29c7ffd9

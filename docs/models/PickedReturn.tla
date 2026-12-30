@@ -37,7 +37,7 @@
      src/mount/mount-fs.ts MountTable.commit c0624c44
      src/mount/mount-fs.ts MountTable.during 1157f8b1
      src/mount/mount-fs.ts MountTable.missed 4a1b3adf
-     src/kernel/vfs-file.ts description 073691e0
+     src/kernel/vfs-file.ts description 1d9c3ff5
      src/mount/mount-fs.ts MountTable.refused 3ad18a59
      src/mount/mount-fs.ts MountTable.changing b6b6f361
      src/launcher.ts Launcher.putIn a357797a

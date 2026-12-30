@@ -28,6 +28,7 @@
    WFree    W lets go of the lock.
    Die      W's tab crashes, at any moment. Its lock goes with it, and what it stored stays.
    Cut      the file is truncated between two writes (OpfsFs.truncate), without the grow lock.
+            On WebKit's way of writing it takes the lock (#3133), so there are fewer orders there.
 
    Appended P's append. "locks": P takes the grow lock too, as W does, and if W appends, they also
             take turns by the append lock (OpfsFs.endingAt). "any": W's kernel and P's haven't heard
@@ -63,6 +64,7 @@
    so are those of a grow (GrowFile); where a write goes when others write too, which the append
    lock decides (GrowFile); a root without access handles, where a write is a whole new file; what a
    program does with the size of a stat, which takes no lock and can be from the middle of a write;
+   WebKit, where the readers and writers of one tab take the same turns (WriteAside); and
    a power cut, after which the file system decides what was stored.
 
    Bounds: two writes, one cut, records of three cells, a file of at most two old cells at first.
@@ -71,14 +73,14 @@
      src/fs/opfs.ts accessed 203db6b3
      src/fs/opfs.ts cutBack cc8a2b66
      src/fs/opfs.ts positioned ab133b10
-     src/fs/opfs.ts OpfsFs.positionedAt 6f7ac56a
-     src/fs/opfs.ts OpfsFs.lengthening 90db7f50
-     src/fs/opfs.ts OpfsFs.bytesOf 7e4b336d
+     src/fs/opfs.ts OpfsFs.positionedAt 0edbd880
+     src/fs/opfs.ts OpfsFs.lengthening e798ed4b
+     src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.readFileBuffer 8f5e3e07
      src/fs/opfs.ts OpfsFs.readVersioned f061b379
-     src/fs/opfs.ts OpfsFs.pread 77a605aa
-     src/fs/opfs.ts OpfsFs.copyFile 293a15be
-     src/fs/opfs.ts OpfsFs.copyInto de43903d
+     src/fs/opfs.ts OpfsFs.pread 409af86d
+     src/fs/opfs.ts OpfsFs.copyFile e2250478
+     src/fs/opfs.ts OpfsFs.copyInto 9185845e
      src/fs/held-files.ts HeldFiles.use a15c72c6
 *)
 EXTENDS Naturals, Sequences
