@@ -8,10 +8,11 @@ export async function openAccess<Mode, Access>(
   file: Openable<Mode, Access>,
   mode?: Mode
 ): Promise<Access> {
-  opening.add(file);
+  const open = { file };
+  opening.add(open);
   try {
     return await file.createSyncAccessHandle(mode);
   } finally {
-    opening.delete(file);
+    opening.delete(open);
   }
 }
