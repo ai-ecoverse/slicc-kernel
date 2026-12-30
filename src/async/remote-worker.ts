@@ -667,7 +667,7 @@ export function remoteWorker(
       return;
     }
     if (ended) {
-      opened.close();
+      void opened.close();
       return;
     }
     channels = new Channels(opened);
@@ -708,11 +708,10 @@ export function remoteWorker(
     removeEventListener(type, handler) {
       (type === 'error' ? errors : messages).delete(handler);
     },
-    terminate() {
-      if (ended) return;
+    terminate(who) {
+      if (!ended) side?.end();
       ended = true;
-      side?.end();
-      link?.close();
+      return link?.close(who);
     },
   };
 }

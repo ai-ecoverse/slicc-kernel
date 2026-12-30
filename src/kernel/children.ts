@@ -215,6 +215,7 @@ export class ChildTable {
   onChildState?: (child?: ChildEvent) => void;
 
   onReap?: (pid: number) => void;
+  private orphaned: ((pid: number) => void) | undefined;
 
   autoReap?: () => boolean;
 
@@ -331,6 +332,7 @@ export class ChildTable {
       this.onChildState?.({ pid: handle.pid, state, status: sig, uid: handle.uid?.() });
     });
     this.children.set(handle.pid, child);
+    this.orphaned?.(handle.pid);
     return handle.pid;
   }
 
@@ -438,8 +440,9 @@ export class ChildTable {
     this.kept.add(pid);
   }
 
-  pids(): number[] {
-    return [...this.children.keys()];
+  orphan(reap: (pid: number) => void): void {
+    this.orphaned = reap;
+    for (const pid of this.children.keys()) reap(pid);
   }
 
   captured(pid: number, slot: number): Uint8Array {

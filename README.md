@@ -158,6 +158,8 @@ kernel.terminate();
 
 `createNodeKernel` takes the options of `createKernel` (except `metadata`). The root is in memory, processes run on `worker_threads`, and `writeFile`, `readFile` and `chmod` put files in place and read results.
 
+A killed program counts as ended once its worker has stopped. If Node can't stop the worker within about 8 seconds, the program counts as ended anyway, and the warning `SLICC_WORKER_STAYS` names it.
+
 `nodeTransport()` is Node's `fetch`. By default it refuses the host itself: loopback, `localhost`, link-local and cloud metadata addresses, also when a public name resolves to one. `nodeTransport({ hostLoopback: true })` allows the host's loopback except DevTools ports 9222–9229, and `hostLoopback: [8080]` allows exactly the ports listed.
 
 ### In a Cloudflare Durable Object
@@ -339,7 +341,7 @@ In three more cases the kernel can't tell that another directory took the name, 
 
 A file or folder created in a `hostfs` folder gets the mode its program asked for on the computer too, less the program's umask. The kernel sends the `mode` with the `open` or `mkdir` that creates it, and sets it with `setattr` if the host gave it another. A host that answers a `mkdir` with the folder's `attr`, as it does an `open`, saves the kernel a `stat`. Where the computer keeps no such modes, the file or folder has the one it was given.
 
-A driver or host that declares `checkedChmod` promises two things about the `directoryKey` it gives a directory. The key stays the same as long as the directory exists, whatever its name and times are set to. A directory made later never gets it while the grant lasts. So on a Mac the key must not contain the creation time, which macOS moves back when a program sets an older time. An inode number alone isn't enough either, because the next directory can get it again. If the key changes, `fchmod` on a directory opened before fails with `ENOENT`.
+A driver or host that declares `checkedChmod` promises two things about the `directoryKey` it gives a directory. The key stays the same as long as the directory exists, whatever its name and times are set to. A directory made later never gets it while the grant lasts. So on a Mac or Windows the key must not contain the creation time: macOS moves it back when a program sets an older time, and on Windows a program can set it. An inode number alone isn't enough either, because the next directory can get it again. If the key changes, `fchmod` on a directory opened before fails with `ENOENT`.
 
 slicc-cli keeps both promises since v1.100.1, with one exception: a directory on another filesystem inside the linked folder, such as an exFAT drive mounted in it. Where that filesystem has no lasting identity for its directories, the key is only the device and the inode, on Linux also the creation time if there is one. There `fchmod` can take a directory made later with the same inode for the one that was opened.
 

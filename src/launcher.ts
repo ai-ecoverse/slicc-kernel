@@ -5603,7 +5603,7 @@ export class Launcher {
       port: driver.port1,
       callsBack: true,
       dispose: () => {
-        worker.terminate();
+        void worker.terminate();
         served.detach();
         driver.port1.close();
       },
