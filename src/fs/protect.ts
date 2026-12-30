@@ -10,6 +10,7 @@ import {
   type KernelFs,
   normalizePath,
   type PwriteOptions,
+  type Reaching,
   type TruncateOptions,
   wrapRename,
 } from './types.ts';
@@ -182,9 +183,9 @@ export class ProtectedFs {
         await check(args[1], false);
         return fs.symlink(...args);
       },
-      async chmod(path: string, mode: number, exact?: boolean) {
+      async chmod(path: string, mode: number, exact?: boolean, options?: Reaching) {
         await check(path, true);
-        return fs.chmod(path, mode, exact);
+        return fs.chmod(path, mode, exact, options);
       },
       ...(fs.chmodDirectory
         ? {
@@ -207,9 +208,9 @@ export class ProtectedFs {
             },
           }
         : {}),
-      async utimes(path: string, atime: Date, mtime: Date) {
+      async utimes(path: string, atime: Date, mtime: Date, options?: Reaching) {
         await check(path, true);
-        return fs.utimes(path, atime, mtime);
+        return fs.utimes(path, atime, mtime, options);
       },
       async mayChange(path: string, follow: boolean, whole = false) {
         await check(path, follow, whole);
@@ -253,9 +254,9 @@ export class ProtectedFs {
         : {}),
       ...(fs.lutimes
         ? {
-            async lutimes(path: string, atime: Date, mtime: Date) {
+            async lutimes(path: string, atime: Date, mtime: Date, options?: Reaching) {
               await check(path, false);
-              return fs.lutimes?.(path, atime, mtime);
+              return fs.lutimes?.(path, atime, mtime, options);
             },
           }
         : {}),
