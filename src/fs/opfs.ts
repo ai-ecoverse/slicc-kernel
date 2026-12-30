@@ -40,6 +40,7 @@ import { longParent, overName, overPath } from './limits.ts';
 import {
   CLOSED_GONE,
   freshInode,
+  type LateMove,
   MemoryMeta,
   type MetaChange,
   type MetaEntry,
@@ -207,6 +208,9 @@ const SOURCE_BACKOFF_MS = 1000;
 const MAX_REPLAY_BACKOFF_MS = 60000;
 const TRY_AGAIN_MS = 3000;
 const REPLACE_WAIT_MS = 500;
+const LATE_MOVE_MS = 250;
+const LOOK_AGAIN_MS = 5000;
+const LATE_MOVES = 'late-move';
 const MAKE_TRIES = 5;
 const RECORD_TRIES = 8;
 const TRY_WAIT_MS = 1000;
@@ -3983,7 +3987,12 @@ export class OpfsFs implements KernelFs {
     });
   }
 
+  private async finishedAt(path: string): Promise<void> {
+    if (this.amongPeers()) await this.seen([normalizePath(path)]);
+  }
+
   async rm(path: string, options: RmOptions = {}): Promise<void> {
+    await this.finishedAt(path);
     let found: Located;
     try {
       found = await this.locate(path, false);
@@ -4083,6 +4092,7 @@ export class OpfsFs implements KernelFs {
       from = from.replace(/\/+$/, '') || '/';
       to = to.replace(/\/+$/, '') || '/';
     } else if (from === to) return;
+    await this.finishedAt(to);
     for (;;) {
       try {
         return await this.renameOnce(from, to, directory, call);
@@ -5274,6 +5284,7 @@ export class OpfsFs implements KernelFs {
       if (row?.arriving?.tab !== tab) return;
       if ((await this.finishArrivals([row])).size > 0)
         this.takeOverAfter = performance.now() + TRY_AGAIN_MS;
+      void this.lookAgain().catch(nothing);
     });
   }
 
@@ -7047,9 +7058,10 @@ export class OpfsFs implements KernelFs {
 
   private async finishArrivals(entries: readonly MetaEntry[]): Promise<ReadonlySet<string>> {
     const waiting = new Set<string>();
+    const until = performance.now() + LATE_MOVE_MS;
     for (const entry of entries) {
       const arriving = entry.arriving as Arriving;
-      await this.finishArrival(entry, arriving).catch(() => {
+      await this.finishArrival(entry, arriving, until).catch(() => {
         waiting.add(entry.path).add(arriving.from);
         if (arriving.folder) this.foldersSent.set(arriving.from, entry.path);
       });
@@ -7061,14 +7073,25 @@ export class OpfsFs implements KernelFs {
     return waiting;
   }
 
-  private async finishArrival(entry: MetaEntry, arriving: Arriving): Promise<void> {
+  private async landed(path: string, arriving: Arriving, until: number) {
+    for (;;) {
+      this.forget(arriving.from);
+      this.forget(path);
+      const here = await this.swapEntry(path);
+      const file = here?.kind === 'file' ? here : undefined;
+      const unmoved = !here || (file !== undefined && (await this.unmovedYet(file, arriving)));
+      if (!unmoved || !arriving.tab || performance.now() >= until) return { here, file, unmoved };
+      await new Promise((resolve) => setTimeout(resolve, INTENT_POLL_MS));
+    }
+  }
+
+  private async finishArrival(entry: MetaEntry, arriving: Arriving, until: number): Promise<void> {
     const { path, vacated } = entry;
     const { from, ino, over } = arriving;
     const given = { path, rights: rightsOf(entry), arriving };
-    const here = await this.swapEntry(path);
+    const { here, file, unmoved } = await this.landed(path, arriving, until);
     if (here?.kind === 'directory' && arriving.folder)
       return this.finishFolder(path, arriving, arriving.folder);
-    const file = here?.kind === 'file' ? here : undefined;
     const settle = async (rights: Rights, write: () => Promise<void>) => {
       try {
         await write();
@@ -7078,9 +7101,9 @@ export class OpfsFs implements KernelFs {
         throw err;
       }
     };
-    if (!here || (file && (await this.unmovedYet(file, arriving)))) {
+    if (unmoved) {
       const before = { path, ...over?.rights, ...(vacated && { vacated }) };
-      return settle(before, () => this.batched([retract(given, before)]));
+      return settle(before, () => this.takenBack(entry, arriving, retract(given, before)));
     }
     const [source] = await this.recoveryRead([from]);
     const live = source?.ino === ino && !source.vacated && source.link === undefined;
@@ -7094,6 +7117,96 @@ export class OpfsFs implements KernelFs {
       ctimeMs: Date.now(),
     });
     await settle(rights, () => this.land(given, source, carry));
+  }
+
+  private async takenBack(
+    given: MetaEntry,
+    arriving: Arriving,
+    { path, change }: MetaUpdate
+  ): Promise<void> {
+    const sent = arriving.tab && (await this.stampOf(await this.swapEntry(arriving.from)));
+    if (!sent) return this.batched([{ path, change }]);
+    const key = `${LATE_MOVES}/${crypto.randomUUID()}`;
+    let late: MetaEntry | undefined;
+    const taken = (now: MetaEntry | undefined) => {
+      const left = change(now);
+      if (left !== now) late = { path: key, late: { at: Date.now(), given, sent } };
+      return left;
+    };
+    await this.batched([
+      { path, change: taken },
+      { path: key, change: () => late },
+    ]);
+    this.lookLater(LOOK_AGAIN_MS);
+  }
+
+  private lookTimer: ReturnType<typeof setTimeout> | undefined;
+
+  private lookLater(ms: number): void {
+    if (this.lookTimer !== undefined) return;
+    this.lookTimer = setTimeout(() => {
+      this.lookTimer = undefined;
+      this.lookAgain().catch(nothing);
+    }, ms);
+    (this.lookTimer as { unref?: () => void }).unref?.();
+  }
+
+  private async lookAgain(): Promise<void> {
+    let wait = 0;
+    for (const { path: key, late } of await this.meta.under(LATE_MOVES)) {
+      const came = late && (await this.landedLate(key, late));
+      if (!late || came === true) continue;
+      const age = Date.now() - late.at;
+      const due = age < 0 || age >= LOOK_AGAIN_MS;
+      if (due && came === false) await this.meta.remove([key]);
+      else wait = Math.max(wait, due ? LOOK_AGAIN_MS : LOOK_AGAIN_MS - age);
+    }
+    if (wait > 0) this.lookLater(wait);
+  }
+
+  private async cameLate({ given, sent }: LateMove, live: boolean, told: boolean) {
+    const { from } = given.arriving as Arriving;
+    this.forget(from);
+    this.forget(given.path);
+    const here = await this.swapEntry(given.path);
+    if (!sameStamp(await this.stampOf(here), sent)) return false;
+    const left = await this.swapEntry(from);
+    if (!left && live) return true;
+    return told && !sameStamp(await this.stampOf(left), sent);
+  }
+
+  private async landedLate(key: string, late: LateMove): Promise<boolean | undefined> {
+    const { path } = late.given;
+    const arriving = late.given.arriving as Arriving;
+    const { over } = arriving;
+    const told = over?.sent === undefined || over.size !== undefined;
+    const [source, found] = await this.recoveryRead([arriving.from, path]);
+    const live = source?.ino === arriving.ino && !source.vacated;
+    if (!(await this.cameLate(late, live, told))) return false;
+    if (found?.arriving) return undefined;
+    const { mode: _, ...owner } = rightsOf(late.given);
+    const rights = { ...owner, ...modeOf(arriving), ...(live && rightsOf(source)) };
+    const tab = this.remote?.locked ? { tab: this.remote.tab } : {};
+    const again = { path, rights, arriving: { ...arriving, ...modeOf(rights), ...tab } };
+    const seen = JSON.stringify(found);
+    let waits = false;
+    let row: MetaEntry | undefined;
+    const noted = (now: MetaEntry | undefined) => {
+      waits = now !== undefined;
+      return now;
+    };
+    const arrives = (now: MetaEntry | undefined) => {
+      if (!waits || JSON.stringify(now) !== seen) return now;
+      row = arrive(again, nothing).change(now);
+      return row;
+    };
+    await this.batched([
+      { path: key, change: noted },
+      { path, change: arrives },
+      { path: key, change: (now) => (row ? undefined : now) },
+    ]);
+    if (row) await this.finishArrivals([row]);
+    return row !== undefined || (waits ? undefined : true);
   }
 
   private land(given: Given, source: MetaEntry, carry: MetaMoveRoot): Promise<void> {
@@ -7154,6 +7267,7 @@ export class OpfsFs implements KernelFs {
     if (this.remote && (await this.remote.peered())) {
       await this.orphans();
       await this.separateInodes(await this.meta.all());
+      await this.lookAgain().catch(nothing);
       return 0;
     }
     await this.finishRenames();
@@ -7161,13 +7275,18 @@ export class OpfsFs implements KernelFs {
     let entries = await this.meta.all();
     const arrivals = entries.filter((e) => e.arriving);
     const waiting = [...(await this.finishArrivals(arrivals))];
-    if (arrivals.length > 0) entries = await this.meta.all();
+    const late = entries.some((e) => e.late);
+    if (late || arrivals.length > 0) await this.lookAgain().catch(nothing);
+    if (late || arrivals.length > 0) entries = await this.meta.all();
+    const kept = entries.flatMap(({ late: move }) => move?.given.arriving?.from ?? []);
     await this.separateInodes(entries);
     const carried = new Set(entries.filter((e) => !e.vacated).map((e) => e.ino));
     const checked = entries.filter(
       (e) =>
         !e.rename &&
+        !e.late &&
         !e.copyStamp &&
+        !kept.includes(e.path) &&
         !(e.vacated && carried.has(inodeOf(e.path))) &&
         !this.deferred(e.path) &&
         !waiting.some((at) => within(e.path, at))

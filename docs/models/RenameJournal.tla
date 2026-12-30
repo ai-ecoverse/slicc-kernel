@@ -152,7 +152,7 @@
      src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
      src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
-     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
+     src/fs/opfs.ts OpfsFs.reconcile e710b8b9
      src/fs/rename-cleanup.ts localCleanup 0009d9c7
      src/fs/rename-cleanup.ts removeChecked ef04b02f
      src/fs/rename-cleanup.ts removeOne c342bcb5
