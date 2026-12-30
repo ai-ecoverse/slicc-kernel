@@ -125,6 +125,100 @@ for (const { what, act, to, codes, left, gone = [], folder } of MEETS)
     }
   });
 
+test('a rename whose file the browser puts into a folder that was just made is EISDIR, and the file is back (#3125)', async () => {
+  for (const kind of ['file', 'folder']) {
+    const disk = webkitDisk();
+    const page = disk.tab().root;
+    const start = tabs(disk, true);
+    let meets = false;
+    const fs = await start({
+      before: async (name, path) => {
+        if (!meets || name !== 'move' || path !== '/d/f') return;
+        meets = false;
+        const dir = await page.getDirectoryHandle('d');
+        if (kind === 'folder') await dir.getDirectoryHandle('new', { create: true });
+        else await dir.getFileHandle('new', { create: true });
+      },
+    });
+    await fs.mkdir('/d');
+    await fs.writeFile('/d/f', 'mine');
+    await fs.chown('/d/f', { uid: 1000, gid: 1000, mode: 0o600 });
+    meets = true;
+    if (kind === 'folder') {
+      await assert.rejects(fs.rename('/d/f', '/d/new'), { code: 'EISDIR' });
+      assert.deepEqual(await fs.readdir('/d/new'), []);
+    } else await fs.rename('/d/f', '/d/new');
+    const at = kind === 'folder' ? '/d/f' : '/d/new';
+    assert.deepEqual(disk.names(), [at]);
+    assert.equal(disk.text(at), 'mine');
+    assert.equal((await fs.stat(at)).uid, 1000);
+    assert.equal(meets, false);
+  }
+});
+
+test('a file of the same name that another tab has put into a folder at the new name stays there (#3125)', async () => {
+  const disk = webkitDisk();
+  const page = disk.tab().root;
+  let moved = false;
+  const fs = await tabs(
+    disk,
+    true
+  )({
+    before: async (name, path) => {
+      if (name === 'move' && path === '/d/f') moved = true;
+      if (!moved || name !== 'getFileHandle' || path !== '/d/new') return;
+      moved = false;
+      const dir = await page.getDirectoryHandle('d');
+      await dir.removeEntry('new');
+      const folder = await dir.getDirectoryHandle('new', { create: true });
+      const file = await folder.getFileHandle('f', { create: true });
+      const access = await file.createSyncAccessHandle();
+      access.write(new TextEncoder().encode('theirs'), { at: 0 });
+      access.close();
+    },
+  });
+  await fs.mkdir('/d');
+  await fs.writeFile('/d/f', 'mine');
+  await fs.rename('/d/f', '/d/new');
+  assert.deepEqual(disk.names(), ['/d/new/f']);
+  assert.equal(disk.text('/d/new/f'), 'theirs');
+});
+
+test('a file that another tab writes just before the rename has its turn comes back out of a folder too (#3125)', async () => {
+  for (let at = 1; ; at++) {
+    const disk = webkitDisk();
+    const page = disk.tab().root;
+    const start = tabs(disk, true);
+    const other = await start();
+    await other.mkdir('/d');
+    await other.writeFile('/d/f', 'old');
+    let looks;
+    let writing;
+    const fs = await start({
+      before: async (name, path) => {
+        if (looks === undefined) return;
+        if (name === 'move' && path === '/d/f') {
+          looks = undefined;
+          const dir = await page.getDirectoryHandle('d');
+          await dir.getDirectoryHandle('new', { create: true });
+        } else if (++looks === at) {
+          writing = other.writeFile('/d/f', 'written since');
+          await Promise.race([writing, pause(5)]);
+        }
+      },
+    });
+    looks = 0;
+    await assert.rejects(fs.rename('/d/f', '/d/new'), { code: 'EISDIR' }, `step ${at}`);
+    await writing;
+    assert.deepEqual(disk.names(), ['/d/f'], `step ${at}`);
+    if (!writing) {
+      assert.ok(at > 2);
+      return;
+    }
+    assert.equal(disk.text('/d/f'), 'written since', `step ${at}`);
+  }
+});
+
 test('a file that landed in a folder goes back only to a name that is free (#3125)', async (t) => {
   const lines = [];
   t.mock.method(console, 'warn', (line) => lines.push(line));
