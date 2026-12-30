@@ -633,15 +633,15 @@ for (const [how, locks, shown] of [
   ['with the page in front, though the browser no longer answers about its locks', 'silent', true],
   ['with a page that has not said whether it is in front', 'answers', undefined],
 ])
-  test(`if the storage stays away for twenty seconds, the kernel ends, ${how}`, async (t) => {
+  test(`if the storage does not come back for five minutes, the kernel ends, ${how}`, async (t) => {
     const pass = clock(t);
     const { lasting, state } = await awayStorage(locks, shown);
     await pass(5);
-    await pass(300, 300);
-    await pass(18);
+    await pass(900, 900);
+    await pass(295);
     assert.deepEqual(state.ends, []);
-    await pass(5);
-    const why = "the browser's storage has not come back";
+    await pass(10);
+    const why = "the browser's storage has not come back, no answer about its folder";
     assert.deepEqual(state.ends.sort(), [`call: ${why}`, `kernel: ${why}`]);
     await assert.rejects(lasting.live(), { code: 'EIO' });
   });
@@ -656,20 +656,118 @@ test('a kernel whose storage stays away in the background does not end, however 
   assert.deepEqual(state.ends, ['call: back']);
 });
 
-test('the limit of a read starts anew when the storage is back', async (t) => {
+test('a storage that is busy for minutes is waited for, while it is opened again and after that', async (t) => {
   const pass = clock(t);
-  const limits = new WakingLimits();
+  const { root, locks } = webkitDisk().tab();
+  let busy = Promise.resolve();
+  let tops = 0;
+  const removed = [];
+  const queued = async (op) => {
+    await busy;
+    return op();
+  };
+  const top = () => ({
+    kind: 'directory',
+    resolve: () => queued(() => root.resolve(root)),
+    removeEntry: () => queued(() => void removed.push('tree')),
+  });
+  const lasting = await LastingStorage.start({
+    top: () => queued(() => tops++ && top()).then((it) => it || top()),
+    locks,
+    shown: () => true,
+  });
+  const ends = [];
+  void lasting.gone.then(() => ends.push('kernel ended'));
+  const first = Promise.withResolvers();
+  busy = first.promise;
+  lasting.lost(lasting.now());
+  void lasting.live().then(() => ends.push('back'));
+  await pass(120);
+  assert.deepEqual(ends, []);
+  first.resolve();
+  await pass(10);
+  assert.deepEqual(ends, ['back']);
+  const second = Promise.withResolvers();
+  busy = second.promise;
+  const [link, opened] = [lasting.now(), tops];
+  const removing = lasting.root().removeEntry('tree', { recursive: true });
+  void removing.then(() => ends.push('removed'));
+  await pass(120);
+  assert.deepEqual([ends, lasting.now() === link, tops], [['back'], true, opened]);
+  second.resolve();
+  await pass(3);
+  assert.deepEqual([ends, removed], [['back', 'removed'], ['tree']]);
+});
+
+test('a connection on which nothing answers for five minutes after a loss is given up, and the call is done on a new one', async (t) => {
+  const pass = clock(t);
+  const { root, locks } = webkitDisk().tab();
+  const never = () => new Promise(() => {});
+  let silent = false;
+  let tops = 0;
+  const lasting = await LastingStorage.start({
+    top: async () => {
+      const mine = ++tops;
+      const mute = () => silent && mine === 2;
+      return {
+        kind: 'directory',
+        resolve: () => (mute() ? never() : root.resolve(root)),
+        getFileHandle: (...args) => (mute() ? never() : root.getFileHandle(...args)),
+      };
+    },
+    locks,
+    shown: () => true,
+  });
+  lasting.lost(lasting.now());
+  await lasting.live();
+  assert.equal(tops, 2);
+  silent = true;
+  let made;
+  void lasting
+    .root()
+    .getFileHandle('f', { create: true })
+    .then(({ name }) => {
+      made = name;
+    });
+  await pass(290);
+  assert.deepEqual([made, tops], [undefined, 2]);
+  await pass(40);
+  assert.deepEqual([made, tops], ['f', 3]);
+});
+
+test('the limits of reads and mounts do not count while the storage is away', async (t) => {
+  const pass = clock(t);
   let late = false;
-  limits.limited(25_000, () => {
+  new WakingLimits().limited(25_000, () => {
     late = true;
   });
-  const { returns } = await awayStorage('answers', true);
-  await pass(15);
+  const { state, returns } = await awayStorage('silent', false);
+  await pass(100);
   returns();
   await pass(24);
-  assert.equal(late, false);
-  await pass(5);
+  assert.deepEqual([state.ends, late], [['call: back'], false]);
+  await pass(4);
   assert.equal(late, true);
+});
+
+test('a storage that dies again and again while it is opened keeps the kernel for five minutes', async (t) => {
+  const pass = clock(t);
+  const { root, locks } = webkitDisk().tab();
+  let dies = false;
+  const lasting = await LastingStorage.start({ top: async () => root, locks, shown: () => true });
+  lasting.check('dying', async () => {
+    if (dies) throw new DOMException('Connection is lost', 'UnknownError');
+  });
+  dies = true;
+  let ended;
+  void lasting.gone.then(({ message }) => {
+    ended = message;
+  });
+  lasting.lost(lasting.now());
+  await pass(290);
+  assert.equal(ended, undefined);
+  await pass(15);
+  assert.equal(ended, "the browser's storage has not come back, last error: UnknownError");
 });
 
 test('a kernel ends if a page deletes its metadata, and does not hold the page up', async () => {

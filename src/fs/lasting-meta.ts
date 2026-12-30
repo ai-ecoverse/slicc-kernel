@@ -73,10 +73,13 @@ class LastingDb {
     if (link?.db) link.db.onversionchange = () => this.onversionchange?.();
   }
 
-  private marked(link: Link): Promise<Mark | undefined> {
+  private async row(link: Link): Promise<Mark | undefined> {
     const db = link.db as IDBDatabase;
-    const row = asked(db.transaction(META_STORE).objectStore(META_STORE).get(this.key));
-    return this.storage.hear(link, row, () => Promise.reject(new Error('the metadata is stuck')));
+    return asked(db.transaction(META_STORE).objectStore(META_STORE).get(this.key));
+  }
+
+  private marked(link: Link): Promise<Mark | undefined> {
+    return this.storage.hear(link, this.row(link), () => this.row(link));
   }
 
   async begin(): Promise<void> {
@@ -86,7 +89,7 @@ class LastingDb {
       await asked(store.put({ path: this.key, cut: [] }));
     });
     this.follow(this.storage.now());
-    this.storage.check(async (link) => {
+    this.storage.check('its metadata', async (link) => {
       this.follow(link);
       if (await this.marked(link)) return;
       throw new StorageGone("the browser has emptied this kernel's storage");

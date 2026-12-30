@@ -37,7 +37,7 @@
 
    Left out: a question that never gets an answer while A opens the storage again, or in the minute after
    that: another attempt runs beside it (reopen), or a later question tells that the answer is lost
-   (attend). Without the storage for 20 seconds, the kernel ends. Reading. WebKit asks for the size of a File later and answers 0 if the process has ended, so
+   (attend). Without the storage for five minutes, the kernel ends. Reading. WebKit asks for the size of a File later and answers 0 if the process has ended, so
    a 0 counts only after an answer as in Prove (file). A move() whose hidden file is only half: the file is filled and flushed before, and
    whole() begins again with a new one if that is cut (again). Several steps at once: the locks and
    gates that order them are held meanwhile. A stream, which can't be written again and fails with EIO.
@@ -54,10 +54,10 @@
      src/fs/lasting.ts LastingStorage.still e5c3b3f0
      src/fs/lasting.ts LastingStorage.answers 133223f3
      src/fs/lasting.ts LastingStorage.hear 8c93e8f7
-     src/fs/lasting.ts LastingStorage.attend 4fcd2cb8
-     src/fs/lasting.ts LastingStorage.attempt 75b43ee8
+     src/fs/lasting.ts LastingStorage.attend 6090031d
+     src/fs/lasting.ts LastingStorage.attempt 32299be8
      src/fs/lasting.ts LastingStorage.lost 2d61be3a
-     src/fs/lasting.ts LastingStorage.reopen a19fa081
+     src/fs/lasting.ts LastingStorage.reopen 390e8ef3
      src/fs/lasting.ts LastingStorage.live f37d4e49
      src/fs/lasting.ts LastingStorage.unmoved cf0812ff
      src/fs/lasting.ts LastingStorage.unremoved 6c234411

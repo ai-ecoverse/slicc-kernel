@@ -22,16 +22,20 @@ export const later = (ms: number) =>
     (timer as { unref?: () => void }).unref?.();
   });
 
-let restarts = 0;
+let holds = 0;
 
-export function restartLimits(): void {
-  restarts++;
+export function holdLimits(): () => void {
+  holds++;
+  return () => {
+    holds--;
+  };
 }
 
 export interface WakingOptions {
   tidy?: boolean;
   locks?: LockManagerLike | undefined;
   shown?: (() => boolean | undefined) | undefined;
+  unheld?: boolean;
 }
 
 export class WakingLimits {
@@ -39,6 +43,7 @@ export class WakingLimits {
   private readonly tidy: boolean;
   private readonly locks: LockManagerLike | undefined;
   private readonly shown: WakingOptions['shown'];
+  private readonly unheld: boolean;
   private ticking = false;
   private ticked = 0;
   private endTick: (() => void) | undefined;
@@ -47,6 +52,7 @@ export class WakingLimits {
     this.tidy = options.tidy === true;
     this.locks = options.locks;
     this.shown = options.shown;
+    this.unheld = options.unheld === true;
   }
 
   limited(ms: number, expired: () => void): WakingLimit {
@@ -86,7 +92,6 @@ export class WakingLimits {
   private async watch(): Promise<void> {
     this.ticking = true;
     while (this.waiting.size > 0) {
-      const before = restarts;
       await this.tick();
       const [oldest] = this.waiting;
       if (oldest && oldest.since < this.ticked && this.shown?.() !== true) {
@@ -96,7 +101,7 @@ export class WakingLimits {
       const now = performance.now();
       const asleep = now - this.ticked > ASLEEP_MS;
       for (const each of this.waiting) {
-        if (asleep || restarts !== before) each.since = each.heard = now;
+        if (asleep || (holds > 0 && !this.unheld)) each.since = each.heard = now;
         if (now - each.heard < each.ms) continue;
         this.waiting.delete(each);
         each.expired();

@@ -1,4 +1,4 @@
-import { later, restartLimits, WakingLimits } from '../waking-limit.ts';
+import { holdLimits, later, WakingLimits } from '../waking-limit.ts';
 import { checkLanding, fileAt, type Spot } from './landing.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
@@ -8,7 +8,8 @@ const TRY_MS = 50;
 const TRY_MAX_MS = 1000;
 const PATIENCE_MS = 8000;
 const ASK_FOR_MS = 5000;
-export const GONE_MS = 20_000;
+const GIVEN_UP_MS = 300_000;
+const NOT_BACK = "the browser's storage has not come back";
 const SILENT_MS = 10_000;
 const WATCHED_MS = 60_000;
 const PROVED = Symbol('proved');
@@ -56,11 +57,22 @@ interface Waiting {
 
 class Unanswered extends Error {}
 
+type Asks = <T>(what: string, answer: Promise<T>) => Promise<T>;
+
 async function gathered<T>(each: AsyncIterable<T>): Promise<T[]> {
   const all: T[] = [];
   for await (const one of each) all.push(one);
   return all;
 }
+
+const soon = (answer: Promise<unknown>): Promise<unknown> =>
+  Promise.race([
+    answer.then(
+      () => true,
+      () => false
+    ),
+    later(ASK_FOR_MS),
+  ]);
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -139,14 +151,15 @@ export class LastingStorage {
   private readonly asked = new WeakMap<Link, { now: Promise<boolean>; next?: Promise<boolean> }>();
   private readonly waiting = new WeakMap<Link, Set<Waiting>>();
   private readonly dead = new WeakSet<Link>();
-  private readonly checks: Array<(link: Link) => Promise<void>> = [];
+  private readonly checks: Array<[what: string, run: (link: Link) => Promise<void>]> = [];
   private readonly listeners: Array<() => void> = [];
   private readonly over = Promise.withResolvers<StorageGone>();
   readonly gone: Promise<StorageGone> = this.over.promise;
 
   private constructor(options: LastingOptions) {
     this.options = options;
-    this.limits = new WakingLimits({ tidy: true, locks: options.locks, shown: options.shown });
+    const { locks, shown } = options;
+    this.limits = new WakingLimits({ tidy: true, unheld: true, locks, shown });
     this.opening = this.connect().then((link) => this.use(link));
   }
 
@@ -168,8 +181,8 @@ export class LastingStorage {
     return new LastingDirectory(this, path, handle.name) as unknown as FileSystemDirectoryHandle;
   }
 
-  check(run: (link: Link) => Promise<void>): void {
-    this.checks.push(run);
+  check(what: string, run: (link: Link) => Promise<void>): void {
+    this.checks.push([what, run]);
   }
 
   onBack(listener: () => void): void {
@@ -187,15 +200,19 @@ export class LastingStorage {
       };
       locks.request(name, held).catch(reject);
     });
-    this.check(async () => {
+    this.check('its locks', async () => {
       const { held = [] } = await locks.query();
       if (held.some((lock) => lock.name === name)) return;
       throw new StorageGone("the browser has given this kernel's locks away");
     });
   }
 
-  private async connect(): Promise<Link> {
-    const [root, db] = await Promise.all([this.options.top(), this.options.open?.()]);
+  private async connect(asks: Asks = (_, answer) => answer): Promise<Link> {
+    const { top, open } = this.options;
+    const [root, db] = await Promise.all([
+      asks('its folder', top()),
+      open && asks('its database', open()),
+    ]);
     return { root, db };
   }
 
@@ -249,24 +266,21 @@ export class LastingStorage {
       const now = performance.now();
       if (now > until && ![...all].some(({ since }) => since < until)) return;
       for (const each of [...all].filter(({ since }) => now - since > SILENT_MS)) {
-        const asked = each.ask().then(
-          () => true,
-          () => false
-        );
-        const answered = await Promise.race([asked, later(ASK_FOR_MS)]);
+        const answered = await soon(each.ask());
         if (!all.has(each)) continue;
-        if (!answered) return this.lost(link);
-        all.delete(each);
-        each.drop(new Unanswered());
+        if (answered) {
+          all.delete(each);
+          each.drop(new Unanswered());
+        } else if (now - each.since > GIVEN_UP_MS) return this.lost(link);
       }
     }
   }
 
-  private async attempt(over: () => boolean): Promise<Link | undefined> {
-    const link = await this.connect();
+  private async attempt(over: () => boolean, asks: Asks): Promise<Link | undefined> {
+    const link = await this.connect(asks);
     try {
-      for (const check of this.checks) if (!over()) await check(link);
-      if (!over() && (await this.answers(link)) && !over()) return link;
+      for (const [what, run] of this.checks) if (!over()) await asks(what, run(link));
+      if (!over() && (await asks('its root', this.answers(link))) && !over()) return link;
     } catch (err) {
       link.db?.close();
       throw err;
@@ -278,14 +292,23 @@ export class LastingStorage {
   private async reopen(): Promise<Link> {
     const found = Promise.withResolvers<Link>();
     let over = false;
-    const limit = this.limits.limited(GONE_MS, () =>
-      found.reject(new StorageGone("the browser's storage has not come back"))
-    );
+    const release = holdLimits();
+    const open = new Set<string>();
+    let failure = '';
+    const giveUp = () => {
+      const silent = open.size > 0 ? `, no answer about ${[...open].join(' and ')}` : '';
+      found.reject(new StorageGone(`${NOT_BACK}${silent}${failure}`));
+    };
+    const limit = this.limits.limited(GIVEN_UP_MS, giveUp);
+    const asks: Asks = (what, answer) => {
+      open.add(what);
+      return answer.finally(() => open.delete(what));
+    };
     const attempts = async () => {
       let patience = TRY_MAX_MS;
       for (let wait = 0; !over; wait = Math.min(TRY_MAX_MS, wait * 2 || TRY_MS)) {
         if (wait > 0) await pause(wait);
-        const attempt = this.attempt(() => over).then(
+        const attempt = this.attempt(() => over, asks).then(
           (link) => {
             if (!link) return;
             over = true;
@@ -293,6 +316,7 @@ export class LastingStorage {
           },
           (err: unknown) => {
             if (err instanceof StorageGone) found.reject(err);
+            else failure = `, last error: ${nameOf(err)}`;
           }
         );
         const silent = pause(patience).then(() => true);
@@ -304,7 +328,6 @@ export class LastingStorage {
       const link = await found.promise;
       for (const listener of this.listeners) listener();
       this.use(link);
-      restartLimits();
       void this.attend(link);
       return link;
     } catch (err) {
@@ -313,6 +336,7 @@ export class LastingStorage {
     } finally {
       over = true;
       limit.stop();
+      release();
     }
   }
 
