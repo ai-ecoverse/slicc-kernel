@@ -29,7 +29,8 @@ for (const { name, options, skip } of HOSTS) {
 
   row('programs with a large memory start with a smaller one, or wait for room', async () => {
     for (const gib of [9, 1.5]) {
-      const { lines, messages } = await inRoom(gib, options, ['bash', '-c', GROUP(5)]);
+      const { lines, messages, dead } = await inRoom(gib, options, ['bash', '-c', GROUP(5)]);
+      assert.equal(dead, '0', 'no start that was refused stays behind');
       assert.deepEqual([lines, messages], [Array(5).fill('ok'), ''], `${gib} GiB`);
     }
   });

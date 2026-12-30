@@ -4278,6 +4278,7 @@ export class Launcher {
       await handle.exited;
       this.traceAdmitted(handle.pid, false);
       this.bigMemories.left(handle.pid);
+      if (ppid !== undefined) this.reaped(handle.pid, ppid);
       await (big ? this.roomFor(ppid, since) : this.memories.refused()).catch(async (err) => {
         await fds.closeAll();
         throw err;

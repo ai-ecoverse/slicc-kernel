@@ -10,6 +10,8 @@ const SPAWNS = `import subprocess, sys
 try: print(subprocess.run(sys.argv[1:]).returncode)
 except OSError as e: print(e.strerror)
 `;
+const DEAD =
+  'n=0; for f in /proc/[0-9]*/stat; do read -r l < $f; case "$l" in *") Z "*) n=$((n+1));; esac; done; echo $n';
 const PAIR = `import os, subprocess, sys, time
 me, other = sys.argv[1:]
 open('/tmp/' + me, 'w').close()
@@ -35,6 +37,12 @@ for (const [name, text] of Object.entries({
 }))
   await kernel.writeFile(`/s/${name}.py`, text);
 const { stdout, stderr } = await kernel.run(argv, { env });
+const left = await kernel.run(['bash', '-c', DEAD]);
 const messages = await kernel.run(['cat', '/proc/sys/kernel/slicc_messages']);
-const said = { lines: stdout.trim().split('\n'), stderr, messages: messages.stdout };
+const said = {
+  lines: stdout.trim().split('\n'),
+  stderr,
+  messages: messages.stdout,
+  dead: left.stdout.trim(),
+};
 process.stdout.write(JSON.stringify(said), () => process.exit(0));
