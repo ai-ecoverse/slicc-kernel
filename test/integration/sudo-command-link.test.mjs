@@ -152,26 +152,39 @@ for (const { name, options } of HOSTS.filter(({ js }) => js)) {
   row(
     'a link that leads elsewhere at any step between the approval and the start runs nothing else',
     async (t) => {
-      const { box, point, sudo } = await boot(t);
+      const { box, point, sudo } = await boot(t, { cron: { poll: false } });
       const wrong = [];
       const [refused, finished] = [{}, {}];
+      let before = [];
       for (const [what, { file, link, to, says }] of Object.entries(CASES))
         for (const back of [false, true])
           for (let step = 1, more = true; more; step += STEP) {
-            await point(link, first[link]);
+            await point(link, first[link]).catch((cause) => {
+              const told = `${what}, back ${back}, step ${step}: ${cause.message}`;
+              const run = `link changes of the run before, as it ended: ${JSON.stringify(before)}`;
+              throw new Error(`${told}; ${run}`, { cause });
+            });
+            const changes = [];
             let seen = 0;
             box.approve = () => {
-              box.onRead = async () => {
+              box.onRead = async (paths) => {
                 const at = ++seen - step;
                 if (at !== 0 && !(back && at === 2)) return;
                 const { onRead } = box;
                 box.onRead = undefined;
-                await point(link, at === 0 ? to : first[link]);
+                const change = { read: seen, step, paths, state: 'still running' };
+                changes.push(change);
+                await point(link, at === 0 ? to : first[link]).catch((err) => {
+                  change.state = err.message;
+                  throw err;
+                });
+                change.state = 'done';
                 box.onRead = onRead;
               };
               return 'once';
             };
             const ran = await sudo(file);
+            before = changes.map((change) => ({ ...change }));
             box.onRead = undefined;
             more = seen >= step;
             (ran.status === 0 ? finished : refused)[what] = true;

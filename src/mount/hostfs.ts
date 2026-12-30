@@ -1,4 +1,5 @@
 import { type MakePortPair, messageChannel } from '../ports.ts';
+import { type WakingLimit, WakingLimits } from '../waking-limit.ts';
 import { type FilesystemHandlers, fsError, type OpenFlags, serveFilesystem } from './driver.ts';
 import type { HostfsOrigin } from './hostfs-records.ts';
 import { type MediumHandlers, mediumSlot } from './medium.ts';
@@ -9,6 +10,7 @@ import type {
   DriverEntry,
   DriverOwner,
   DriverStatfs,
+  PathKeys,
 } from './protocol.ts';
 
 export interface HostfsPortGrant {
@@ -113,6 +115,21 @@ function straightOf(client: HostfsTransport): HostfsTransport {
   return view;
 }
 
+function keyedOf(client: HostfsTransport, keys: PathKeys): HostfsTransport {
+  const { parent, fromParent, toParent, directory } = keys;
+  const keysOf = (op: string, body: Record<string, unknown> = {}) => {
+    if (!WALKS.has(op) || body.path === '') return op === 'list' && directory ? { directory } : {};
+    if (op === 'rename') return { fromParent, toParent };
+    if (op === 'list') return { ...(directory && { directory }) };
+    return { ...(parent && { parent }) };
+  };
+  const straight = straightOf(client);
+  const view = Object.create(straight) as HostfsTransport;
+  view.call = (op, body, handle) => straight.call(op, { ...keysOf(op, body), ...body }, handle);
+  bases.set(view, baseOf(client));
+  return view;
+}
+
 function rel(path: string): string {
   return path.replace(/^\/+/, '');
 }
@@ -122,6 +139,7 @@ interface Remote {
   token: string;
   fh: number;
   etag: string | undefined;
+  attr: DriverAttr | undefined;
   restore: Restore | undefined;
 }
 
@@ -383,7 +401,7 @@ async function createIn(
   path: string,
   parent: string,
   owner: DriverOwner | undefined
-): Promise<void> {
+): Promise<DriverAttr | undefined> {
   const mode = askedMode(owner);
   const opened = await createWithMode(client, mode, (how) =>
     client.call<Opened>('open', {
@@ -400,6 +418,7 @@ async function createIn(
   try {
     if (wasThere(opened)) throw fsError('EEXIST', path);
     await giveMode(client, path, opened, mode);
+    return opened.attr;
   } finally {
     await client.call('release', { fh: opened.fh }, true);
   }
@@ -436,7 +455,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     if (!remote) throw fsError('EBADF', `handle ${fh}`);
     return fresh(remote);
   };
-  const serving = (current: () => HostfsTransport): MediumHandlers => {
+  const serving = (current: () => HostfsTransport, keyed = false): MediumHandlers => {
     const call = <T>(op: string, body: Record<string, unknown> = {}) => current().call<T>(op, body);
     const handlers: MediumHandlers = {
       async getattr(path) {
@@ -460,7 +479,8 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
       async open(path: string, flags: OpenFlags) {
         const client = current();
         const token = client.token;
-        const mayCreate = flags.create && !flags.exclusive && flags.owner?.mode !== undefined;
+        const asked = flags.owner?.mode !== undefined || keyed;
+        const mayCreate = flags.create && !flags.exclusive && asked;
         const { opened, restore } = await (mayCreate ? openOrCreate : openAs)(
           lending,
           client,
@@ -472,6 +492,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
           token,
           fh: opened.fh,
           etag: flags.write ? undefined : opened.attr?.etag,
+          attr: opened.attr && { ...opened.attr, ...(restore && { mode: restore.mode }) },
           restore,
         });
         return nextFh;
@@ -491,6 +512,15 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         for (let at = 0; at < bytes.length; at += most) {
           await remote.client.write(remote.fh, offset + at, bytes.subarray(at, at + most));
         }
+      },
+      async opened(fh) {
+        const { attr } = live(fh);
+        if (!attr) throw fsError('ENOTSUP', 'the host said nothing about the file it opened');
+        return attr;
+      },
+      async setOpened(fh, attr) {
+        const { client, fh: open } = live(fh);
+        await baseOf(client).call('setattr', { fh: open, ...attr }, true);
       },
       async release(fh) {
         const remote = handles.get(fh);
@@ -514,7 +544,7 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
         if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);
         const client = current();
         const parent = hostDirectory(client, scope(client), path, parentId, 'checkedCreate');
-        await createIn(client, path, parent, owner);
+        return createIn(client, path, parent, owner);
       },
       rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
       unlink: async (path) => void (await call('unlink', { path: rel(path) })),
@@ -549,7 +579,19 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     };
     return handlers;
   };
-  return { ...serving(current), nofollow: serving(() => straightOf(current())) };
+  const keysFor = (keys: PathKeys): PathKeys => {
+    const client = current();
+    const own = ([name, key]: [string, unknown]) => [
+      name,
+      hostDirectory(client, scope(client), '/', key as string, 'checkedPaths'),
+    ];
+    return Object.fromEntries(Object.entries(keys).map(own));
+  };
+  return {
+    ...serving(current),
+    nofollow: serving(() => straightOf(current())),
+    keyed: (keys) => serving(() => keyedOf(current(), keysFor(keys)), true),
+  };
 }
 
 function hostDirectory(
@@ -557,7 +599,7 @@ function hostDirectory(
   prefix: string,
   path: string,
   id: number | string,
-  capability: 'checkedMkdir' | 'checkedCreate' | 'checkedChmod'
+  capability: 'checkedMkdir' | 'checkedCreate' | 'checkedChmod' | 'checkedPaths'
 ): string {
   if (client.capabilities[capability] !== true || typeof id !== 'string')
     throw fsError('ENOTSUP', `${path}: this folder has no ${capability}`);
@@ -727,6 +769,7 @@ export interface PortLiveness {
 
 export function timed(transport: HostfsTransport, ms: number): HostfsTransport {
   const inflight = new Set<Promise<unknown>>();
+  const limits = new WakingLimits({ tidy: true });
   const guard = <T>(
     name: string,
     run: () => Promise<T>,
@@ -739,21 +782,22 @@ export function timed(transport: HostfsTransport, ms: number): HostfsTransport {
       inflight.add(running);
       const done = () => inflight.delete(running);
       running.then(done, done);
-      const timer = setTimeout(() => {
+      const silent = () => {
         expired = true;
         const why = `the host folder did not answer ${name} within ${ms} ms`;
         transport.retire?.(why);
         expire?.(running);
         reject(fsError('ENOTCONN', why));
-      }, ms);
+      };
+      const limit = limits.limited(ms, silent);
       running.then(
         (value) => {
-          clearTimeout(timer);
+          limit.stop();
           if (expired) late?.(value);
           resolve(value);
         },
         (err) => {
-          clearTimeout(timer);
+          limit.stop();
           reject(err);
         }
       );
@@ -824,7 +868,8 @@ export class PortTransport implements HostfsTransport {
   private readonly lingerMs: number;
   private beat: ReturnType<typeof setInterval> | undefined;
   private answers = false;
-  private pinged: number | undefined;
+  private readonly limits = new WakingLimits({ tidy: true });
+  private pinged: WakingLimit | undefined;
 
   constructor(grant: HostfsPortGrant, liveness: PortLiveness = {}) {
     this.port = grant.port;
@@ -837,7 +882,7 @@ export class PortTransport implements HostfsTransport {
     this.port.addEventListener('message', (event: MessageEvent<PortReply>) => {
       if (event.data?.pong) {
         this.answers = true;
-        this.pinged = undefined;
+        this.unping();
       } else this.waiting.get(event.data?.id)?.(event.data);
     });
     this.port.addEventListener('close', () => this.fail("the folder's port closed"));
@@ -856,9 +901,17 @@ export class PortTransport implements HostfsTransport {
     this.fail(why);
   }
 
+  private unping(): void {
+    this.pinged?.stop();
+    this.pinged = undefined;
+  }
+
   private ping(): void {
     if (this.pinged !== undefined) return;
-    this.pinged = Date.now();
+    const silent = () => {
+      if (this.answers) this.fail("the folder's port stopped answering");
+    };
+    this.pinged = this.limits.limited(this.deadMs, silent);
     try {
       this.port.postMessage({ id: 0, op: 'ping' });
     } catch {}
@@ -871,10 +924,7 @@ export class PortTransport implements HostfsTransport {
       if (this.waiting.size === 0) {
         clearInterval(this.beat);
         this.beat = undefined;
-        return;
-      }
-      if (this.answers && this.pinged !== undefined && Date.now() - this.pinged > this.deadMs) {
-        this.fail("the folder's port stopped answering");
+        this.unping();
         return;
       }
       this.ping();
@@ -900,6 +950,7 @@ export class PortTransport implements HostfsTransport {
     }
     clearInterval(this.beat);
     this.beat = undefined;
+    this.unping();
     this.dead ??= why;
     for (const settle of [...this.waiting.values()])
       settle({ id: 0, error: { code: 'ENOTCONN', message: why } });
@@ -913,17 +964,17 @@ export class PortTransport implements HostfsTransport {
     const id = ++this.next;
     if (this.dead) return Promise.reject(fsError('ENOTCONN', this.dead));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
+      const limit = this.limits.limited(
+        this.requestMs + Math.ceil(bytes / 1_048_576) * PORT_MS_PER_MIB,
         () => {
           this.waiting.delete(id);
           reject(fsError('ETIMEDOUT', "the folder's port did not answer"));
           this.fail("the folder's port stopped answering");
-        },
-        this.requestMs + Math.ceil(bytes / 1_048_576) * PORT_MS_PER_MIB
+        }
       );
       this.watchBeat();
       this.waiting.set(id, (reply) => {
-        clearTimeout(timer);
+        limit.stop();
         this.waiting.delete(id);
         if (reply.error) reject(fsError(reply.error.code ?? 'EIO', reply.error.message ?? ''));
         else resolve(reply);
@@ -1122,6 +1173,8 @@ export async function openHostfs(
     ...(active?.capabilities.checkedCreate === true ? { checkedCreate: true } : {}),
     ...(active?.capabilities.checkedChmod === true ? { checkedChmod: true } : {}),
     ...(active?.capabilities.nofollow === true ? { nofollow: true } : {}),
+    ...(active?.capabilities.checkedPaths === true ? { checkedPaths: true } : {}),
+    ...(active?.capabilities.setattrByHandle === true ? { setattrByHandle: true } : {}),
     ...(active ? { maxIo: Math.min(active.maxIo, HOSTFS_IO) } : {}),
   });
   const served = serveFilesystem(

@@ -1,5 +1,6 @@
 import { headerNotified } from '../async/header-hook.ts';
-import { SYNC_FS_REQUEST_TIMEOUT_MS, type SyncFsResult } from './sync-fs-wire.ts';
+import { type WakingLimit, WakingLimits } from '../waking-limit.ts';
+import type { SyncFsResult } from './sync-fs-wire.ts';
 import type { SyncSabRequestBody } from './sync-sab-wire.ts';
 import {
   encodeSabResult,
@@ -32,13 +33,11 @@ export interface SyncSabResponderHandle {
   dispose(): void;
 }
 
-interface PendingPayload {
+interface Reply {
+  id: number;
   status: number;
   payload: Uint8Array;
-  timer?: ReturnType<typeof setTimeout>;
 }
-
-const PENDING_TTL_MS = SYNC_FS_REQUEST_TIMEOUT_MS + 5_000;
 
 export type SyncSabDispatchRequest = SyncSabRequestBody & { token: string };
 
@@ -54,27 +53,21 @@ export function attachSyncSabResponder(
 ): SyncSabResponderHandle {
   const views: SabViews = sabViews(sab);
   const { header, window } = views;
-  const pending = new Map<number, PendingPayload>();
+  let kept: Reply | undefined;
+  const limits = new WakingLimits();
+  let last: WakingLimit | undefined;
   let disposed = false;
 
   const { dispatch } = opts;
 
-  function drop(id: number): void {
-    const entry = pending.get(id);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    pending.delete(id);
-  }
+  const asked = (id: number): boolean => Atomics.load(header, SAB_I_REQ) === id;
 
-  function publish(id: number, entry: PendingPayload, offset: number): void {
-    if (Atomics.load(header, SAB_I_REQ) !== id) {
-      drop(id);
-      return;
-    }
-    const chunk = Math.min(window.byteLength, entry.payload.byteLength - offset);
-    if (chunk > 0) window.set(entry.payload.subarray(offset, offset + chunk));
-    Atomics.store(header, SAB_I_STATUS, entry.status);
-    storeU53(header, SAB_I_TOTAL, SAB_I_TOTAL_HI, entry.payload.byteLength);
+  function publish(reply: Reply, offset: number): void {
+    const { id, status, payload } = reply;
+    const chunk = Math.min(window.byteLength, payload.byteLength - offset);
+    if (chunk > 0) window.set(payload.subarray(offset, offset + chunk));
+    Atomics.store(header, SAB_I_STATUS, status);
+    storeU53(header, SAB_I_TOTAL, SAB_I_TOTAL_HI, payload.byteLength);
     Atomics.store(header, SAB_I_CHUNK, chunk);
     storeU53(header, SAB_I_OFFSET, SAB_I_OFFSET_HI, offset);
     Atomics.store(header, SAB_I_SEQ, id);
@@ -82,73 +75,60 @@ export function attachSyncSabResponder(
     Atomics.add(header, SAB_I_PUB, 1);
     Atomics.notify(header, SAB_I_PUB);
     headerNotified(header, SAB_I_PUB);
-
-    if (offset + chunk >= entry.payload.byteLength) drop(id);
-    else if (entry.timer) {
-      clearTimeout(entry.timer);
-      entry.timer = setTimeout(() => drop(id), PENDING_TTL_MS);
-    }
+    kept = offset + chunk < payload.byteLength ? reply : undefined;
   }
 
   function settle(id: number, result: SyncFsResult): void {
-    if (disposed) return;
-    const { status, payload } = encodeSabResult(result);
-
-    drop(id);
-    const entry: PendingPayload = { status, payload };
-    if (payload.byteLength > window.byteLength) {
-      entry.timer = setTimeout(() => drop(id), PENDING_TTL_MS);
-      pending.set(id, entry);
-    }
-    publish(id, entry, 0);
+    if (disposed || !asked(id)) return;
+    publish({ id, ...encodeSabResult(result) }, 0);
   }
 
   const handler = (event: MessageEvent): void => {
     const data = event.data as
-      | { type?: unknown; id?: unknown; req?: unknown; offset?: unknown }
+      | { type?: unknown; id?: unknown; req?: unknown; offset?: unknown; limit?: unknown }
       | undefined;
     if (!data || typeof data.id !== 'number') return;
     if (data.type === SYNC_SAB_NEXT_MSG) {
-      const entry = pending.get(data.id);
+      const reply = kept;
       const offset = (data as Partial<SyncSabNextMsg>).offset;
       if (
-        !entry ||
+        reply?.id !== data.id ||
         typeof offset !== 'number' ||
         !Number.isInteger(offset) ||
         offset < 0 ||
-        offset > entry.payload.byteLength
+        offset > reply.payload.byteLength
       ) {
         settle(data.id, { ok: false, errno: 'EIO', message: 'sync-sab: bad continuation' });
         return;
       }
-      publish(data.id, entry, offset);
+      publish(reply, offset);
       return;
     }
     if (data.type !== SYNC_SAB_REQ_MSG || !data.req || typeof data.req !== 'object') return;
-    const id = data.id;
-
+    const { id, limit } = data;
     const body = (data as SyncSabReqMsg).req;
     const req = { ...body, token } as SyncSabDispatchRequest;
+    let waits = true;
+    const answer = (result: SyncFsResult): void => {
+      if (!waits) return;
+      waits = false;
+      within?.stop();
+      settle(id, result);
+    };
+    const failed = (message: string) => answer({ ok: false, errno: 'EIO', message });
+    const within =
+      typeof limit === 'number'
+        ? limits.limited(limit, () => failed(`no answer within ${limit} ms`))
+        : undefined;
+    last = within;
     let dispatched: Promise<SyncFsResult>;
     try {
       dispatched = dispatch(req);
     } catch (err) {
-      settle(id, {
-        ok: false,
-        errno: 'EIO',
-        message: err instanceof Error ? err.message : String(err),
-      });
+      failed(err instanceof Error ? err.message : String(err));
       return;
     }
-    void dispatched.then(
-      (result) => settle(id, result),
-      (err) =>
-        settle(id, {
-          ok: false,
-          errno: 'EIO',
-          message: err instanceof Error ? err.message : String(err),
-        })
-    );
+    void dispatched.then(answer, (err) => failed(err instanceof Error ? err.message : String(err)));
   };
 
   port.addEventListener('message', handler);
@@ -157,7 +137,8 @@ export function attachSyncSabResponder(
       if (disposed) return;
       disposed = true;
       port.removeEventListener('message', handler);
-      for (const id of [...pending.keys()]) drop(id);
+      last?.stop();
+      kept = undefined;
     },
   };
 }

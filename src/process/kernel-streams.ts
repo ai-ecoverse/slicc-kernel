@@ -64,6 +64,7 @@ interface DevDirFs extends TtyNodeFs {
 const TTY_NAME = /^tty\d+$/;
 
 const DEVICE_PATH = /^\/dev\/tty(?:USB|ACM)\d+$/;
+const BUILTIN_PATH = /^\/dev\/(?:null|zero|full|random|urandom|tty\d*|ptmx)$/;
 const DEVICE_LEAF = /^tty(?:USB|ACM)\d+$/;
 const SERIAL_DIR = '/dev/serial';
 const BY_ID_DIR = '/dev/serial/by-id';
@@ -198,6 +199,7 @@ export interface ProcessSys {
       directory?: boolean;
       created?: boolean;
       pin?: { version: string; size: number };
+      begun?: string;
       handle?: number;
       ino?: number;
       fifo?: boolean;
@@ -787,13 +789,13 @@ export class KernelStreams {
     const { lookupPath, getPath } = fs;
     const devMeta = this.sys.devMeta?.bind(this.sys);
     if (!lookupPath || !getPath || !devMeta) return;
-    const deviceOf = (path: string | object, follow: boolean): string | undefined => {
+    const deviceOf = (path: string | object, follow: boolean, builtin = false) => {
       try {
         const at =
           typeof path === 'string'
             ? lookupPath.call(fs, path, { follow }).path
             : getPath.call(fs, path);
-        return DEVICE_PATH.test(at) ? at : undefined;
+        return DEVICE_PATH.test(at) || (builtin && BUILTIN_PATH.test(at)) ? at : undefined;
       } catch {
         return undefined;
       }
@@ -805,13 +807,13 @@ export class KernelStreams {
     const { chmod, chown, utime } = fs;
     if (chmod)
       fs.chmod = (path, mode, dontFollow) => {
-        const device = deviceOf(path, !dontFollow);
+        const device = deviceOf(path, !dontFollow, true);
         if (device === undefined) return chmod.call(fs, path, mode, dontFollow);
         set(device, { mode: mode & 0o7777 });
       };
     if (chown)
       fs.chown = (path, uid, gid, dontFollow) => {
-        const device = deviceOf(path, !dontFollow);
+        const device = deviceOf(path, !dontFollow, true);
         if (device === undefined) return chown.call(fs, path, uid, gid, dontFollow);
         set(device, { uid, gid });
       };
@@ -1175,8 +1177,14 @@ export class KernelStreams {
     for (const name of ['chown', 'lchown', 'chmod', 'lchmod'] as const) {
       const original = fs[name];
       if (typeof original !== 'function') continue;
-      fs[name] = (path: string, ...rest: number[]) =>
-        isPtyPath(path) ? this.existingPty(path) : original.call(fs, path, ...rest);
+      fs[name] = (path: string, ...rest: number[]) => {
+        if (!isPtyPath(path)) return original.call(fs, path, ...rest);
+        const [first, gid] = rest;
+        const owner = name === 'chown' || name === 'lchown';
+        const change = owner ? { uid: first, gid } : { mode: (first as number) & 0o7777 };
+        this.existingPty(path);
+        this.call(() => this.sys.devMeta?.(path, change));
+      };
     }
     for (const name of ['stat', 'lstat'] as const) {
       const original = fs[name];

@@ -45,7 +45,10 @@ export interface PermissionHandle {
 export type MediumHandle = FileSystemDirectoryHandle & PermissionHandle;
 
 type Handlers = Required<
-  Omit<FilesystemHandlers, 'mount' | 'statfs' | 'link' | 'mkfifo' | 'nofollow'>
+  Omit<
+    FilesystemHandlers,
+    'mount' | 'statfs' | 'link' | 'mkfifo' | 'nofollow' | 'keyed' | 'opened' | 'setOpened'
+  >
 >;
 
 export type SessionFs = KernelFs &

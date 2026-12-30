@@ -230,9 +230,14 @@ export function webkitDisk(shared = sharedLocks()) {
 
 export const ended = (err) => err === DEAD;
 
-export async function createKernelOn(disk, options = {}, tab = disk.tab()) {
+export async function createKernelOn(
+  disk,
+  options = {},
+  tab = disk.tab(),
+  channel = `slicc-kernel-dirs:webkit-${crypto.randomUUID()}`
+) {
   globalThis.FileSystemSyncAccessHandle = class {};
-  setTestRootChannel(`slicc-kernel-dirs:webkit-${crypto.randomUUID()}`);
+  setTestRootChannel(channel);
   try {
     return await createNodeKernel({ root: tab.root, ranged: true, ...options });
   } finally {

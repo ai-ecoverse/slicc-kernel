@@ -16,13 +16,13 @@ import type { FacadeSpecs } from './facade/types.ts';
 import type { Attestation, AttestTombstone } from './fs/attest.ts';
 import type { DenialHook } from './fs/dac.ts';
 import { keepsOpenFiles } from './fs/keeps-open.ts';
+import { leavesCopies } from './fs/leaves-copies.ts';
 import type { MetaStore } from './fs/meta.ts';
 import { OpfsFs } from './fs/opfs.ts';
 import type { Protection } from './fs/protect.ts';
 import { Room, rootProbe } from './fs/room.ts';
 import { DEFAULT_USERS, emptyWithMode, fsError, modeOption, type UsersMode } from './fs/types.ts';
 import { pidOwner } from './fs/unlinked.ts';
-import { leavesCopies } from './fs/write-aside.ts';
 import type {
   ConnectOptions,
   DeviceAddOptions,
@@ -55,6 +55,7 @@ import type { ProcessMountPolicy } from './mount/syscall.ts';
 import { guardedLoopback, type HostLoopback } from './node/loopback.ts';
 import { isMemoryRoot, isUnlimited, memoryRoot } from './node/memory-root.ts';
 import { bootWorker } from './node/worker-boot.ts';
+import { endWorker } from './node/worker-end.ts';
 import { diagnosing } from './node/ws-diagnose.ts';
 import { signalNumber } from './serve.ts';
 import type { ApproveHook, SudoReplay } from './sudo.ts';
@@ -325,7 +326,7 @@ export function warmPool(make: MakeWorker, live: Set<() => void>, idleMs = WARM_
   const kill = () => {
     for (const worker of [...spares]) {
       drop(worker);
-      void worker.terminate();
+      void endWorker(worker);
     }
   };
   const fill = () => {
@@ -460,7 +461,7 @@ function nodeWorker(
   if (worker) {
     const kill = () => {
       ending = true;
-      void worker.terminate();
+      void endWorker(worker);
       fail(TERMINATED);
     };
     live.add(kill);
@@ -490,9 +491,9 @@ function nodeWorker(
       const listener = messages.get(handler);
       if (listener) worker?.off('message', listener);
     },
-    terminate: () => {
+    terminate: (who) => {
       ending = true;
-      void worker?.terminate();
+      return worker && endWorker(worker, who);
     },
   };
 }

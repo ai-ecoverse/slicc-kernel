@@ -3,6 +3,7 @@ import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import { syncError } from '../realm/sync-fs-wire.ts';
 import {
   decodeSabResult,
+  limitOf,
   SAB_CLOCK_I64,
   SAB_CLOCK_OFFSET,
   SAB_HEADER_BYTES,
@@ -104,13 +105,12 @@ interface Waiter {
   index: number;
   value: number;
   settle: (result: WaitResult) => void;
-  fail: (err: Error) => void;
+  forget: () => void;
 }
 
 interface Watcher {
   ready: () => boolean;
   settle(): void;
-  fail(err: Error): void;
 }
 
 const CLOCK_BLOCKED = 0;
@@ -160,6 +160,8 @@ function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T>
     );
   });
 }
+
+const forever = () => new Promise<never>(() => {});
 
 class Mirrors {
   readonly buffer = new ArrayBuffer(SAB_HEADER_BYTES);
@@ -225,8 +227,8 @@ class Mirrors {
   }
 
   watch(ready = () => true): { changed: Promise<void>; forget(): void } {
-    const { promise, resolve, reject } = Promise.withResolvers<void>();
-    const watcher = { ready, settle: resolve, fail: reject };
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const watcher = { ready, settle: resolve };
     this.watchers.add(watcher);
     return { changed: promise, forget: () => void this.watchers.delete(watcher) };
   }
@@ -252,13 +254,10 @@ class Mirrors {
     }
   }
 
-  failAll(err: Error): void {
-    for (const watcher of [...this.watchers]) watcher.fail(err);
+  end(): void {
     this.watchers.clear();
-    for (const waiter of [...this.waiters]) {
-      this.waiters.delete(waiter);
-      waiter.fail(err);
-    }
+    for (const waiter of this.waiters) waiter.forget();
+    this.waiters.clear();
   }
 
   words(n: number, memory: number | undefined): ProcessWords {
@@ -279,7 +278,7 @@ class Mirrors {
   }
 
   wait(view: Int32Array, index: number, value: number, timeoutMs: number): Promise<WaitResult> {
-    return new Promise<WaitResult>((resolve, reject) => {
+    return new Promise<WaitResult>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const waiter: Waiter = {
         view,
@@ -289,10 +288,7 @@ class Mirrors {
           clearTimeout(timer);
           resolve(result);
         },
-        fail: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
+        forget: () => clearTimeout(timer),
       };
       this.waiters.add(waiter);
       if (!Number.isFinite(timeoutMs)) return;
@@ -465,7 +461,7 @@ export function createAsyncTransport(
   link.onClose((reason) => {
     closedBy = reason;
     if (!initialised) started.reject(new Error(`the kernel link closed: ${reason}`));
-    mirrors.failAll(syncError('EIO', `kernel link closed: ${reason}`));
+    mirrors.end();
   });
 
   const send = (
@@ -474,14 +470,13 @@ export function createAsyncTransport(
     ms: number,
     label: string
   ): Promise<AsyncAnswer> => {
-    const answered = link.call(msg, transfer).then(async (value) => {
+    const answered = link.call({ ...msg, ...limitOf(ms) }, transfer).then(async (value) => {
       const reply = value as AsyncSyscallReply;
       if (!reply || !isAnswer(reply)) throw syncError('EIO', label);
       await mirrors.accept(reply.mirror);
       return reply;
     });
-    answered.catch(() => undefined);
-    return withTimeout(answered, ms, label).catch((err) => {
+    return answered.catch((err) => {
       throw (err as { code?: unknown }).code === 'EIO' ? err : syncError('EIO', label);
     });
   };
@@ -519,7 +514,7 @@ export function createAsyncTransport(
     },
     async call(asked, askedMs, label, given = [], sink) {
       const timeoutMs = options.deadlines === false ? Number.POSITIVE_INFINITY : askedMs;
-      if (closedBy !== undefined) throw syncError('EIO', label);
+      if (closedBy !== undefined) return forever();
       const { req, token } = snapshotted(asked, options.snapshots);
       const forget = () => {
         if (token !== undefined) options.snapshots?.release(token);
@@ -531,21 +526,19 @@ export function createAsyncTransport(
         return result;
       } catch (err) {
         forget();
+        if (closedBy !== undefined) return forever();
         throw err;
       }
     },
     wait(view, index, value, timeoutMs = Number.POSITIVE_INFINITY) {
       if (Atomics.load(view, index) !== value) return Promise.resolve('not-equal');
-      if (closedBy !== undefined) {
-        return Promise.reject(syncError('EIO', `kernel link closed: ${closedBy}`));
-      }
+      if (closedBy !== undefined) return forever();
       return mirrors.wait(view, index, value, timeoutMs);
     },
     notify: (view, index) => mirrors.notify(view, index),
     watch(ready) {
       if (closedBy === undefined) return mirrors.watch(ready);
-      const changed = Promise.reject(syncError('EIO', `kernel link closed: ${closedBy}`));
-      return { changed, forget: () => {} };
+      return { changed: forever(), forget: () => {} };
     },
     cancel() {
       if (closedBy === undefined && initialised && lastCall > 0) {

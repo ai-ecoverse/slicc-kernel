@@ -1,4 +1,5 @@
 import type { QuotaLocks } from './quota.ts';
+import { Replacements } from './replaced.ts';
 import { fsError, type HeardChange } from './types.ts';
 
 export interface RemoteChange extends HeardChange {
@@ -125,6 +126,9 @@ interface WatchMessage {
   ack?: number;
   from?: string;
   changed?: string[];
+  replacing?: string;
+  replaced?: boolean;
+  unreplaced?: string;
   renames?: true;
   keeps?: true;
   under?: string;
@@ -602,9 +606,37 @@ export class RemoteWatch {
       this.heardDirectories(data.ack, data.heldDirs);
       this.acked(data.ack, data.from);
     }
+    this.replacedHeard(data);
     if (data.changed !== undefined) this.emit({ paths: data.changed, trees: [], content: true });
     this.releaseHeard(data);
     this.holdHeard(data);
+  }
+
+  readonly replacements = new Replacements();
+
+  private replacedHeard({ replacing, changed, replaced, unreplaced }: WatchMessage): void {
+    if (replacing !== undefined) this.replacements.begins(replacing);
+    if (unreplaced !== undefined) this.replacements.ends(unreplaced, false);
+    if (replaced) for (const path of changed ?? []) this.replacements.ends(path, true);
+  }
+
+  replacing(path: string): void {
+    if (this.crowded()) this.post({ tab: this.tab, replacing: path });
+  }
+
+  unreplaced(path: string): void {
+    if (this.crowded()) this.post({ unreplaced: path });
+  }
+
+  async replacementOf(path: string): Promise<void> {
+    const peers = new Set([...this.peers].filter((peer) => !this.silent.has(peer)));
+    if (peers.size === 0) return;
+    const seq = ++this.seq;
+    this.post({ tab: this.tab, paths: this.mine, seq, renames: true });
+    await this.acks(seq, peers, (left) => {
+      for (const peer of left) this.silent.add(peer);
+    });
+    await this.replacements.outcome(path);
   }
 
   private async releaseAsked(ask: ReleaseAsk): Promise<void> {
@@ -981,9 +1013,9 @@ export class RemoteWatch {
     return this.union.size > 0;
   }
 
-  wrote(path: string): void {
+  wrote(path: string, replaced = false): void {
     if (!this.union.has(path) && !this.crowded()) return;
-    this.post({ changed: [path] });
+    this.post({ changed: [path], ...(replaced && { replaced }) });
     const now = Date.now();
     if (now - this.pruned < PRUNE_EVERY_MS) return;
     this.pruned = now;

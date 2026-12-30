@@ -36,6 +36,15 @@
             the file to be replaced, it is refused (EBUSY, FixOwner), and so is a change that finds
             another arr than Ask did (changeRights(), FixAgain). Ask waits a while before it refuses, and
             goes on if N is another file by then, or refuses if the owner in N's row is another one.
+   Land     a tab that ends in Move may leave the move with the browser (late), which still does it, or not.
+            So whoever finds the row with arr first waits a while and looks again (FixLate, landed()). With
+            Slow it can take longer than that. So who takes the row back while the file is at O leaves a
+            record of that (due, takenBack()), and looks once more some seconds later (LookAgain,
+            landedLate()), or a start does; by then the browser is done. If the file has come, N gets its
+            rights and, if O still has the row, the number (FixSecond). A start keeps that row (FixKept).
+            Nobody asks, removes or replaces N before that first look (seen(), finishedAt()).
+            If the file that was replaced had the same size and time (tells), only that row says that the
+            file has come. Without it, it is missed.
    Stop     the kernel ends: held is forgotten. Boot: a start with no other tab finishes the row with
             arr (finishArrival): if there is no file at N, or if it has the size and time of the one
             that was to be replaced (FixTold), or if O has those of the file that was to be renamed
@@ -58,7 +67,7 @@
 
    Private: while calls are served, the content "src" is only open to those who may read it: at O and N
    its row has "src" or "both", or what a user set since. The same for "tgt".
-   Settled: once no row has arr, the journal is empty and no user did anything, the rename has happened
+   Settled: once no row has arr, no second look is due, the journal is empty and no user did anything, the rename has happened
    as a whole, with the number, or not at all. Kept: no start undoes a mode that a user set. Whole: no
    content is lost but that of the file that is replaced. Numbers: N never gets the number of a file
    made later. Theirs: the owner of the source never changes the mode of the file that is to be replaced.
@@ -70,7 +79,9 @@
    whose rename was refused: the other tabs leave its row alone until it ends. The tab that renames makes
    nothing at O before Commit (movedOff). A new mode or owner for O before Move goes along, since the number
    stays; a file without a number of its own is told by its rights, and if they changed, by a look at O
-   (stillOwn). The number of a file that replaces a mark, which it takes (InodeNumbers).
+   (stillOwn). The number of a file that replaces a mark, which it takes (InodeNumbers). A move that the
+   browser does after the second look. With Slow, N has the rights of the file that was replaced from the move
+   until that look (Unseen), and a user who renames N meanwhile takes them along.
 
    Bounds: one rename, Stops stops, Users things that users do, one tab at a time that settles (the others
    wait for the lock of the tab that ended). FixOwner to FixHome are TRUE but where a configuration
@@ -101,24 +112,30 @@
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrivals 1537b66e
-     src/fs/opfs.ts OpfsFs.finishArrival da74da77
+     src/fs/opfs.ts OpfsFs.finishArrivals a387effc
+     src/fs/opfs.ts OpfsFs.finishArrival 48b13772
+     src/fs/opfs.ts OpfsFs.landed 33617a53
+     src/fs/opfs.ts OpfsFs.takenBack 274f23a1
+     src/fs/opfs.ts OpfsFs.lookAgain 06e7b0e7
+     src/fs/opfs.ts OpfsFs.cameLate 8108a96c
+     src/fs/opfs.ts OpfsFs.landedLate a307d9f4
+     src/fs/opfs.ts OpfsFs.finishedAt e5c99d56
      src/fs/opfs.ts OpfsFs.land 4003058d
      src/fs/opfs.ts OpfsFs.seen f324be58
-     src/fs/opfs.ts OpfsFs.takeOver a38f10a7
+     src/fs/opfs.ts OpfsFs.takeOver c6378076
      src/fs/opfs.ts OpfsFs.unmovedYet cfee45e5
      src/fs/opfs.ts OpfsFs.replacement 2ca2d1bc
      src/fs/opfs.ts OpfsFs.changeRights 0fc56729
      src/fs/opfs.ts OpfsFs.steady fcef3c25
      src/fs/remote.ts RemoteWatch.ifGone eb89413c
-     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
+     src/fs/opfs.ts OpfsFs.reconcile e710b8b9
      src/fs/opfs.ts OpfsFs.chmod dedda8b7
      src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8
      src/fs/opfs.ts OpfsFs.chown 78309cd8
 *)
 EXTENDS Naturals
 
-CONSTANTS Moves, Over, Stops, Users, FixHand, FixBoth, FixLanded, FixLook, FixTouched, FixTold, FixNumber,
+CONSTANTS Moves, Over, Slow, Stops, Users, FixHand, FixBoth, FixLanded, FixLook, FixTouched, FixTold, FixNumber,
           FixWaiting, FixPeer, FixLeft
 
 O == "old"
@@ -133,14 +150,17 @@ FixAgain == TRUE
 FixOwn == TRUE
 FixRecord == TRUE
 FixHome == TRUE
+FixLate == TRUE
+FixSecond == TRUE
+FixKept == TRUE
 
 None == [here |-> FALSE, own |-> "open", num |-> "none", arr |-> FALSE, was |-> "open", told |-> FALSE]
 Source == [None EXCEPT !.here = TRUE, !.own = "src", !.num = "src"]
 Target == [None EXCEPT !.here = TRUE, !.own = "tgt", !.num = "tgt"]
 Mark == [None EXCEPT !.here = TRUE, !.num = "mark"]
 
-VARIABLES at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden, take, mine, ask, making
-vars == <<at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden, take, mine, ask, making>>
+VARIABLES at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden, take, mine, ask, making, late, due
+vars == <<at, row, held, pc, full, stops, users, touched, set, before, lost, did, j, hidden, take, mine, ask, making, late, due>>
 
 Init ==
   /\ at = [n \in {O, N} |-> IF n = O THEN "src" ELSE IF Over = "file" THEN "tgt" ELSE "none"]
@@ -148,7 +168,9 @@ Init ==
   /\ held = "none" /\ pc = "start" /\ full \in BOOLEAN /\ stops = 0 /\ users = 0
   /\ touched = FALSE /\ set = FALSE /\ before = None /\ lost = FALSE /\ did = {}
   /\ j = "none" /\ hidden = FALSE /\ take = [on |-> FALSE] /\ mine = {} /\ ask = [on |-> FALSE]
-  /\ making = FALSE
+  /\ making = FALSE /\ late = FALSE /\ due = [on |-> FALSE]
+
+Waits == FixLate /\ ((late /\ ~Slow) \/ (Slow /\ row[N].arr /\ stops > 0))
 
 Handed(told) == [None EXCEPT !.here = TRUE, !.num = row[N].num, !.arr = TRUE, !.was = row[N].own,
                        !.told = told,
@@ -212,7 +234,7 @@ Hers == held = "none" /\ row[N].own \in {"both", "src"}
 User == users < Users /\ users' = users + 1 /\ touched' = TRUE
 Arriving == IF row[N].arr THEN <<row[N].was, row[N].told>> ELSE <<>>
 Ask == /\ Moves /\ pc \in {"start", "move", "commit", "refused", "idle"} /\ There(N) /\ at[N] # "oth"
-       /\ ~ask.on /\ users < Users
+       /\ ~ask.on /\ users < Users /\ ~Waits
        /\ ~(FixOwner /\ Over = "file" /\ row[N].arr /\ held = "none" /\ Same)
        /\ ask' = [on |-> TRUE, known |-> Arriving]
        /\ UNCHANGED <<at, row, held, pc, full, stops, users, touched, set, before, lost, did>>
@@ -235,11 +257,11 @@ Unmake == /\ pc \in {"idle", "refused", "commit", "beside"} /\ at[O] = "made" /\
           /\ at' = [at EXCEPT ![O] = "none"]
           /\ row' \in {row, IF full THEN row ELSE [row EXCEPT ![O] = None]}
           /\ UNCHANGED <<held, pc, full, stops, set, before, lost, did>>
-Remove == /\ pc = "idle" /\ at[N] \notin {"none", "gone"} /\ ~full /\ User
+Remove == /\ pc = "idle" /\ ~Waits /\ at[N] \notin {"none", "gone"} /\ ~full /\ User
           /\ at' = [at EXCEPT ![N] = "gone"] /\ row' = [row EXCEPT ![N] = None]
           /\ held' = "none" /\ set' = FALSE
           /\ UNCHANGED <<pc, full, stops, before, lost, did>>
-Write == /\ pc \in {"move", "idle"} /\ There(N) /\ row[N].told /\ User
+Write == /\ pc \in {"move", "idle"} /\ ~Waits /\ There(N) /\ row[N].told /\ User
          /\ row' = [row EXCEPT ![N].told = FALSE]
          /\ UNCHANGED <<at, held, pc, full, stops, set, before, lost, did>>
 
@@ -257,15 +279,30 @@ Known == IF ~row[N].arr \/ ~There(N) THEN "none"
          ELSE IF Same THEN row[N].was ELSE IF Finishes THEN "src" ELSE "none"
 Done == IF ~row[N].arr THEN {} ELSE IF Same THEN {"restored"} ELSE IF Finishes THEN {"finished"} ELSE {}
 Swept(rows) ==
-  [n \in {O, N} |-> IF There(n) \/ (n = N /\ Over = "link" /\ at[N] = "none") THEN rows[n] ELSE None]
+  [n \in {O, N} |-> IF There(n) \/ (n = O /\ due.on /\ FixKept) \/ (n = N /\ Over = "link" /\ at[N] = "none") THEN rows[n] ELSE None]
 
 Stop == /\ pc # "start" /\ stops < Stops
         /\ stops' = stops + 1 /\ pc' = "boot" /\ held' = "none" /\ full' \in BOOLEAN
-        /\ hidden' = FALSE /\ UNCHANGED j
+        /\ hidden' = FALSE /\ UNCHANGED j /\ late' \in {late, late \/ (Moves /\ pc = "move")}
         /\ take' = [on |-> FALSE] /\ ask' = [on |-> FALSE]
         /\ UNCHANGED <<at, row, users, touched, set, before, lost, did, mine, making>>
+Land ==
+  /\ late /\ late' = FALSE /\ at' \in {at, [at EXCEPT ![N] = "src", ![O] = "none"]}
+  /\ set' = (set /\ at' = at)
+  /\ UNCHANGED <<row, held, pc, full, stops, users, touched, before, lost, did, j, hidden, take, mine, ask,
+                 making, due>>
+Live == at[O] = "none" /\ row[O].num = "src"
+LookAgain ==
+  /\ due.on /\ ~late /\ ~full /\ pc = "idle" /\ ~row[N].arr /\ due' = [on |-> FALSE]
+  /\ IF ~FixSecond \/ at[N] # "src" \/ at[O] = "src" THEN UNCHANGED <<row, did, set, held>>
+     ELSE IF Live THEN /\ row' = [row EXCEPT ![N] = [row[O] EXCEPT !.own = "src"], ![O] = Mark]
+                       /\ did' = did \cup {"again"} /\ set' = FALSE /\ held' = "none"
+     ELSE IF due.tells THEN /\ row' = [row EXCEPT ![N].here = TRUE, ![N].own = "src"]
+                            /\ did' = did \cup {"again"} /\ set' = FALSE /\ held' = "none"
+     ELSE did' = did \cup {"missed"} /\ UNCHANGED <<row, set, held>>
+  /\ UNCHANGED <<at, pc, full, stops, users, touched, before, lost, j, hidden, take, mine, ask, making, late>>
 Boot ==
-  /\ Moves /\ pc = "boot" /\ pc' = "idle" /\ making' = FALSE
+  /\ Moves /\ pc = "boot" /\ (Slow \/ ~Waits) /\ pc' = "idle" /\ making' = FALSE
   /\ IF full
      THEN /\ held' = Known /\ UNCHANGED did
           /\ row' \in {row, IF row[N].arr /\ FixWaiting THEN row ELSE Swept(row)}
@@ -274,7 +311,7 @@ Boot ==
 Shared == /\ Moves /\ pc = "boot" /\ pc' = "idle"
           /\ UNCHANGED <<at, row, held, full, stops, users, touched, set, before, lost, did>>
 
-Replace == /\ pc = "idle" /\ There(N) /\ ~full /\ User
+Replace == /\ pc = "idle" /\ ~Waits /\ There(N) /\ ~full /\ User
            /\ at' = [at EXCEPT ![N] = "oth"]
            /\ row' = [row EXCEPT ![N] = [None EXCEPT !.here = TRUE, !.own = "oth", !.num = "oth"]]
            /\ mine' = mine \cup {N} /\ held' = "none" /\ set' = FALSE
@@ -285,9 +322,10 @@ Began == IF at'[O] = "made" /\ row'[O].own = "made" /\ row[O].own # "made" THEN 
 Gone == stops > 0 /\ pc = "idle"
 Way == IF Back THEN "back" ELSE IF Finishes THEN "finish" ELSE "end"
 Look ==
-  /\ Moves /\ ~take.on /\ row[N].arr
+  /\ Moves /\ ~take.on /\ row[N].arr /\ (Slow \/ ~Waits)
   /\ Gone \/ (~FixPeer /\ pc \in {"move", "commit"})
-  /\ take' = [on |-> TRUE, way |-> Way, there |-> There(N), new |-> row[N], old |-> row[O], known |-> Known, did |-> Done]
+  /\ take' = [on |-> TRUE, way |-> Way, there |-> There(N), new |-> row[N], old |-> row[O], known |-> Known, did |-> Done,
+             note |-> at[O] = "src"]
   /\ UNCHANGED <<at, row, held, pc, full, stops, users, touched, set, before, lost, did, mine, ask, making>>
 Settle ==
   /\ take.on
@@ -374,19 +412,27 @@ Natives == /\ \/ /\ \/ /\ \/ Hand \/ Move \/ MoveFail \/ Undo \/ Commit \/ Besid
               \/ (Moves /\ (Ask \/ Chmod)) /\ mine' = Began /\ UNCHANGED <<take, making>>
               \/ (Moves /\ Replace) \/ Look \/ Settle
            /\ UNCHANGED <<j, hidden>>
-Next == Natives \/ Copies \/ Stop
+TakesBack == /\ row[N].arr /\ ~row'[N].arr
+             /\ \/ pc = "boot" /\ at[O] = "src"
+                \/ take.on /\ ~take'.on /\ take.way = "back" /\ take.note
+Notes == due' = (IF TakesBack THEN [on |-> TRUE, tells |-> row[N].told \/ Over # "file"] ELSE due)
+Next == (Natives /\ UNCHANGED late /\ Notes) \/ (Copies /\ UNCHANGED <<late, due>>)
+          \/ Land \/ LookAgain \/ (Stop /\ UNCHANGED due)
 
 Spec == Init /\ [][Next]_vars
 
 View(n) == IF n = N /\ held # "none" THEN held ELSE row[n].own
+Unseen == /\ Slow /\ at[N] = "src"
+          /\ due.on \/ "missed" \in did \/ (row[N].arr /\ held # "none")
 Private == pc \notin {"start", "boot"} =>
              \A n \in {O, N} : at[n] \in {"src", "tgt"} /\ ~(n = O /\ hidden)
-                                => View(n) \in {at[n], "both", "usr"}
+                                => View(n) \in {at[n], "both", "usr"} \/ (n = N /\ Unseen)
 AsBefore == /\ at[O] = "src" /\ row[O] = Source
             /\ at[N] = (IF Over = "file" THEN "tgt" ELSE "none")
             /\ row[N] = (IF Over = "none" THEN None ELSE Target)
 Renamed == at[N] = "src" /\ row[N] = Source /\ at[O] = "none"
-Settled == (pc = "idle" /\ ~row[N].arr /\ j = "none" /\ ~touched) => AsBefore \/ Renamed
+Settled == (pc = "idle" /\ ~row[N].arr /\ j = "none" /\ ~touched /\ ~late /\ ~due.on)
+             => AsBefore \/ Renamed
 Kept == set => View(N) = "usr"
 Whole == ~lost /\ (at[N] \notin {"gone", "oth"} => \E n \in {O, N} : at[n] = "src")
 Numbers == row[N].num # "made"
@@ -398,5 +444,6 @@ NotTaken == ~({"taken", "finished"} \subseteq did)
 NotFinished == "finished" \notin did
 NotRestored == "restored" \notin did
 NotBack == ~(pc = "idle" /\ "back" \in did)
+NotAgain == "again" \notin did
 NotReplayed == ~(Again /\ pc = "ccommit")
 ====

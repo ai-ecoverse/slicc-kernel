@@ -50,6 +50,7 @@ export interface MetaEntry {
       owner: { uid?: number; gid?: number; mode?: number };
     };
   };
+  late?: LateMove;
   rename?: {
     from: string;
     to: string;
@@ -79,6 +80,12 @@ export interface MetaEntry {
 }
 
 export type MetaChange = (entry: MetaEntry | undefined) => MetaEntry | undefined;
+
+export interface LateMove {
+  at: number;
+  given: MetaEntry;
+  sent: { size: number; mtime: number };
+}
 
 export interface MetaUpdate {
   path: string;
@@ -175,8 +182,10 @@ function closedGone(gone: readonly MetaEntry[]): MetaEntry[] {
   return gone.some(closed) ? [{ path: CLOSED_GONE, made: freshInode(CLOSED_GONE) }] : [];
 }
 
-const closedLeft = (was: MetaEntry | undefined, now: MetaEntry | undefined): MetaEntry[] =>
-  was && (!now || now.vacated) ? closedGone([was]) : [];
+function closedLeft(was: MetaEntry | undefined, now: MetaEntry | undefined): MetaEntry[] {
+  const stays = now !== undefined && closed(now) && now.ino === was?.ino;
+  return was && !stays ? closedGone([was]) : [];
+}
 
 const pathsIn = (marks: readonly MetaEntry[]) => marks.map(({ path }) => path);
 

@@ -1,9 +1,9 @@
 import { type Lasting, lastingRoot } from './fs/lasting-meta.ts';
+import { leavesCopies } from './fs/leaves-copies.ts';
 import { openMeta } from './fs/meta.ts';
 import { syncAccessHandles } from './fs/opfs.ts';
 import { lockManager } from './fs/remote.ts';
 import { rootId } from './fs/roots.ts';
-import { leavesCopies } from './fs/write-aside.ts';
 import type { WasmWorkerLike } from './kernel/host.ts';
 import { lastingWorker, TELLS_LOADED } from './lasting-worker.ts';
 import { blobModuleUrl } from './launcher.ts';

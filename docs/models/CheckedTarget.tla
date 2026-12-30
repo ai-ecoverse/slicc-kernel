@@ -18,8 +18,8 @@
    moved); after LOOKS tries it claims like w. Kill: the program is gone, its
    call runs on, and claimed's finally ends the claim (FixRelease). Callback:
    w's storage call is a driver's, which writes g in this kernel and answers
-   after that; i waits behind s or o for w, so after half the driver's limit
-   PathMarks.after ends the wait with EBUSY (FixStuck). It looks along the
+   after that; i waits behind s or o for w, so after half the driver's limit,
+   in time the page is awake, PathMarks.after ends the wait with EBUSY (FixStuck). It looks along the
    whole chain of older claims, not only at the ones i waits for (FixChain).
 
    Other tabs: a rename or removal asks the tabs that hold the file between
@@ -49,7 +49,7 @@
      src/fs/unlinked.ts PathMarks.around ed6fc455
      src/fs/unlinked.ts PathMarks.moved e817e42f
      src/fs/unlinked.ts PathMarks.touch f47affe1
-     src/mount/connection.ts DriverConnection.stuck 9d6d995e
+     src/mount/connection.ts DriverConnection.stuck b8be969d
 *)
 EXTENDS Naturals, FiniteSets
 CONSTANTS FixClaim, FixRecheck, FixAtOnce, FixTouch, FixFlight, FixRelease, FixStuck, FixChain,

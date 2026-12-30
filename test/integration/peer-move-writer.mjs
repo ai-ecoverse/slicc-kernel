@@ -21,8 +21,8 @@ export const WRITER = [
   "fd = os.open('f', os.O_RDWR)",
   "open('ready', 'w').close()",
   'errs = {}; calls = {}; first = []; n = 0',
-  'end = time.time() + 40',
-  'while time.time() < end:',
+  'end = time.time() + 540; stopped = False',
+  'while not stopped and time.time() < end:',
   '    op, code, got = put(fd, 3 + n)',
   '    if op:',
   '        errs[code] = errs.get(code, 0) + 1',
@@ -31,8 +31,8 @@ export const WRITER = [
   '        calls[key] = calls.get(key, 0) + 1',
   '        if len(first) < 8: first.append(seen(n, op, code, got))',
   '    n += 1',
-  "    if os.path.exists('stop'): break",
-  'print(n, errs)',
+  "    stopped = os.path.exists('stop')",
+  "print(n, errs if stopped else 'gave up before the moves were done')",
   "if calls: print(json.dumps({'calls': calls, 'first': first}), file=sys.stderr)",
 ].join('\n');
 

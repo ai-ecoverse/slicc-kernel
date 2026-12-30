@@ -49,10 +49,17 @@ import { type CpuTimes, ProcessClocks } from './cpu-clock.ts';
 import { CpuLimit } from './cpu-limit.ts';
 import { type Cred, copyCred } from './cred.ts';
 import type { DeviceNodes } from './devices.ts';
-import { DirectoryTickets } from './directory-tickets.ts';
+import { DirectoryTickets, hasGlue } from './directory-tickets.ts';
 import type { Dmi } from './dmi.ts';
 import type { EmbedderBroker } from './embedder.ts';
-import { type FdTable, kernelFdKind, type OpenFile, PATH_ONLY, STATUS_FLAGS } from './fd-table.ts';
+import {
+  type FdTable,
+  GLUE_FLOOR,
+  kernelFdKind,
+  type OpenFile,
+  PATH_ONLY,
+  STATUS_FLAGS,
+} from './fd-table.ts';
 import type { FifoTable } from './fifo.ts';
 import {
   type ChangeDirectory,
@@ -114,7 +121,7 @@ export interface WasmWorkerLike {
   postMessage(message: unknown, transfer?: Transferable[]): void;
   addEventListener(type: 'message' | 'error', handler: (event: MessageEvent) => void): void;
   removeEventListener(type: 'message' | 'error', handler: (event: MessageEvent) => void): void;
-  terminate(): void;
+  terminate(who?: string): void | Promise<void>;
 }
 
 export interface SpawnWasmOptions {
@@ -901,13 +908,42 @@ export function threadInit(
   };
 }
 
+class EndingWorkers {
+  private readonly done = new Set<WasmWorkerLike>();
+  private readonly still = new Set<Promise<void>>();
+  private readonly dying: Dying;
+  private readonly who: string;
+  constructor(dying: Dying, who: string) {
+    this.dying = dying;
+    this.who = who;
+  }
+
+  said<T>(worker: WasmWorkerLike, code: T): T {
+    this.done.add(worker);
+    return code;
+  }
+
+  readonly end = (worker: WasmWorkerLike): void => {
+    const over = worker.terminate(this.who);
+    if (!over || (this.done.has(worker) && !this.dying.ending)) return;
+    this.still.add(over);
+    void over.then(() => this.still.delete(over));
+  };
+
+  async gone(): Promise<void> {
+    await Promise.all(this.still);
+  }
+}
+
 class Exit {
   private readonly cut = Promise.withResolvers<void>();
   private readonly process: WasmProcess;
+  private readonly workers: EndingWorkers;
   private running = false;
 
-  constructor(process: WasmProcess) {
+  constructor(process: WasmProcess, workers: EndingWorkers) {
     this.process = process;
+    this.workers = workers;
   }
 
   signal(sig: number): void {
@@ -915,14 +951,18 @@ class Exit {
   }
 
   start(
+    worker: WasmWorkerLike,
     saving: ReadonlyArray<Promise<void> | undefined>,
     settle: (status: number) => void,
     code: number
   ): void {
     this.running = true;
+    this.workers.end(worker);
     const saved = saving.map((one) => one?.catch(lost));
     const over = Promise.all([this.process.exit().catch(() => undefined), ...saved]);
-    void Promise.race([over, this.cut.promise]).then(() => settle(code & 0xff));
+    void Promise.race([over, this.cut.promise])
+      .then(() => this.workers.gone())
+      .then(() => settle(code & 0xff));
   }
 }
 
@@ -973,6 +1013,11 @@ async function crashReport(
   if (!(await process.complain(message))) onError?.(message);
 }
 
+function numbered({ fds, program }: SpawnWasmOptions): FdTable {
+  fds.floor = hasGlue(program) ? GLUE_FLOOR : 0;
+  return fds;
+}
+
 export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const { promise: ready, resolve: started } = readiness(opts.program.abi);
   const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
@@ -983,7 +1028,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const created = new Created(opts.claims);
   const process: WasmProcess = new WasmProcess(
     opts.pid,
-    opts.fds,
+    numbered(opts),
     processOptions(
       opts,
       header,
@@ -1014,20 +1059,21 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   heldBy(process, holds, opts);
   const worker = opts.createWorker();
   const dying = new Dying();
+  const workers = new EndingWorkers(dying, `${opts.argv0} (pid ${opts.shownPid ?? opts.pid})`);
   const { dispatch, close } = workerCalls(process, token, dying, opts.program.abi, opts.atRoot);
   const clocks = new ProcessClocks(sab, opts.program.abi !== 'js', process);
   const responder = attachSyncSabResponder(worker, sab, token, {
     dispatch: clocks.timed(undefined, dispatch),
   });
   const lane = opts.program.abi === 'js' ? openLane(worker, token, dispatch) : undefined;
-  const jsThreads = jsThreadsOf(opts, process, token, dispatch, clocks, header);
+  const jsThreads = jsThreadsOf(opts, process, token, dispatch, clocks, header, workers.end);
 
   const { promise: exited, resolve: settle } = Promise.withResolvers<number>();
   let done = false;
   let cpu: CpuLimit | undefined;
   const crash = new CrashSlot((message) => crashReport(process, opts.onError, message));
   let endedBy: number | undefined;
-  const exit = new Exit(process);
+  const exit = new Exit(process, workers);
 
   const finish = (code: number, sig?: number): void => {
     if (done) return void exit.signal(SIG.KILL);
@@ -1047,20 +1093,19 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     responder.dispose();
     lane?.dispose();
     revokeSyncFsToken(token);
-    worker.terminate();
-    exit.start(opts.held?.ended(holds) ?? [], settle, code);
+    exit.start(worker, opts.held?.ended(holds) ?? [], settle, code);
   };
   const exitNow = (code: number): void => {
-    queueMicrotask(() => finish(...dying.status(code)));
+    queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
   };
-  const handle = (data: WorkerSays | undefined): void => {
+  const handle = (data: WorkerSays | undefined, from = worker): void => {
     if (data?.type === WASM_PROCESS_READY) {
       started(true);
     } else if (outOfMemory(opts, data)) {
       started(false);
       finish(NO_MEMORY);
     } else if (data?.type === WASM_PROCESS_EXIT) {
-      finish(...dying.status(data.code));
+      finish(...dying.status(workers.said(from, data.code)));
     } else if (data?.type === WASM_PROCESS_ERROR) {
       const status = dying.status(data.code);
       if (dying.ending) finish(...status);
@@ -1107,8 +1152,8 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     const onThreadMessage = (event: MessageEvent): void => {
       const data = event.data as WorkerSays | undefined;
-      if (data?.type === WASM_THREAD_EXIT) endThread(tid);
-      else handle(data);
+      if (data?.type === WASM_THREAD_EXIT) endThread(workers.said(tw, tid));
+      else handle(data, tw);
     };
     tw.addEventListener('message', onThreadMessage);
     tw.addEventListener('error', onError);
@@ -1118,7 +1163,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       tw.removeEventListener('error', onError);
       calls.close();
       tresponder.dispose();
-      tw.terminate();
+      workers.end(tw);
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };
@@ -1189,7 +1234,8 @@ function jsThreadsOf(
   token: string,
   dispatch: (req: SyncSabDispatchRequest, block?: () => void) => Promise<SyncFsResult>,
   clocks: ProcessClocks,
-  header: Int32Array
+  header: Int32Array,
+  endWorker: (worker: WasmWorkerLike) => void
 ): JsThreads | undefined {
   if (opts.program.abi !== 'js') return undefined;
   const wakes = new Set<Int32Array>();
@@ -1198,6 +1244,7 @@ function jsThreadsOf(
     wakes,
     cap: jsThreadCap(opts.env),
     createWorker: opts.createWorker,
+    endWorker,
     init: (sab, lane) =>
       processInit(opts, sab, process.umask, copyCred(process.cred), lane) as JsProcessInitMsg,
     openLane: (on, laneDispatch) => openLane(on, token, laneDispatch),
