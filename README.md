@@ -283,7 +283,7 @@ Every kernel tab on the root finishes the writes in flight to that path (a file,
 
 ### When WebKit cuts a page off its storage
 
-In browsers built on WebKit (Safari, the SLICC app), a page's storage lives in a process of its own, and iOS sometimes ends it while the page runs. The kernel can't go on then: its files fail with errors, and a `MessagePort` made before, such as a client's, is dead without a word. Programs that still run can do harm, because WebKit may tell them that a rename is done when it isn't, or show them an empty file. So stop the kernel first, wait until the storage answers, then reload the page:
+In browsers built on WebKit (Safari, the SLICC app), a page's storage lives in a process of its own, and iOS sometimes ends it while the page runs. The kernel can't go on then: its files fail with errors, and a `MessagePort` made before, such as a client's, is dead without a word. A program that still runs may go on from a wrong answer: WebKit can say that a file was saved or removed when it wasn't, or show a file as empty. So stop the kernel first, wait until the storage answers, then reload the page:
 
 ```js
 const root = await navigator.storage.getDirectory();
