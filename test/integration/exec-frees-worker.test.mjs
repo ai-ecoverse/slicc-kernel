@@ -214,7 +214,9 @@ for (const { name, options, js, skip } of HOSTS) {
         const listed = await kernel.run(['ps', '-eo', 'comm=,args=']);
         const lines = listed.stdout.split('\n').map((line) => line.trim().split(/\s+/).join(' '));
         assert.deepEqual(
-          lines.filter((line) => /watch|wrapper/.test(line)),
+          lines
+            .filter((line) => /watch|wrapper/.test(line))
+            .map((line) => line.replace(/ -X slicc_home=\S+/, '')),
           [`${name} ${file}`],
           listed.stdout
         );
