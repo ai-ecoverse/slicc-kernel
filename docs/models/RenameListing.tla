@@ -48,7 +48,7 @@
    src/fs/opfs.ts OpfsFs.renameAt 9ce55d26
    src/fs/opfs.ts OpfsFs.checkListingTarget e59c2d8a
    src/fs/opfs.ts OpfsFs.listingsDrained c908cd28
-   src/fs/opfs.ts OpfsFs.moveTo d3586a72
+   src/fs/opfs.ts OpfsFs.moveTo fb48476f
    src/fs/opfs.ts OpfsFs.admitted 9e5e5af9
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
    src/fs/opfs.ts OpfsFs.inPeers d18200d0

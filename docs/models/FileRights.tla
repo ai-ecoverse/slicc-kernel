@@ -95,7 +95,7 @@
      src/fs/handed-rights.ts stillGiven b234da0e
      src/fs/handed-rights.ts withRights 54126db9
      src/fs/opfs.ts occupied 896979f5
-     src/fs/opfs.ts OpfsFs.moveTo d3586a72
+     src/fs/opfs.ts OpfsFs.moveTo fb48476f
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
      src/fs/opfs.ts OpfsFs.holdGiven d8bcf671
      src/fs/opfs.ts OpfsFs.toldApart e5c22c7c

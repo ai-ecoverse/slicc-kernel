@@ -28,7 +28,6 @@ import {
 } from './handed-rights.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
 import { KeptRights, type Rights } from './kept-rights.ts';
-import { checkLanding } from './landing.ts';
 import type { LastingRoot } from './lasting.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
@@ -4275,15 +4274,6 @@ export class OpfsFs implements KernelFs {
     this.privateRename?.moved(source.path, destination);
   }
 
-  private async landingOf(
-    { path, handle }: Located,
-    to: FileSystemDirectoryHandle
-  ): Promise<(name: string) => Promise<void>> {
-    if (!this.aside || handle?.kind !== 'file') return async () => undefined;
-    const from = { dir: await this.dir(parentOf(path)), name: baseOf(path) };
-    return (name) => checkLanding(from, { dir: to, name });
-  }
-
   private readonly unfinished = new Map<string, { to: string; error: Error }>();
 
   private leftUnfinished(from: string, to: string, error: Error): void {
@@ -4350,7 +4340,6 @@ export class OpfsFs implements KernelFs {
     const hooks: { notify?: () => void; started?: () => Promise<void> } = {};
     const staging = swap ? `.${name}.${crypto.randomUUID()}` : name;
     const copying = needsCopy(source.handle as Handle, swap);
-    const landing = await this.landingOf(source, dir);
     const staged = resolvePath(parent.path, staging);
     if (this.usePrivateCopy(source.handle as Handle, copying))
       return this.heldMove(source.path, destination, target !== null, () =>
@@ -4404,9 +4393,7 @@ export class OpfsFs implements KernelFs {
           const how = { target: target?.handle, intent: first, staged: swap, ino: ino() };
           given = await this.hand(source, staged, root, how);
           copies.left = given.left;
-          const moved = await this.place(source.handle as Handle, dir, staging, copies, copying);
-          await landing(name);
-          return moved;
+          return this.place(source.handle as Handle, dir, staging, copies, copying);
         });
       }).catch(async (err) => {
         if (first) await this.rollBack(staged, source.path, [first, second], given?.undo);

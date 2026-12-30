@@ -16,7 +16,7 @@ const bytes = (text) => new TextEncoder().encode(text);
 const text = (data) => new TextDecoder().decode(data);
 
 async function tabOn(disk, name, channel = `slicc-kernel-dirs:${name}`) {
-  const tab = disk.tab();
+  const tab = disk.tab({ before: (name, path) => tab.before?.(name, path) });
   const { query } = tab.locks;
   tab.locks.query = async () => {
     await tab.background;
@@ -251,6 +251,41 @@ for (const [what, call, step, act, check, code] of PEER)
     await check(tabs);
     for (const each of [tab, peer.tab]) each.end();
   });
+
+test('a file that WebKit moved into a folder goes back to its old name, whenever the storage breaks', {
+  timeout: 120_000,
+}, async () => {
+  const landing = async (...plan) => {
+    const { fs, storage, tab, peer, disk, name } = await pair();
+    const page = disk.tab().root;
+    tab.before = async (step, path) => {
+      if (step === 'move' && path === '/d/old')
+        await page.getDirectoryHandle('moved', { create: true });
+    };
+    storage.plan(...plan);
+    const { code } = await fs.rename('/d/old', '/moved').then(
+      () => ({ code: 'ok' }),
+      (err) => err
+    );
+    const { names, steps, cuts } = storage.state;
+    await settled();
+    storage.plan();
+    for (const each of [tab, peer.tab]) each.end();
+    return { code, names, steps, cuts, after: await seen(disk, name) };
+  };
+  const plain = await landing();
+  assert.equal(plain.code, 'EISDIR');
+  assert.equal(plain.after['/d/old'], `1000 640 ${OLD}`);
+  assert.ok(plain.after['/moved'].endsWith('folder'));
+  assert.equal(plain.names.filter((name) => name === 'move').length, 2);
+  for (const cut of CUTS)
+    for (let at = 1; at <= plain.steps; at++) {
+      const { code, cuts, after } = await landing({ at, ...cut });
+      const where = `step ${at} (${plain.names[at - 1]}) ${JSON.stringify(cut)}`;
+      assert.equal(cuts, 1, where);
+      assert.deepEqual([code, after], ['EISDIR', plain.after], where);
+    }
+});
 
 for (const what of [
   'writes a new large file',

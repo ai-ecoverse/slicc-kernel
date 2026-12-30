@@ -11,7 +11,7 @@
             says EIO. A look at a file at T that goes at that moment fails in the same way (Slip).
             If there is a folder at T, Chrome refuses. WebKit puts the file inside and says that it is
             done.
-   Landing  so there A asks what is at T (checkLanding). FixLanding: if it is a folder and the file is
+   Landing  so there A asks what is at T (LastingFile.landed, checkLanding). FixLanding: if it is a folder and the file is
             in it, the file goes back to S, if that is free, and A says EISDIR.
    B        one of: remove or rename away what is at S; remove the file at T; put another file there;
             make a folder at T, if nothing is there; remove the folder of T. FixTurns: on WebKit it
@@ -29,8 +29,8 @@
      src/fs/opfs.ts OpfsFs.rename faaf2a35
      src/fs/opfs.ts OpfsFs.metAnother 3f4b3ee2
      src/fs/opfs.ts OpfsFs.renameOnce 59f62a3b
-     src/fs/opfs.ts OpfsFs.landingOf b9d496ed
-     src/fs/opfs.ts OpfsFs.moveTo d3586a72
+     src/fs/lasting.ts LastingFile.landed b3ba3b6e
+     src/fs/opfs.ts OpfsFs.moveTo fb48476f
      src/fs/opfs.ts OpfsFs.renaming f25ddb38
      src/fs/opfs.ts OpfsFs.moved 7c88d9ed
 *)

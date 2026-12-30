@@ -1,4 +1,5 @@
 import { WakingLimits } from '../waking-limit.ts';
+import { checkLanding, fileAt, type Spot } from './landing.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 
@@ -6,6 +7,7 @@ export const BACK_MS = 10_000;
 const TRY_MS = 50;
 const TRY_MAX_MS = 1000;
 const AGAIN = 2;
+const PROVED = Symbol('proved');
 
 export type LastingHandle = LastingFile | LastingDirectory;
 type Native = FileSystemFileHandle | FileSystemDirectoryHandle;
@@ -96,6 +98,12 @@ async function walk(root: FileSystemDirectoryHandle, path: string, kind: Native[
   for (const part of parts) dir = await dir.getDirectoryHandle(part);
   if (name === undefined) return dir;
   return kind === 'file' ? dir.getFileHandle(name) : dir.getDirectoryHandle(name);
+}
+
+async function spotAt(root: FileSystemDirectoryHandle, path: string): Promise<Spot> {
+  const at = path.lastIndexOf('/');
+  const dir = (await walk(root, path.slice(0, at), 'directory')) as FileSystemDirectoryHandle;
+  return { dir, name: path.slice(at + 1) };
 }
 
 const look = async (link: Link, path: string, kinds: readonly Native['kind'][]) => {
@@ -281,7 +289,7 @@ export class LastingStorage {
   }
 
   async change(
-    op: (link: Link) => Promise<void>,
+    op: (link: Link) => Promise<unknown>,
     undone: (link: Link, sent: number) => Promise<boolean>
   ): Promise<void> {
     let sent: number | undefined;
@@ -290,8 +298,7 @@ export class LastingStorage {
       try {
         if (sent !== undefined && !(await undone(link, sent))) return;
         sent ??= Date.now();
-        await op(link);
-        if (await this.still(link)) return;
+        if ((await op(link)) === PROVED || (await this.still(link))) return;
         this.lost(link);
       } catch (err) {
         if (await this.failed(link, err)) throw err;
@@ -318,6 +325,8 @@ export class LastingStorage {
     const { kind, from, to, stamp } = moved;
     const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
     if (!source && target) return false;
+    if (!source && kind === 'file' && stamp)
+      await checkLanding(await spotAt(link.root, from), await spotAt(link.root, to), stamp);
     if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
     const [mine, theirs] = [await this.stampOf(link, source), await this.stampOf(link, target)];
     if (mine && (mine.lastModified < sent || (stamp && same(mine, stamp)))) return true;
@@ -402,16 +411,29 @@ abstract class Lasting<T extends Native> {
       async (link) => {
         const [mine, into] = [await this.on(link), await dir.on(link)];
         await (mine as Native as Movable).move(into, name);
+        return this.landed(link, { dir: into, name });
       },
       (link, sent) => lasting.unmoved(link, moved, sent)
     );
     this.at = to;
+  }
+
+  protected async landed(_link: Link, _to: Spot): Promise<unknown> {
+    return undefined;
   }
 }
 
 export class LastingFile extends Lasting<FileSystemFileHandle> {
   get kind(): 'file' {
     return 'file';
+  }
+
+  protected override async landed(link: Link, to: Spot): Promise<unknown> {
+    if ((await fileAt(to)) === 'folder') {
+      this.native = undefined;
+      await checkLanding(await spotAt(link.root, this.at), to);
+    }
+    return PROVED;
   }
 
   getFile(): Promise<File> {

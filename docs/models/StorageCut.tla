@@ -15,7 +15,9 @@
                promised order with the answers.
    Prove       A asks its old root for its own path (still, answers). Only the process that got the
                step can answer that, and a dead connection stays dead. With Trust = "database", A looks
-               instead whether its database still seems open; with "answer" it believes the "done".
+               instead whether its database still seems open; with "answer" it believes the "done". After the
+               move of a file, A asks what is at the new name instead (landed). CutLanding covers that
+               the file can be in a folder there.
    Reopen      A opens the root and the database again (reopen), forgets what it had cached (FixForget),
                and says hello, so that P tells it again which files it has open (FixHello).
    Look        A looks at the disk (unmoved, unremoved). If nothing is left to do, it goes on. If its own
@@ -38,7 +40,7 @@
    the same millisecond: EIO, if there is another tab. Pages that write around the kernel.
 
    Code (compared with this model; `npm run models -- --stamp StorageCut` after comparing again):
-     src/fs/lasting.ts LastingStorage.change 65c0790f
+     src/fs/lasting.ts LastingStorage.change 5820798c
      src/fs/lasting.ts LastingStorage.step fa352617
      src/fs/lasting.ts LastingStorage.again 13be9735
      src/fs/lasting.ts LastingStorage.file e838054e
@@ -48,7 +50,7 @@
      src/fs/lasting.ts LastingStorage.lost 576e482e
      src/fs/lasting.ts LastingStorage.reopen e9c885b8
      src/fs/lasting.ts LastingStorage.live 50720c9d
-     src/fs/lasting.ts LastingStorage.unmoved 2d7a24a9
+     src/fs/lasting.ts LastingStorage.unmoved 59edc224
      src/fs/lasting.ts LastingStorage.unremoved 0fb590d4
      src/fs/lasting-meta.ts LastingDb.mark bef041c0
      src/fs/lasting-meta.ts LastingDb.committed f37167bf

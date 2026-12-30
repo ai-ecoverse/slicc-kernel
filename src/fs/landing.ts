@@ -14,7 +14,7 @@ type Movable = FileSystemFileHandle & {
 
 const isNamed = (err: unknown, name: string) => (err as { name?: unknown } | null)?.name === name;
 
-async function fileAt({ dir, name }: Spot): Promise<Movable | 'folder' | undefined> {
+export async function fileAt({ dir, name }: Spot): Promise<Movable | 'folder' | undefined> {
   try {
     return (await dir.getFileHandle(name)) as Movable;
   } catch (err) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { checkLanding } from '../../src/fs/landing.ts';
+import { LastingStorage } from '../../src/fs/lasting.ts';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { webkitDisk } from './webkit-opfs.mjs';
@@ -13,7 +14,8 @@ function tabs(disk, aside) {
   const channel = `slicc-kernel-dirs:meets-${crypto.randomUUID()}`;
   return async (options) => {
     const { root, locks } = disk.tab(options);
-    const fs = new OpfsFs(root, meta, channel, { ranged: true, aside, locks });
+    const storage = await LastingStorage.start({ top: async () => root, locks });
+    const fs = new OpfsFs(storage.root(), meta, channel, { ranged: true, aside, locks });
     fs.trackOwners();
     await fs.peers().joined();
     return fs;
