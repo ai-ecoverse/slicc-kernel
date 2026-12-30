@@ -1132,7 +1132,7 @@ export function cachingBridge(
     },
     writeFile: (p, bytes, open) =>
       rewriting(p, () => bridge.writeFile(p, bytes, open), ...entry(p).slice(1)),
-    mkdir: (p, mode) => mutating(() => bridge.mkdir(p, mode), ...entry(p)),
+    mkdir: (p, ...how) => mutating(() => bridge.mkdir(p, ...how), ...entry(p)),
     rm: (p) => mutating(() => bridge.rm(p)),
     rename: (from, to) => mutating(() => bridge.rename(from, to)),
     link: (from, to, follow) => mutating(() => bridge.link(from, to, follow)),
@@ -1153,10 +1153,10 @@ export function cachingBridge(
     ...(bridge.pinned ? { pinned: (handle: number) => pinnedIo(bridge, handle, rewriting) } : {}),
     ...(bridge.create
       ? {
-          create: (p: string, mode?: number, opening?: boolean, exclusive?: boolean) =>
+          create: (...args: Parameters<NonNullable<SyncFsPosixBridge['create']>>) =>
             kept(
-              p,
-              mutating(() => bridge.create?.(p, mode, opening, exclusive), ...entry(p))
+              args[0],
+              mutating(() => bridge.create?.(...args), ...entry(args[0]))
             ),
         }
       : {}),

@@ -9,14 +9,16 @@ const never = () => new Promise(() => {});
 const parentOf = (path) => path.slice(0, path.lastIndexOf('/'));
 const baseOf = (path) => path.slice(path.lastIndexOf('/') + 1);
 const NODE_TRIALS = '/.slicc-room-';
+const COPIED_LATER_MS = 1000;
 const DEAD = Symbol('the tab has ended');
 
-export function webkitDisk(shared = sharedLocks()) {
+export function webkitDisk(shared = sharedLocks(), { seconds = false } = {}) {
   const nodes = new Map([['', { kind: 'directory' }]]);
   const open = new Map();
   const streams = [];
   let last = 0;
   const tick = () => {
+    if (seconds) return Math.floor(Date.now() / 1000) * 1000;
     last = Math.max(last + 1, Date.now());
     return last;
   };
@@ -31,7 +33,7 @@ export function webkitDisk(shared = sharedLocks()) {
     const part = (from, to) => ({
       name,
       get lastModified() {
-        return nodes.get(path)?.lastModified ?? 0;
+        return nodes.get(path)?.lastModified ?? (seconds ? Date.now() : 0);
       },
       size: to - from,
       slice: (start = 0, end = to - from) =>
@@ -138,6 +140,7 @@ export function webkitDisk(shared = sharedLocks()) {
             if (kind === 'directory' && (has(at, 'file') || under(at).length > 0))
               fail('UnknownError');
             moved(path, to);
+            if (to !== at) nodes.get(to).lastModified += COPIED_LATER_MS;
             path = to;
           }),
       };
@@ -218,6 +221,13 @@ export function webkitDisk(shared = sharedLocks()) {
   return {
     streams: () => streams.filter((path) => !path.startsWith(NODE_TRIALS)),
     tab,
+    age: (ms, path = '') => {
+      for (const [at, node] of nodes)
+        if (node.kind === 'file' && at.startsWith(path)) node.lastModified -= ms;
+    },
+    later: (path) => {
+      nodes.get(path).lastModified += 1000;
+    },
     names: (dir = '') => under(dir).filter((at) => has(at, 'file')),
     text: (path) => {
       const node = nodes.get(path);

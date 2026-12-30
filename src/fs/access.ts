@@ -1,6 +1,6 @@
 import type { Cred } from '../kernel/cred.ts';
 import { chain, inGroup } from './owners.ts';
-import { type FsStat, fsError, type KernelFs, type Perm } from './types.ts';
+import { type FsStat, fsError, type KernelFs, type Perm, UNSETTLED } from './types.ts';
 
 import { joinName, parentOf } from './walk.ts';
 
@@ -25,11 +25,13 @@ export interface Walked {
   links?: readonly string[];
 }
 
+export const OWN_BITS = 0o7700;
+
 export function permOf(st: FsStat, link?: string): Perm {
   return {
     uid: st.uid ?? 0,
     gid: st.gid ?? 0,
-    mode: st.mode & 0o7777,
+    mode: st.mode & (st[UNSETTLED] ? OWN_BITS : 0o7777),
     ...(link !== undefined ? { link } : {}),
   };
 }

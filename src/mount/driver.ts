@@ -104,6 +104,7 @@ export interface DriverPort {
 
 export interface ServedFilesystem {
   invalidate(paths: string[] | true): void;
+  ended(): Promise<void>;
 }
 
 export function fsError(code: string, message = code): Error & { code: string } {
@@ -277,10 +278,11 @@ export function serveFilesystem(
   port: DriverPort,
   handlers: FilesystemHandlers,
   capabilities: DriverCapabilities = {},
-  options: { owned?: boolean } = {}
+  options: { owned?: boolean; before?: () => Promise<void> | undefined } = {}
 ): ServedFilesystem {
   let open = false;
   let caps: DriverCapabilities = {};
+  const running = new Set<Promise<unknown>>();
   const reply = (message: object, transfer: Transferable[] = []) =>
     port.postMessage(message, transfer);
   let said = Number.NEGATIVE_INFINITY;
@@ -314,6 +316,14 @@ export function serveFilesystem(
       });
     }
   }
+  async function started(request: DriverRequest): Promise<unknown> {
+    const before = options.before?.();
+    if (before !== undefined) {
+      await before;
+      if (!open) throw fsError('EIO');
+    }
+    return dispatch(handlers, request, caps, alive);
+  }
   port.addEventListener('message', (event) => {
     const data = event.data as { hello?: KernelDriverHello } & DriverRequest;
     if (data.hello) {
@@ -321,7 +331,11 @@ export function serveFilesystem(
       return;
     }
     if (!open) return;
-    dispatch(handlers, data, caps, alive).then(
+    const call = started(data);
+    running.add(call);
+    const over = () => running.delete(call);
+    call.then(over, over);
+    call.then(
       (result) => {
         if (result instanceof Uint8Array) {
           const whole = result.byteOffset === 0 && result.byteLength === result.buffer.byteLength;
@@ -340,5 +354,11 @@ export function serveFilesystem(
     );
   });
   port.start?.();
-  return { invalidate: (paths) => reply({ invalidate: paths }) };
+  return {
+    invalidate: (paths) => reply({ invalidate: paths }),
+    async ended() {
+      open = false;
+      await Promise.allSettled(running);
+    },
+  };
 }

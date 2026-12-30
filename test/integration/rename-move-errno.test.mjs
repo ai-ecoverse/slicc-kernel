@@ -20,7 +20,7 @@ for (const kind of ['file', 'directory']) {
     ['TypeError', 'EINVAL'],
     ['NotAllowedError', 'EACCES'],
     ['QuotaExceededError', 'ENOSPC'],
-    ['InvalidModificationError', 'ENOTEMPTY'],
+    ['InvalidModificationError', kind === 'file' ? 'EISDIR' : 'ENOTEMPTY'],
   ]) {
     test(`native ${kind} rename reports ${code} and does not copy`, async (t) => {
       const { root, fs, handle, path } = await source(kind);

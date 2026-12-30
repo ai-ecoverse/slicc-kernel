@@ -9,6 +9,7 @@ import {
   type HeldCwdInit,
   WASM_PROCESS_EXIT,
   WASM_PROCESS_READY,
+  WASM_SETTLE,
   type WasmProcessInitMsg,
   type WasmProgram,
   type WasmThreadInitMsg,
@@ -40,6 +41,7 @@ import {
   type ProgramImports,
   type Raw,
 } from './wasi-imports.ts';
+import type { WasiMemory } from './wasi-memory.ts';
 import { type ForeignResults, type ImportedMemory, RESERVED_NAMESPACES } from './wasi-module.ts';
 import { ProcTree, procfsBridge } from './wasi-procfs.ts';
 import { ptsBridge } from './wasi-ptsfs.ts';
@@ -496,18 +498,30 @@ function report(stats: WasiStats, sys: { write(fd: number, bytes: Uint8Array): u
 const START_STACK = 0;
 const START_STACK_SIZE = 56;
 
+const importsFrom = (module: WebAssembly.Module, name: string): boolean =>
+  WebAssembly.Module.imports(module).some((i) => i.module === name);
+
+function settlingOf(module: WebAssembly.Module, port: SabPostLike): WasiHost['settle'] {
+  if (!isWasix(module) && !importsFrom(module, 'slicc_fs')) return undefined;
+  return (id, how) => port.postMessage({ type: WASM_SETTLE, id, how });
+}
+
 function isWasix(module: WebAssembly.Module): boolean {
-  return WebAssembly.Module.imports(module).some((i) => i.module === WASIX);
+  return importsFrom(module, WASIX);
 }
 
 const MIN_THREAD_STACK = 4096;
 const START_ARGS_SLACK = 64;
 
-export function threadStackLow(memory: DataView, start: number): number | undefined {
-  if (start < 0 || start + START_ARGS_SLACK > memory.byteLength) return undefined;
+export function threadStackLow(
+  mem: Pick<WasiMemory, 'reaches' | 'view'>,
+  start: number
+): number | undefined {
+  if (start < 0 || !mem.reaches(start + START_ARGS_SLACK)) return undefined;
+  const memory = mem.view();
   const stack = memory.getUint32(start + START_STACK, true);
   const size = memory.getUint32(start + START_STACK_SIZE, true);
-  if (size < MIN_THREAD_STACK || size > memory.byteLength || size > stack) return undefined;
+  if (size < MIN_THREAD_STACK || size > stack) return undefined;
   if (stack % 16 !== 0 || stack > start + START_ARGS_SLACK || stack + START_ARGS_SLACK < start) {
     return undefined;
   }
@@ -990,6 +1004,7 @@ export async function runWasiProcess(
       if (!host.fds.isShared) host.fds.share(threads.ids, false);
     };
   }
+  host.settle = settlingOf(module, port);
   const program = await programImports(init.program, host, transport, MAIN_TID, given.imports);
   const linked = await instantiate(host, module, memory, threads, {
     forked: fork,
@@ -1154,6 +1169,7 @@ export async function runWasiThread(
 
   const program = await programImports(init.program, host, transport, thread.tid, given.imports);
   const { module } = init.program;
+  host.settle = settlingOf(module, port);
   const { memory } = thread;
   const { instance, driver, linkedStack } = await instantiate(host, module, memory, threads, {
     thread: true,
@@ -1168,7 +1184,7 @@ export async function runWasiThread(
   host.signals = signals;
   wireSignals(host, gate);
   host.onRaise = (sig) => signals.raised(sig);
-  const low = isWasix(module) ? threadStackLow(host.mem.view(), thread.arg) : undefined;
+  const low = isWasix(module) ? threadStackLow(host.mem, thread.arg) : undefined;
   if (low !== undefined && ownStack(driver, instance, linkedStack, low)) {
     driver.bind(instance.exports);
     host.threadEntry = { tid: thread.tid, arg: thread.arg, low };

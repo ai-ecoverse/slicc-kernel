@@ -6,6 +6,7 @@ const transient = () =>
   fail('UnknownError', 'The operation failed for an unknown transient reason');
 const closed = () => fail('InvalidStateError', 'AccessHandle is closed');
 const VOID = new Set(['move', 'removeEntry', 'write', 'close', 'truncate']);
+const never = () => new Promise(() => {});
 const later = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref());
 
 async function streamOf(file, { keepExistingData = false } = {}) {
@@ -39,7 +40,12 @@ async function streamOf(file, { keepExistingData = false } = {}) {
 }
 
 export function cutStorage(disk, { factory = new IDBFactory(), streams = false } = {}) {
-  const state = { steps: 0, names: [], cuts: 0, refuses: 0, uncaught: [] };
+  const state = { steps: 0, names: [], cuts: 0, refuses: 0, silent: 0, uncaught: [], mute: {} };
+  const muted = (name) => {
+    if (!(state.mute[name] > 0) || --state.mute[name] > 0) return false;
+    state.silent++;
+    return true;
+  };
   let plans = [];
   let current;
 
@@ -83,7 +89,10 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     const plan = planned(name);
     if (!plan) return op();
     if (plan.done) await op().catch(() => undefined);
+    if (plan.silent) state.silent++;
+    if (plan.silent === 'only') return never();
     cut(link, plan);
+    if (plan.silent) return never();
     if (VOID.has(name) && !plan.refuses) return undefined;
     throw transient();
   }
@@ -93,7 +102,7 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     const use = (name, op) => {
       if (!link.opened.has(native)) throw closed();
       const plan = planned(`sync ${name}`);
-      if (!plan) return op();
+      if (!plan || plan.silent) return op();
       if (plan.full && name === 'write') {
         setTimeout(() => cut(link, plan));
         throw fail('QuotaExceededError');
@@ -114,7 +123,7 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
 
   const sizeOf = (link, file) => {
     const plan = link.dead ? undefined : planned('size');
-    if (plan) cut(link, plan);
+    if (plan && !plan.silent) cut(link, plan);
     return link.dead ? 0 : file.size;
   };
 
@@ -196,8 +205,9 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     const real = db.transaction(names, mode);
     const shown = { oncomplete: null, onabort: null, error: null };
     let over = false;
+    let quiet = false;
     const end = (how, error) => {
-      if (over) return;
+      if (over || quiet) return;
       over = true;
       link.running.delete(tx);
       shown.error = error;
@@ -213,9 +223,12 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     };
     link.running.add(tx);
     real.oncomplete = () => {
+      if (quiet) return;
       if (link.dead) return link.told && tx.tell();
       const plan = planned(`${mode} done`);
       if (!plan) return end('oncomplete');
+      if (plan.silent) state.silent++;
+      if (plan.silent === 'only') return;
       cut(link, plan);
     };
     real.onabort = () => {
@@ -231,6 +244,11 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
       request.addEventListener('success', (event) => {
         if (!handler) return;
         const plan = link.dead ? undefined : planned('got');
+        if (plan?.silent) state.silent++;
+        if (plan?.silent === 'only') {
+          quiet = true;
+          return real.abort();
+        }
         if (plan) cut(link, plan);
         try {
           handler.call(request, event);
@@ -253,7 +271,7 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
             if (link.dead && !link.told) return {};
             const request = value.apply(target, args);
             const plan = link.dead ? undefined : planned(name);
-            if (plan) queueMicrotask(() => cut(link, plan));
+            if (plan && !plan.silent) queueMicrotask(() => cut(link, plan));
             return request;
           };
         },
@@ -271,6 +289,7 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
 
   const idb = {
     open(name, version) {
+      if (muted('open')) return {};
       const request = factory.open(state.emptied ? `${name}-emptied` : name, version);
       const mine = {};
       request.onupgradeneeded = (event) => {
@@ -306,12 +325,14 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     raw: factory,
     top: async () => {
       await state.until;
+      if (muted('top')) return never();
       return handle(link(), disk);
     },
     plan(...next) {
       state.steps = 0;
       state.names = [];
       state.cuts = 0;
+      state.silent = 0;
       plans = next;
     },
     cut: (options) => cut(link(), options),

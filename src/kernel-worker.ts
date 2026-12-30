@@ -14,12 +14,14 @@ import { type KernelPort, type LastingHost, serveKernel } from './serve.ts';
 
 let scripts: ScriptUrls;
 let kept: Lasting | undefined;
+let pageShown: boolean | undefined;
 
 const top = () => navigator.storage.getDirectory();
 
 const lasting: LastingHost = async (name) => {
   const again = await scriptsAgain(scripts);
-  kept = await lastingRoot({ top, locks: lockManager(), factory: indexedDB }, name);
+  const shown = () => pageShown;
+  kept = await lastingRoot({ top, locks: lockManager(), factory: indexedDB, shown }, name);
   kept.storage.onBack(() => {
     scripts = again();
   });
@@ -40,6 +42,9 @@ serveKernel(globalThis as unknown as KernelPort, {
   syncAccess: syncAccessHandles(),
   leavesCopies: leavesCopies(),
   ...(leavesCopies() ? { lasting } : {}),
+  shown: (shown) => {
+    pageShown = shown;
+  },
   pin: (given) => {
     scripts = scriptUrls(given, {
       process: new URL('./process-worker.js', import.meta.url),

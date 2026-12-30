@@ -13,9 +13,14 @@
    Answer      A hears "done". That is false if the connection has died, whether Do came before or not.
    Told        A's database hears its close event: some time after the connection died, in no
                promised order with the answers.
+   Dropped     WebKit can lose the answers that a dead connection still owes, when the root is opened
+               again. So nothing says that Answer and TxAnswer come once the connection is dead (LiveSpec).
+               FixDrop: when A knows of the loss (Told), it no longer waits for them (lost, hear).
    Prove       A asks its old root for its own path (still, answers). Only the process that got the
                step can answer that, and a dead connection stays dead. With Trust = "database", A looks
-               instead whether its database still seems open; with "answer" it believes the "done".
+               instead whether its database still seems open; with "answer" it believes the "done". After the
+               move of a file, A asks what is at the new name instead (landed). CutLanding covers that
+               the file can be in a folder there.
    Reopen      A opens the root and the database again (reopen), forgets what it had cached (FixForget),
                and says hello, so that P tells it again which files it has open (FixHello).
    Look        A looks at the disk (unmoved, unremoved). If nothing is left to do, it goes on. If its own
@@ -30,37 +35,43 @@
    stored twice. Kept: what P made stays. Fresh: once A has reopened, it goes on with no cached row that P
    has changed. Heard: nor without news of P. Live: A answers in the end.
 
-   Left out: reading. WebKit asks for the size of a File later and answers 0 if the process has ended, so
+   Left out: a question that never gets an answer while A opens the storage again, or in the minute after
+   that: another attempt runs beside it (reopen), or a later question tells that the answer is lost
+   (attend). Without the storage for 20 seconds, the kernel ends. Reading. WebKit asks for the size of a File later and answers 0 if the process has ended, so
    a 0 counts only after an answer as in Prove (file). A move() whose hidden file is only half: the file is filled and flushed before, and
    whole() begins again with a new one if that is cut (again). Several steps at once: the locks and
    gates that order them are held meanwhile. A stream, which can't be written again and fails with EIO.
-   The rename of a folder while another tab makes one at its old name: that is EIO too (unclear). Files of
-   the same millisecond: EIO, if there is another tab. Pages that write around the kernel.
+   The rename of a folder while another tab makes one at its old name: that is EIO too (unclear).
+   File times: WebKit has only whole seconds. So if another tab is open and a file is of the second of the
+   first Send, A can't tell whose it is: EIO. Pages that write around the kernel.
 
    Code (compared with this model; `npm run models -- --stamp StorageCut` after comparing again):
-     src/fs/lasting.ts LastingStorage.change 65c0790f
+     src/fs/lasting.ts LastingStorage.change 5820798c
      src/fs/lasting.ts LastingStorage.step fa352617
-     src/fs/lasting.ts LastingStorage.again 13be9735
-     src/fs/lasting.ts LastingStorage.file e838054e
-     src/fs/lasting.ts LastingStorage.failed 6f6a52d3
+     src/fs/lasting.ts LastingStorage.again 9859b675
+     src/fs/lasting.ts LastingStorage.file 013d191c
+     src/fs/lasting.ts LastingStorage.failed 4c007ace
      src/fs/lasting.ts LastingStorage.still e5c3b3f0
-     src/fs/lasting.ts LastingStorage.answers d99bb16e
-     src/fs/lasting.ts LastingStorage.lost c5e84de8
-     src/fs/lasting.ts LastingStorage.reopen e9c885b8
-     src/fs/lasting.ts LastingStorage.live 50720c9d
-     src/fs/lasting.ts LastingStorage.unmoved 2d7a24a9
-     src/fs/lasting.ts LastingStorage.unremoved 0fb590d4
+     src/fs/lasting.ts LastingStorage.answers 133223f3
+     src/fs/lasting.ts LastingStorage.hear 8c93e8f7
+     src/fs/lasting.ts LastingStorage.attend 4fcd2cb8
+     src/fs/lasting.ts LastingStorage.attempt 75b43ee8
+     src/fs/lasting.ts LastingStorage.lost 5171b065
+     src/fs/lasting.ts LastingStorage.reopen a19fa081
+     src/fs/lasting.ts LastingStorage.live f37d4e49
+     src/fs/lasting.ts LastingStorage.unmoved cf0812ff
+     src/fs/lasting.ts LastingStorage.unremoved 6c234411
      src/fs/lasting-meta.ts LastingDb.mark bef041c0
      src/fs/lasting-meta.ts LastingDb.committed f37167bf
      src/fs/lasting-meta.ts LastingDb.transaction a94c6b66
-     src/fs/lasting-meta.ts LastingDb.watched dbfd8d5e
+     src/fs/lasting-meta.ts LastingDb.watched 6d60ed10
      src/fs/lasting-meta.ts repeated 09ecefdf
      src/fs/opfs.ts OpfsFs.reopened 2b2e0854
      src/fs/remote.ts RemoteWatch.greetAgain ed800e59
 *)
 EXTENDS Naturals
 
-CONSTANTS Cuts, Trust, Repeat, FixLook, FixTime, FixForget, FixHello
+CONSTANTS Cuts, Trust, Repeat, FixLook, FixTime, FixForget, FixHello, FixDrop
 
 VARIABLES kind, gen, conn, told, a, did, f, g, h, row, mark, stored, p, prow, cached, drop, news, spoilt
 vars == <<kind, gen, conn, told, a, did, f, g, h, row, mark, stored, p, prow, cached, drop, news, spoilt>>
@@ -109,6 +120,8 @@ Refused == /\ a = "flight" /\ ~Dead /\ ~did /\ (IF kind = "save" THEN h ELSE f) 
            /\ UNCHANGED <<kind, Link, did, Disk, Meta, Peer>>
 Answer == /\ a = "flight" /\ (did \/ Dead) /\ a' = "prove"
           /\ UNCHANGED <<kind, Link, did, Disk, Meta, Peer>>
+Dropped == /\ FixDrop /\ a = "flight" /\ Dead /\ told /\ a' = "cut"
+           /\ UNCHANGED <<kind, Link, did, Disk, Meta, Peer>>
 Proved == CASE Trust = "root" -> ~Dead [] Trust = "database" -> ~told [] OTHER -> TRUE
 Prove == /\ a = "prove" /\ a' = (IF Proved THEN "tx" ELSE "cut")
          /\ UNCHANGED <<kind, Link, did, Disk, Meta, Peer>>
@@ -133,6 +146,8 @@ TxDo == /\ a = "txflight" /\ ~Dead /\ ~did /\ did' = TRUE
         /\ UNCHANGED <<kind, Link, a, Disk, Peer>>
 TxAnswer == /\ a = "txflight" /\ (did \/ Dead) /\ a' = (IF Dead THEN "txcut" ELSE "done")
             /\ UNCHANGED <<kind, Link, did, Disk, Meta, Peer>>
+TxDropped == /\ FixDrop /\ a = "txflight" /\ Dead /\ told /\ a' = "txcut"
+             /\ UNCHANGED <<kind, Link, did, Disk, Meta, Peer>>
 TxReopen == a = "txcut" /\ Reopens("txlook")
 Stored == CASE Repeat = "mark" -> mark [] Repeat = "rows" -> row # "old" [] OTHER -> FALSE
 TxLook == /\ a = "txlook" /\ a' = (IF Dead THEN "txcut" ELSE IF Stored THEN "done" ELSE "tx")
@@ -147,11 +162,12 @@ Hear == /\ Alive /\ news = "sent" /\ news' = "heard"
 Forget == /\ Alive /\ drop = "sent" /\ drop' = "none" /\ cached' = "right"
           /\ UNCHANGED <<kind, Link, a, did, Disk, Meta, p, prow, news>>
 
-Next == Cut \/ Told \/ Crash \/ Send \/ Do \/ Refused \/ Answer \/ Prove \/ Reopen \/ Look
+Next == Cut \/ Told \/ Crash \/ Send \/ Do \/ Refused \/ Answer \/ Dropped \/ TxDropped \/ Prove \/ Reopen \/ Look
         \/ TxSend \/ TxDo \/ TxAnswer \/ TxReopen \/ TxLook \/ PMake \/ PRow \/ Hear \/ Forget
 Spec == Init /\ [][Next]_vars
-LiveSpec == Spec /\ WF_vars(Send) /\ WF_vars(Do) /\ WF_vars(Refused) /\ WF_vars(Answer) /\ WF_vars(Prove)
-            /\ WF_vars(Reopen) /\ WF_vars(Look) /\ WF_vars(TxSend) /\ WF_vars(TxDo) /\ WF_vars(TxAnswer)
+LiveSpec == Spec /\ WF_vars(Send) /\ WF_vars(Do) /\ WF_vars(Refused) /\ WF_vars(~Dead /\ Answer)
+            /\ WF_vars(Told) /\ WF_vars(Dropped) /\ WF_vars(TxDropped) /\ WF_vars(Prove)
+            /\ WF_vars(Reopen) /\ WF_vars(Look) /\ WF_vars(TxSend) /\ WF_vars(TxDo) /\ WF_vars(~Dead /\ TxAnswer)
             /\ WF_vars(TxReopen) /\ WF_vars(TxLook)
 
 Placed == CASE kind = "save" -> f = "new" [] kind = "remove" -> f # "old" [] OTHER -> g = "old" /\ f # "old"

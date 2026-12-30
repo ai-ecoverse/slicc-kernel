@@ -41,6 +41,7 @@ async function served(t, { fsa = false } = {}) {
   const started = [];
   const says = [];
   const urls = [];
+  const shown = [];
   const name = `host-${crypto.randomUUID()}`;
   let lasting;
   const { port1, port2 } = new MessageChannel();
@@ -48,6 +49,7 @@ async function served(t, { fsa = false } = {}) {
     storage: storage.top,
     leavesCopies: true,
     syncAccess: true,
+    shown: (it) => shown.push(it),
     lasting: async (metadata) => {
       lasting = await lastingRoot(
         { top: storage.top, locks: navigator.locks, factory: storage.factory },
@@ -94,7 +96,8 @@ async function served(t, { fsa = false } = {}) {
     });
   const init = { op: 'init', metadata: name, media: fsa ? undefined : false, ca: false };
   assert.equal((await ask(init)).error, undefined);
-  return { disk, storage, ask, started, says, urls, lasting: () => lasting };
+  const post = (message) => port1.postMessage(message);
+  return { disk, storage, ask, post, shown, started, says, urls, lasting: () => lasting };
 }
 
 const until = async (holds) => {
@@ -242,22 +245,15 @@ test('a client dials a port, though the mounts use no MessageChannel', {
   close();
 });
 
-test('the kernel tells its page why it ends, and the page ends its worker and every call', {
-  timeout: 60_000,
-}, async (t) => {
-  const { storage, says } = await served(t);
-  storage.state.emptied = true;
-  storage.cut();
-  await until(() => says.some((said) => said.ended));
-  const { ended } = says.find((said) => said.ended);
-  assert.equal(ended, "the browser has emptied this kernel's storage");
+async function pageWith(t, more = {}) {
   const workers = [];
   class PageWorker extends EventTarget {
     constructor() {
       super();
       workers.push(this);
     }
-    postMessage({ id, op }) {
+    postMessage({ id, op, shown }) {
+      if (shown !== undefined) this.shown = [...(this.shown ?? []), shown];
       if (op === 'init') queueMicrotask(() => this.say({ id, result: true }));
     }
     say(data) {
@@ -267,18 +263,48 @@ test('the kernel tells its page why it ends, and the page ends its worker and ev
       this.over = true;
     }
   }
-  const before = [globalThis.Worker, globalThis.crossOriginIsolated];
-  Object.assign(globalThis, { Worker: PageWorker, crossOriginIsolated: true });
-  t.after(() => {
-    [globalThis.Worker, globalThis.crossOriginIsolated] = before;
-  });
-  const kernel = await createKernel();
+  const { Worker, crossOriginIsolated, document } = globalThis;
+  Object.assign(globalThis, { Worker: PageWorker, crossOriginIsolated: true, ...more });
+  t.after(() => Object.assign(globalThis, { Worker, crossOriginIsolated, document }));
+  return { workers, kernel: await createKernel() };
+}
+
+test('the kernel tells its page why it ends, and the page ends its worker and every call', {
+  timeout: 60_000,
+}, async (t) => {
+  const { storage, says } = await served(t);
+  storage.state.emptied = true;
+  storage.cut();
+  await until(() => says.some((said) => said.ended));
+  const { ended } = says.find((said) => said.ended);
+  assert.equal(ended, "the browser has emptied this kernel's storage");
+  const { workers, kernel } = await pageWith(t);
   const running = kernel.run(['sleep', '9']);
   workers[0].say({ ended });
   const why = { message: `slicc-kernel ended: ${ended}` };
   await assert.rejects(running, why);
   await assert.rejects(kernel.run(['true']), why);
   assert.equal(workers[0].over, true);
+});
+
+test('the page tells its kernel whether it is in front, so that the limit of the storage counts there', async (t) => {
+  const document = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+  const { workers, kernel } = await pageWith(t, { document });
+  const [worker] = workers;
+  const turn = (state) => {
+    document.visibilityState = state;
+    document.dispatchEvent(new Event('visibilitychange'));
+  };
+  turn('hidden');
+  turn('visible');
+  assert.deepEqual(worker.shown, [true, false, true]);
+  await kernel.terminate();
+  turn('hidden');
+  assert.equal(worker.shown.length, 3);
+  const { post, shown } = await served(t);
+  for (const it of worker.shown) post({ shown: it });
+  await until(() => shown.length === 3);
+  assert.deepEqual(shown, worker.shown);
 });
 
 class FakeWorker extends EventTarget {

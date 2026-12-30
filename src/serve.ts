@@ -313,6 +313,7 @@ export interface ServeDeps {
   syncAccess?: boolean;
   leavesCopies?: boolean;
   lasting?: LastingHost;
+  shown?: (shown: boolean) => void;
   createWorker: () => WasmWorkerLike;
   createDriverWorker?: () => WasmWorkerLike;
   pin?: (scripts: WorkerScripts | undefined) => void;
@@ -455,6 +456,13 @@ class Losses {
 
   async over(): Promise<void> {
     await this.storage?.live();
+  }
+
+  after<A extends unknown[], R>(op: (...args: A) => Promise<R>): (...args: A) => Promise<R> {
+    return async (...args) => {
+      await this.over();
+      return op(...args);
+    };
   }
 
   add(serve: (done: () => void) => () => void): void {
@@ -1082,10 +1090,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         ...net,
         ...(media ? { media } : {}),
         onMountPending: (medium) => port.postMessage({ medium: crossable(medium) }),
-        ...(await hostfsHooks(deps, req, name, async (source, options) => {
-          await losses.over();
-          return askGrant(source, options);
-        })),
+        ...(await hostfsHooks(deps, req, name, losses.after(askGrant))),
         ...pageHooks(req, port, losses),
         ...mountPolicy(req.processMounts),
         caStore: caStore(deps.metadata ? caDb(req) : false),
@@ -1146,6 +1151,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     const clipboardReply = (event.data as { clipboardReply?: ClipboardReply }).clipboardReply;
     if (clipboardReply) return clipboard.answer(clipboardReply);
     if (pageReplied(event.data, requests, devices)) return;
+    const { shown } = event.data as { shown?: boolean };
+    if (shown !== undefined) return deps.shown?.(shown);
     const integrityReply = (event.data as { integrityReply?: IntegrityReply }).integrityReply;
     if (integrityReply) return integrity.answer(integrityReply);
     const grant = (event.data as { hostfsGrant?: GrantReply }).hostfsGrant;

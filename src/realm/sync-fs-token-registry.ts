@@ -73,6 +73,7 @@ export interface SyncFsTokenEntry {
   pid?: number;
   links?: number;
   created?: Created;
+  settles?: boolean;
   made?: Made;
   holdsKept?: (path: string) => Promise<boolean>;
   replacements?: Replacements;

@@ -6,6 +6,7 @@ import { abstractBytes, isAbstract, SUN_PATH } from '../abstract-name.ts';
 import { E, FDFLAGS } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import type { WasiFunction, WasiHost } from './wasi-host.ts';
+import { bytesIn } from './wasi-memory.ts';
 
 const INET4 = 1;
 const INET6 = 2;
@@ -37,7 +38,7 @@ function abstractAt(view: DataView, ptr: number): string | undefined {
   const length = view.getUint8(ptr + 1);
   if (length === 0 || view.getUint8(ptr + 2) !== 0) return undefined;
   if (length > SUN_PATH) throw new WasiError('EINVAL');
-  return decodeName(new Uint8Array(view.buffer, ptr + 2, length));
+  return decodeName(bytesIn(view, ptr + 2, length));
 }
 
 export function readAddr(view: DataView, ptr: number): SockAddr {
@@ -47,7 +48,7 @@ export function readAddr(view: DataView, ptr: number): SockAddr {
     if (name !== undefined) return { family: 'unix', path: name };
     let end = ptr + 2;
     while (end < ptr + 110 && view.getUint8(end) !== 0) end++;
-    const path = decodeName(new Uint8Array(view.buffer, ptr + 2, end - ptr - 2));
+    const path = decodeName(bytesIn(view, ptr + 2, end - ptr - 2));
     return { family: 'unix', path };
   }
   const port = view.getUint16(ptr + 2, true);
@@ -56,7 +57,7 @@ export function readAddr(view: DataView, ptr: number): SockAddr {
     return { family: 'inet', host, port };
   }
   if (tag === INET6) {
-    return { family: 'inet', host: ipv6Host(new Uint8Array(view.buffer, ptr + 4, 16)), port };
+    return { family: 'inet', host: ipv6Host(bytesIn(view, ptr + 4, 16)), port };
   }
   throw new WasiError('EAFNOSUPPORT');
 }
@@ -73,17 +74,17 @@ function ipv6Host(bytes: Uint8Array): string {
 }
 
 export function writeAddr(view: DataView, ptr: number, addr: SockAddr | undefined): void {
-  new Uint8Array(view.buffer, ptr, 110).fill(0);
+  bytesIn(view, ptr, 110).fill(0);
   if (!addr) return;
   if (addr.family === 'unix') {
     view.setUint8(ptr, UNIX);
     if (isAbstract(addr.path)) {
       const name = abstractBytes(addr.path);
       view.setUint8(ptr + 1, name.length);
-      new Uint8Array(view.buffer, ptr + 2, name.length).set(name);
+      bytesIn(view, ptr + 2, name.length).set(name);
       return;
     }
-    new Uint8Array(view.buffer, ptr + 2, 107).set(encodeName(addr.path).subarray(0, 107));
+    bytesIn(view, ptr + 2, 107).set(encodeName(addr.path).subarray(0, 107));
     return;
   }
   view.setUint16(ptr + 2, addr.port, true);
@@ -325,7 +326,7 @@ export function wasixSocketImports(
 
     sock_get_opt_time: (fd: number, _opt: number, out: number) => {
       socket(fd);
-      new Uint8Array(mem.view().buffer, out, 16).fill(0);
+      mem.bytes(out, 16).fill(0);
     },
     sock_set_opt_time: (fd: number) => void socket(fd),
 
@@ -345,11 +346,11 @@ export function wasixSocketImports(
       if (naddrs < 1) throw new WasiError('EINVAL');
       const view = mem.view();
       const count = Math.min(ips.length, naddrs);
-      new Uint8Array(view.buffer, addrs, ADDR_IP_SIZE * count).fill(0);
+      bytesIn(view, addrs, ADDR_IP_SIZE * count).fill(0);
       for (let i = 0; i < count; i++) {
         const at = addrs + i * ADDR_IP_SIZE;
         view.setUint8(at, ips[i].length === 4 ? INET4 : INET6);
-        new Uint8Array(view.buffer, at + 2, ips[i].length).set(ips[i]);
+        bytesIn(view, at + 2, ips[i].length).set(ips[i]);
       }
       view.setUint32(out, count, true);
     },

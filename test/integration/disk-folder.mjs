@@ -30,7 +30,11 @@ export function diskFolder({ ignoresCase = true, moves = true } = {}) {
       this.name = path.at(-1) ?? '';
     }
     async isSameEntry(other) {
-      return this.kind === other.kind && this.path.join('/') === other.path.join('/');
+      return (
+        other instanceof Handle &&
+        this.kind === other.kind &&
+        this.path.join('/') === other.path.join('/')
+      );
     }
     async queryPermission() {
       return 'granted';
@@ -49,7 +53,7 @@ export function diskFolder({ ignoresCase = true, moves = true } = {}) {
       count('createWritable');
       const node = nodeAt(this.path);
       if (node?.kind !== 'file') fail('NotFoundError');
-      let bytes = keepExistingData ? node.bytes : new Uint8Array(0);
+      let bytes = keepExistingData ? node.bytes.slice() : new Uint8Array(0);
       let position = 0;
       const resize = (size) => {
         const next = new Uint8Array(size);
@@ -135,7 +139,8 @@ export function diskFolder({ ignoresCase = true, moves = true } = {}) {
     }
     async resolve(handle) {
       count('resolve');
-      const inside = this.path.every((name, i) => handle.path[i] === name);
+      const inside =
+        handle instanceof Handle && this.path.every((name, i) => handle.path[i] === name);
       return inside ? handle.path.slice(this.path.length) : null;
     }
     async *values() {

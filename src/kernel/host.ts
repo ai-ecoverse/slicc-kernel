@@ -4,6 +4,7 @@ import { ChangeView } from '../fs/changes.ts';
 import { Created, type Dac } from '../fs/dac.ts';
 import type { Confined } from '../fs/folders.ts';
 import { type PathGate, type Replacements, UNLINKED_DIR } from '../fs/unlinked.ts';
+import type { Unsettled } from '../fs/unsettled.ts';
 import { type AtRoot, HeldPaths, type HeldSet, type MountedFileExtent } from '../mount/mount-fs.ts';
 import { lost } from '../mount/unsaved.ts';
 import { holdsThread } from '../process/wasi/wasi-threads.ts';
@@ -99,6 +100,7 @@ import {
   WASM_PROCESS_EXIT,
   WASM_PROCESS_INIT,
   WASM_PROCESS_READY,
+  WASM_SETTLE,
   WASM_THREAD_EXIT,
   WASM_THREAD_INIT,
   WASM_THREAD_SPAWN,
@@ -133,6 +135,7 @@ export interface SpawnWasmOptions {
   dmi?: Dmi | undefined;
   admission: Admission;
   atRoot?: AtRoot;
+  unsettled?: Unsettled;
   changes?: SharedArrayBuffer;
   cwds?: SharedArrayBuffer;
   trackDirectory?: TrackDirectory;
@@ -315,6 +318,8 @@ interface WorkerSays {
   code?: unknown;
   message?: unknown;
   thread?: WasmThread;
+  id?: unknown;
+  how?: unknown;
 }
 
 class Dying {
@@ -728,6 +733,7 @@ function holdingToken(
     made: process.made,
     directoryPath: (fd, id, signal) => process.directoryPath(fd, id, signal),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
+    settles: opts.dac?.enforcing === true && opts.unsettled !== undefined,
     ...(opts.links !== undefined ? { links: opts.links } : {}),
     ...(opts.fresh ? { fresh: (path: string) => opts.fresh?.(path, caller.umask()) } : {}),
     ...(opts.source ? { source: opts.source } : {}),
@@ -773,6 +779,22 @@ function holdingToken(
     revoked: (path) => holds.isRevoked(path),
     renamed: (from, to) => holds.renamed(from, to),
   });
+}
+
+type Hears = (data: WorkerSays | undefined, from?: WasmWorkerLike) => void;
+
+function settling({ unsettled }: SpawnWasmOptions, handle: Hears): Hears {
+  return (data, from) => {
+    if (data?.type !== WASM_SETTLE) return handle(data, from);
+    const id = String(data.id);
+    if (data.how === 'asks') unsettled?.asks(id);
+    else void unsettled?.settle(id, data.how === 'asked').catch(() => undefined);
+  };
+}
+
+function ended(token: string, { unsettled }: SpawnWasmOptions): void {
+  revokeSyncFsToken(token);
+  void unsettled?.ended(token);
 }
 
 function linksOf(opts: SpawnWasmOptions): { links?: number } {
@@ -1092,13 +1114,13 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     close();
     responder.dispose();
     lane?.dispose();
-    revokeSyncFsToken(token);
+    ended(token, opts);
     exit.start(worker, opts.held?.ended(holds) ?? [], settle, code);
   };
   const exitNow = (code: number): void => {
     queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
   };
-  const handle = (data: WorkerSays | undefined, from = worker): void => {
+  const handle = settling(opts, (data, from = worker): void => {
     if (data?.type === WASM_PROCESS_READY) {
       started(true);
     } else if (outOfMemory(opts, data)) {
@@ -1115,7 +1137,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     } else if (data?.type === JS_THREAD_SPAWN && jsThreads) {
       jsThreads.spawn(data as unknown as JsThreadSpawnMsg);
     }
-  };
+  });
   const onMessage = (event: MessageEvent): void => handle(event.data as WorkerSays | undefined);
   const onError = (event: MessageEvent): void => {
     event.preventDefault();

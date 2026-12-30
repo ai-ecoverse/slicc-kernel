@@ -202,6 +202,13 @@ const REMOVALS = new Set(['rm', 'rename']);
 const CONTENTS = new Set(['readFileBuffer', 'pread', 'pwrite', 'append', 'truncate']);
 const CLOCK_SLACK_MS = 5000;
 const RETRY = Symbol('retry');
+const MEETINGS = 4;
+const MET: ReadonlySet<unknown> = new Set([
+  'NotFoundError',
+  'UnknownError',
+  'TypeMismatchError',
+  'InvalidModificationError',
+]);
 const PRIVATE_COPY = Symbol('private-copy');
 const UNBOUND = Symbol('unbound');
 const PRIVATE_NATIVE = Symbol('private-native');
@@ -438,6 +445,16 @@ function newRecord(path: string, entry: MetaEntry | undefined): Partial<MetaEntr
 }
 
 const occupiedAt = (_path: string, entry: MetaEntry | undefined) => occupied(entry);
+
+function numbering(owner: NewOwner | undefined, record: typeof newRecord): typeof newRecord {
+  const numbered = owner?.numbered;
+  if (!numbered) return record;
+  return (path, entry) => {
+    const row = record(path, entry);
+    numbered(row.ino ?? inodeOf(path));
+    return row;
+  };
+}
 
 const landed = (entry: MetaEntry | undefined): boolean =>
   entry !== undefined &&
@@ -809,6 +826,7 @@ export interface WriteSession {
   write(at: number, bytes: Uint8Array): Promise<void>;
   truncate(size: number): Promise<void>;
   close(): Promise<void>;
+  abort(): Promise<void>;
 }
 
 export function syncAccessHandles(scope: object = globalThis): boolean {
@@ -1783,12 +1801,8 @@ export class OpfsFs implements KernelFs {
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
     if (fields === undefined) return true;
     const adopts = record === occupiedAt;
-    return this.stampRow(
-      path,
-      fields,
-      directory || adopts ? record : this.ownNumber(record),
-      leave
-    );
+    const own = directory || adopts ? record : this.ownNumber(record);
+    return this.stampRow(path, fields, numbering(owner, own), leave);
   }
 
   private ownNumber(record: typeof newRecord): typeof newRecord {
@@ -2101,6 +2115,10 @@ export class OpfsFs implements KernelFs {
         : (stored?.heir ??
           (handing ? ([current.uid, current.gid] as [number, number]) : undefined));
     return { stored, current, next, heir };
+  }
+
+  peered(): boolean {
+    return this.amongPeers();
   }
 
   async keepRights(path: string, change: OwnerChange): Promise<boolean> {
@@ -3463,6 +3481,7 @@ export class OpfsFs implements KernelFs {
         this.wrote(handle);
         this.committed(target);
       },
+      abort: () => writable.abort().finally(() => resume?.()),
     };
   }
 
@@ -3869,6 +3888,7 @@ export class OpfsFs implements KernelFs {
         const stamp = directoryStamp();
         const fields = await this.newFields(path, owner, true);
         if (ino !== undefined && fields) {
+          owner?.numbered?.(ino);
           const parent = parentOf(path);
           await this.stampMade(path, async (leave) => {
             let left = false;
@@ -3889,7 +3909,9 @@ export class OpfsFs implements KernelFs {
           return () => this.notifyDirectories([parent, path]);
         }
         if (fields)
-          await this.stampMade(path, (leave) => this.stampRow(path, fields, newRecord, leave));
+          await this.stampMade(path, (leave) =>
+            this.stampRow(path, fields, numbering(owner, newRecord), leave)
+          );
         return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
     );
@@ -4211,12 +4233,33 @@ export class OpfsFs implements KernelFs {
       to = to.replace(/\/+$/, '') || '/';
     } else if (from === to) return;
     await this.finishedAt(to);
-    for (;;) {
+    for (let met = 0; ; ) {
       try {
         return await this.renameOnce(from, to, directory, call);
       } catch (err) {
-        if (err !== RETRY) throw err;
+        if (err === RETRY) continue;
+        const why = await this.metAnother(err, from, to);
+        if (why !== RETRY || ++met === MEETINGS) throw why === RETRY ? err : why;
       }
+    }
+  }
+
+  private async metAnother(err: unknown, from: string, to: string): Promise<unknown> {
+    const { code, domName, name } = err as { code?: unknown; domName?: unknown; name?: unknown };
+    if (!MET.has(typeof code === 'string' ? domName : name)) return err;
+    for (const path of [from, to]) this.forget(`/${split(path)[0]}`);
+    try {
+      const source = await this.exactly(() => this.locate(from, false));
+      const parent = await this.exactly(() => this.locate(parentOf(to), true));
+      if (parent.handle?.kind !== 'directory') return fsError('ENOTDIR', to);
+      const target = await this.swapEntry(resolvePath(parent.path, baseOf(to)));
+      const folder = source.handle?.kind === 'directory';
+      if (target && (target.kind === 'directory') !== folder)
+        return fsError(folder ? 'ENOTDIR' : 'EISDIR', to);
+      if (folder) return err;
+      return (domName ?? name) === 'InvalidModificationError' ? fsError('EISDIR', to) : RETRY;
+    } catch (why) {
+      return missing(why) ? why : err;
     }
   }
 

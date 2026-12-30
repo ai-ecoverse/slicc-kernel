@@ -16,17 +16,37 @@ interface Waiting {
   readonly expired: () => void;
 }
 
+export const later = (ms: number) =>
+  new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    (timer as { unref?: () => void }).unref?.();
+  });
+
+let restarts = 0;
+
+export function restartLimits(): void {
+  restarts++;
+}
+
+export interface WakingOptions {
+  tidy?: boolean;
+  locks?: LockManagerLike | undefined;
+  shown?: (() => boolean | undefined) | undefined;
+}
+
 export class WakingLimits {
   private readonly waiting = new Set<Waiting>();
   private readonly tidy: boolean;
   private readonly locks: LockManagerLike | undefined;
+  private readonly shown: WakingOptions['shown'];
   private ticking = false;
   private ticked = 0;
   private endTick: (() => void) | undefined;
 
-  constructor(options: { tidy?: boolean; locks?: LockManagerLike | undefined } = {}) {
+  constructor(options: WakingOptions = {}) {
     this.tidy = options.tidy === true;
     this.locks = options.locks;
+    this.shown = options.shown;
   }
 
   limited(ms: number, expired: () => void): WakingLimit {
@@ -66,14 +86,17 @@ export class WakingLimits {
   private async watch(): Promise<void> {
     this.ticking = true;
     while (this.waiting.size > 0) {
+      const before = restarts;
       await this.tick();
       const [oldest] = this.waiting;
-      if (oldest && oldest.since < this.ticked)
-        await Promise.allSettled([(this.locks ?? lockManager())?.query()]);
+      if (oldest && oldest.since < this.ticked && this.shown?.() !== true) {
+        const query = (this.locks ?? lockManager())?.query();
+        await Promise.race([Promise.allSettled([query]), later(ASLEEP_MS)]);
+      }
       const now = performance.now();
       const asleep = now - this.ticked > ASLEEP_MS;
       for (const each of this.waiting) {
-        if (asleep) each.since = each.heard = now;
+        if (asleep || restarts !== before) each.since = each.heard = now;
         if (now - each.heard < each.ms) continue;
         this.waiting.delete(each);
         each.expired();

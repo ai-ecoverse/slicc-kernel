@@ -246,6 +246,7 @@ import {
   granted,
   type Medium,
   type MediumHandle,
+  overlap,
   removableMedium,
 } from './mount/fsa.ts';
 import {
@@ -477,6 +478,10 @@ interface Removable {
   handle?: MediumHandle;
   medium: Medium;
   served: ServedFilesystem;
+  readonly target: string;
+  readonly handles: Set<MediumHandle>;
+  readonly over: PromiseWithResolvers<void>;
+  before?: Promise<void> | undefined;
 }
 
 export interface RunOptions {
@@ -1468,6 +1473,7 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
+  private readonly drives = new Set<Removable>();
   private readonly hostfs: Pick<
     LauncherOptions,
     'hostfs' | 'hostfsTiming' | 'ports' | 'mountPorts'
@@ -4876,8 +4882,9 @@ export class Launcher {
   private ownCalls(
     pid: number,
     withheld: Withheld | undefined
-  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab'> {
+  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab' | 'unsettled'> {
     return {
+      unsettled: this.mounts.unsettled,
       sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report, withheld),
       visudo: (call) => this.visudo(pid, call, withheld?.folders),
       crontab: (call) => this.crontab(pid, call, withheld),
@@ -5446,6 +5453,7 @@ export class Launcher {
 
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
+    dac.settled = (path) => this.mounts.unsettled.settled(path);
     dac.fenced = (pid, path) =>
       ((this.tags.has(pid) || this.withheldFrom.has(pid)) && cronPath(path)) ||
       (this.withheldFrom.get(pid)?.folders !== undefined && laterPath(path));
@@ -5664,34 +5672,92 @@ export class Launcher {
     const { target, source } = spec;
     const ask = (handle?: MediumHandle) =>
       this.onMountPending?.({ target, source, ...(handle ? { handle } : {}) });
-    const { port1, port2 } = this.mountPorts();
+    const changed = () => slot.served.invalidate(true);
     const medium = removableMedium(
       (handle) => {
         if (this.removable.get(target)?.medium !== medium) return;
         this.mounts.replaceMedium(target, false);
-        served.invalidate(true);
+        changed();
         ask(handle);
       },
-      { renames: this.media.renames, changed: () => served.invalidate(true) }
+      { renames: this.media.renames, changed }
     );
-    const served = serveFilesystem(port2, medium.handlers, fsaCapabilities());
-    const id = source.slice('fsa:'.length);
-    const slot: Removable = { id, medium, served };
-    this.removable.set(target, slot);
-    const stored = this.inserted.get(id) ?? (await this.media.get(id));
-    if (stored) slot.handle = stored;
-    if (stored && (await granted(stored))) medium.insert(stored);
-    else ask(stored);
-    return {
-      port: port1,
-      present: () => medium.present(),
-      leftRenames: () => medium.leftRenames(),
-      dispose: () => {
-        if (this.removable.get(target) === slot) this.removable.delete(target);
+    let close = () => {};
+    const serve = () => {
+      const { port1, port2 } = this.mountPorts();
+      close = () => {
         port1.close();
         port2.close();
+      };
+      const served = serveFilesystem(port2, medium.handlers, fsaCapabilities(), {
+        before: () => slot.before,
+      });
+      return { port: port1, served };
+    };
+    const id = source.slice('fsa:'.length);
+    const over = Promise.withResolvers<void>();
+    const { port, served } = serve();
+    const slot: Removable = { id, medium, served, target, handles: new Set(), over };
+    this.removable.set(target, slot);
+    this.drives.add(slot);
+    const stored = this.inserted.get(id) ?? (await this.media.get(id));
+    if (stored) slot.handle = stored;
+    if (stored && (await granted(stored))) this.putIn(slot, stored);
+    else ask(stored);
+    return {
+      port,
+      present: () => medium.present(),
+      leftRenames: () => medium.leftRenames(),
+      again: async () => {
+        await slot.served.ended();
+        const { handle } = slot;
+        const refused = handle && medium.present() && !(await granted(handle));
+        if (this.removable.get(target) !== slot) return undefined;
+        close();
+        const next = serve();
+        slot.served = next.served;
+        const empty = refused && slot.handle === handle;
+        if (empty) medium.eject();
+        return {
+          port: next.port,
+          back(kept) {
+            medium.keepOnly(kept);
+            if (empty) ask(handle);
+          },
+        };
+      },
+      dispose: () => {
+        if (this.removable.get(target) === slot) this.removable.delete(target);
+        void slot.served.ended().then(() => {
+          this.drives.delete(slot);
+          over.resolve();
+        });
+        close();
       },
     };
+  }
+
+  private putIn(slot: Removable, handle: MediumHandle): void {
+    const before = this.earlier(slot, handle).finally(() => {
+      if (slot.before === before) slot.before = undefined;
+    });
+    slot.before = before;
+    slot.handles.add(handle);
+    slot.medium.insert(handle);
+  }
+
+  private async earlier(slot: Removable, handle: MediumHandle): Promise<void> {
+    const ending = [...this.drives].map(async (drive) => {
+      if (drive === slot) return;
+      const mounted =
+        this.removable.get(drive.target) === drive && this.mounts.mounted(drive.target);
+      if (mounted && mounted.state !== 'failed') return;
+      for (const other of drive.handles) {
+        if (!(await overlap(other, handle).catch(() => true))) continue;
+        return mounted ? drive.served.ended() : drive.over.promise;
+      }
+    });
+    await Promise.all(ending);
   }
 
   async revokeIntegrity(path?: string): Promise<void> {
@@ -6050,7 +6116,7 @@ export class Launcher {
       if (previous !== slot.handle) continue;
       this.mounts.replaceMedium(at, !same);
       slot.handle = handle;
-      slot.medium.insert(handle);
+      this.putIn(slot, handle);
       this.inserted.set(slot.id, handle);
       break;
     }
@@ -6508,6 +6574,7 @@ export class Launcher {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
     nodes.saving = (path) => this.saved(path);
     nodes.syncing = (path) => this.synced(path);
+    nodes.refused = (path) => this.mounts.refused(path);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.writing = (node, on) => this.nodeWriting(node, on);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);

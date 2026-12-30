@@ -11,6 +11,8 @@ const GONE: Readonly<Record<string, string>> = {
   TypeMismatchError: 'EISDIR',
 };
 const FOLDER_TRIES = 3;
+const SOURCE_TRIES = 4;
+const CHANGED = Symbol('changed');
 const FOLDER_GONE = new Set(['NotFoundError', 'UnknownError']);
 
 interface Access {
@@ -34,6 +36,7 @@ export interface Place {
 export interface Source {
   size: number;
   part(from: number, to: number): Promise<Uint8Array> | Uint8Array;
+  again?(): Promise<void>;
 }
 
 export interface AsideHost {
@@ -58,15 +61,25 @@ export function fileSource(
   now: () => Promise<File>,
   shown: AsideSteps['shown'] = (op) => op()
 ): Source {
-  const was = { size: file.size, lastModified: file.lastModified };
+  let seen = file;
+  let was = { size: file.size, lastModified: file.lastModified };
   return {
-    size: was.size,
+    get size() {
+      return was.size;
+    },
+    again: () =>
+      shown(async () => {
+        seen = await now();
+        was = { size: seen.size, lastModified: seen.lastModified };
+      }),
     part: (from, to) =>
       shown(async () => {
         const { size, lastModified } = await now();
         if (size !== was.size || lastModified !== was.lastModified)
-          throw new DOMException(`${file.name} has changed`, 'NotReadableError');
-        return new Uint8Array(await file.slice(from, to).arrayBuffer());
+          throw Object.assign(new DOMException(`${file.name} has changed`, 'NotReadableError'), {
+            [CHANGED]: true,
+          });
+        return new Uint8Array(await seen.slice(from, to).arrayBuffer());
       }),
   };
 }
@@ -135,11 +148,19 @@ export class WriteAside {
     return this.host.again ? this.host.again(op) : op();
   }
 
-  whole(place: Place, source: Source, steps: AsideSteps): Promise<void> {
-    return this.again(() => this.stored(place, source, steps));
+  async whole(place: Place, source: Source, steps: AsideSteps): Promise<void> {
+    for (let tries = 1; ; tries++) {
+      try {
+        return await this.again(() => this.wholeOnce(place, source, steps));
+      } catch (err) {
+        const changed = (err as { [CHANGED]?: true } | null)?.[CHANGED] === true;
+        if (!changed || !source.again || tries >= SOURCE_TRIES) throw err;
+        await source.again();
+      }
+    }
   }
 
-  private async stored(place: Place, source: Source, steps: AsideSteps): Promise<void> {
+  private async wholeOnce(place: Place, source: Source, steps: AsideSteps): Promise<void> {
     const file = (await placed(place)) as SyncFile;
     const { size } = await file.getFile();
     if (source.size === 0 || (size === 0 && source.size <= IN_PLACE_BYTES)) {
