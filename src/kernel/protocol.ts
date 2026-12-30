@@ -155,6 +155,7 @@ export interface WasmProcessInitMsg {
 
 export interface JsLane {
   sab: SharedArrayBuffer;
+  port?: MessagePort;
 }
 
 export interface LaneMessage {

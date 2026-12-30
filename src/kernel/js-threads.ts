@@ -239,7 +239,8 @@ export class JsThreads {
       thread: { tid, port, data: msg.data, owned },
     };
     try {
-      worker.postMessage(init, [port, ...(msg.transfer ?? [])]);
+      const given = [lane.lane.port, port, ...(msg.transfer ?? [])];
+      worker.postMessage(init, given.filter(Boolean) as Transferable[]);
     } catch {
       end(JS_THREAD_CRASHED);
       return;

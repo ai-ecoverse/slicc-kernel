@@ -203,10 +203,13 @@ export function laneOf(
   open: (sab: SharedArrayBuffer, port: SabPostLike) => SyncSabTransport = createSyncSabTransport
 ): SyncCall {
   if (!lane) return noLane;
-  const transport = open(lane.sab, {
-    postMessage: (message, transfer) =>
-      post.postMessage({ lane: message } satisfies LaneMessage, transfer),
-  });
+  const transport = open(
+    lane.sab,
+    lane.port ?? {
+      postMessage: (message, transfer) =>
+        post.postMessage({ lane: message } satisfies LaneMessage, transfer),
+    }
+  );
   return (req, sink) => {
     if (!READ_ONLY.has(req.op))
       return transport.call(req, Number.POSITIVE_INFINITY, req.op, undefined, sink);

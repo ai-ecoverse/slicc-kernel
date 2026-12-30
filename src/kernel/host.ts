@@ -579,8 +579,9 @@ function publishStops(process: WasmProcess, header: Int32Array): void {
   });
 }
 
-function transferOf(opts: SpawnWasmOptions): Transferable[] {
-  return opts.fork ? [opts.fork.memory.buffer as ArrayBuffer] : [];
+function transferOf(opts: SpawnWasmOptions, lane?: JsLane): Transferable[] {
+  const transfer: Transferable[] = opts.fork ? [opts.fork.memory.buffer as ArrayBuffer] : [];
+  return lane?.port ? [...transfer, lane.port] : transfer;
 }
 
 function openLane(
@@ -589,6 +590,18 @@ function openLane(
   dispatch: (req: SyncSabDispatchRequest) => Promise<SyncFsResult>
 ): { lane: JsLane; dispose(): void } {
   const sab = new SharedArrayBuffer(SAB_HEADER_BYTES + SAB_DEFAULT_WINDOW_BYTES);
+  if ((globalThis as { sliccLanePort?: boolean }).sliccLanePort) {
+    const { port1, port2 } = new MessageChannel();
+    const own = attachSyncSabResponder(port1, sab, token, { dispatch });
+    port1.start();
+    return {
+      lane: { sab, port: port2 },
+      dispose() {
+        own.dispose();
+        port1.close();
+      },
+    };
+  }
   let unwrap: ((event: MessageEvent) => void) | undefined;
   const port: SabPortLike = {
     addEventListener(type, handler) {
@@ -1084,7 +1097,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     });
     tw.postMessage(threadInit(opts, program, tsab, process.cred, thread, sab));
   };
-  worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts));
+  worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts, lane?.lane));
   const terminate = (code: number, sig: number): void => {
     if (opts.program.abi !== 'wasi' || done) finish(code, sig);
     else dying.start(code, sig, header, process, () => finish(code, sig));
