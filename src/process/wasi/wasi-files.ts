@@ -4,6 +4,7 @@ import { overName } from '../../fs/limits.ts';
 export { SHARED_TTL_MS };
 
 import { RangedFile, type RangedWatch, watchedChange } from '../../fs/ranged.ts';
+import { ReadRun } from '../../fs/replaced.ts';
 import { Slack } from '../../fs/room.ts';
 import type { DeviceAccess, KernelFdKind } from '../../kernel/fd-table.ts';
 import { WASM_MAX_THREADS } from '../../kernel/protocol.ts';
@@ -61,7 +62,8 @@ export class FileBuffer {
     maxFile?: number,
     size?: number,
     version?: string,
-    watch?: RangedWatch
+    watch?: RangedWatch,
+    stamp?: string
   ) {
     this.fs = fs;
     this.where = path;
@@ -78,7 +80,7 @@ export class FileBuffer {
         truncate: (_: string, size: number, grow?: boolean) =>
           this.retried(() => truncate.call(fs, this.where, size, grow)),
       };
-      this.ranged = new RangedFile(io, path, size, version, watch);
+      this.ranged = new RangedFile(io, path, size, version, watch, stamp);
     } else if (empty) {
       this.data = new Uint8Array(0);
       this.dirty = true;
@@ -119,6 +121,14 @@ export class FileBuffer {
 
   get pin(): string | undefined {
     return this.ranged?.pinnedVersion;
+  }
+
+  get replaced(): number {
+    return this.ranged?.replaced ?? 0;
+  }
+
+  get opened(): string | undefined {
+    return this.ranged?.opened;
   }
 
   keep(): void {
@@ -358,6 +368,7 @@ export class LocalFile {
   offset = 0;
   refs = 1;
   ino: number | undefined;
+  readonly run = new ReadRun();
 
   readonly buffer: FileBuffer;
   readonly readable: boolean;
@@ -379,11 +390,13 @@ export class LocalFile {
   }
 
   pread(max: number, at: number): Uint8Array {
-    return this.buffer.pread(max, at);
+    const out = this.buffer.pread(max, at);
+    if (max > 0) this.run.read(at, this.buffer.replaced, this.path);
+    return out;
   }
 
   read(max: number): Uint8Array {
-    const out = this.buffer.pread(max, this.offset);
+    const out = this.pread(max, this.offset);
     this.offset += out.length;
     return out;
   }

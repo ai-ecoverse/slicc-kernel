@@ -90,6 +90,7 @@ import {
   RenameManifest,
   storedStamps,
 } from './rename-manifest.ts';
+import { isContentOf, isGlanceOf, isUnsure, stampOf } from './replaced.ts';
 import type { Room } from './room.ts';
 import { anySpelling } from './spelling.ts';
 import {
@@ -1337,9 +1338,9 @@ export class OpfsFs implements KernelFs {
     return this.remote?.announce(paths) ?? Promise.resolve();
   }
 
-  private committed(target: string): void {
+  private committed(target: string, replaced = false): void {
     this.fileTimes.delete(target);
-    if (this.remote?.watched() || this.remote?.crowded()) this.remote.wrote(target);
+    if (this.remote?.watched() || this.remote?.crowded()) this.remote.wrote(target, replaced);
   }
 
   private counted: readonly string[] = [];
@@ -2665,8 +2666,12 @@ export class OpfsFs implements KernelFs {
       ino: meta?.ino ?? inodeOf(path),
       ...(meta?.ino === undefined && { pathIno: true as const }),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
-      ...(this.ranged && !directory ? { ranged: true } : {}),
+      ...(this.ranged && file ? { ranged: true, stamp: this.stampAt(path, file) } : {}),
     };
+  }
+
+  private stampAt(path: string, file: File): string {
+    return stampOf(this.remote?.replacements.countOf(path) ?? 0, file);
   }
 
   private readonly carriedInodes = new Set<number>();
@@ -2980,23 +2985,41 @@ export class OpfsFs implements KernelFs {
     });
   }
 
+  private async asOpened(
+    stamp: string | undefined,
+    file: File,
+    handle: FileSystemFileHandle,
+    at: string,
+    path: string
+  ): Promise<void> {
+    if (stamp === undefined) return;
+    if (isContentOf(stamp, file)) {
+      if (!isUnsure(stamp) || !this.remote) return;
+      await this.remote.replacementOf(at);
+      if (!this.remote.replacements.risen(at, stamp)) return;
+    }
+    this.glances.delete(handle);
+    throw fsError('ESTALE', path);
+  }
+
   async pread(
     path: string,
     offset: number,
     length: number,
-    _version?: string,
+    stamp?: string,
     options?: BoundOptions
   ): Promise<Uint8Array> {
     const bound = await this.boundAt(options, path);
     const end = offset + length;
     if (bound)
-      return this.staled(
-        path,
-        async () => (await this.bytesOf(bound.at, bound.handle, offset, end)).bytes
-      );
+      return this.staled(path, async () => {
+        const { file, bytes } = await this.bytesOf(bound.at, bound.handle, offset, end);
+        await this.asOpened(stamp, file, bound.handle, bound.at, path);
+        return bytes;
+      });
     const look = async (handle: FileSystemFileHandle, at: string) => {
       const seen = this.glanced(handle);
-      if (seen && length > 0 && end <= seen.size) {
+      if (seen && length > 0 && end <= seen.size && isGlanceOf(stamp, seen)) {
         const bytes = await this.lengthening(at, 'shared', () =>
           this.io(seen.slice(offset, end).arrayBuffer())
         ).then(
@@ -3008,6 +3031,7 @@ export class OpfsFs implements KernelFs {
       }
       const { file, bytes } = await this.bytesOf(at, handle, offset, end);
       await this.refuseNode(path, file.size === 0);
+      await this.asOpened(stamp, file, handle, at, path);
       return bytes;
     };
     return this.readAs(options?.[reach], path, () => this.reading(path, look));
@@ -3502,6 +3526,7 @@ export class OpfsFs implements KernelFs {
     opened?: () => Promise<void>
   ): Promise<void> {
     let writable: FileSystemWritableFileStream | undefined;
+    let replacing = false;
     this.wrote(file);
     try {
       const size = () =>
@@ -3510,15 +3535,18 @@ export class OpfsFs implements KernelFs {
         writable = await this.io(file.createWritable());
         await opened?.();
         await writable.write(content as FileSystemWriteChunkType);
+        this.remote?.replacing(target);
+        replacing = true;
         await writable.close();
       });
     } catch (err) {
       await writable?.abort().catch(() => undefined);
+      if (replacing) this.remote?.unreplaced(target);
       throw translate(err, path, 'commit', false);
     } finally {
       this.wrote(file);
     }
-    this.committed(target);
+    this.committed(target, true);
     this.room?.stored(content.length);
   }
 

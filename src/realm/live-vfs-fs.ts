@@ -10,6 +10,7 @@ import {
   type RangedWatch,
   watchedChange,
 } from '../fs/ranged.ts';
+import { ReadRun } from '../fs/replaced.ts';
 import { Slack } from '../fs/room.ts';
 import { inodeOf } from '../fs/types.ts';
 import { joinName, parentOf } from '../fs/walk.ts';
@@ -97,6 +98,7 @@ interface LiveNodeState {
 
   ranges?: boolean;
   ranged?: RangedFile;
+  before?: RangedFile;
   seen?: number | undefined;
   handle?: number;
   handles?: Map<number, number>;
@@ -332,13 +334,16 @@ function rangedFileOf(
   bridge: SyncFsPosixBridge,
   stat: () => SyncFsBridgeStat,
   path: () => string,
-  io: RangedIo
+  node: LiveFsNode
 ): RangedFile {
   const seen = bridge.changes?.now();
   const st = stat();
   const watch =
     bridge.changes && linkedWatch({ view: bridge.changes, ino: st.ino, seen, stat }, st);
-  return new RangedFile(io, path(), st.size, st.version, watch);
+  const io = heldRangedIo(node, path);
+  const file = new RangedFile(io, path(), st.size, st.version, watch, st.stamp);
+  const { before } = node.live;
+  return before ? file.follows(before) : file;
 }
 const O_APPEND = 0o2000;
 
@@ -944,7 +949,7 @@ function createHelpers(Fs: LiveFsApi, ops: LiveOpsTables) {
       bridge,
       () => call(() => openStat(node, () => bridge.stat(path()))),
       path,
-      heldRangedIo(node, path)
+      node
     );
     return s.ranged;
   }
@@ -1436,12 +1441,7 @@ function attachCurrent(
     if (stat.ranged && pinned.pread && pinned.pwrite && pinned.truncate) {
       fresh.live.ranges = true;
       const path = () => liveNodePath(fresh);
-      fresh.live.ranged = rangedFileOf(
-        bridge,
-        () => bridge.keptStat!(handle, true),
-        path,
-        heldRangedIo(fresh, path)
-      );
+      fresh.live.ranged = rangedFileOf(bridge, () => bridge.keptStat!(handle, true), path, fresh);
     }
     stream.node = fresh;
   } catch (err) {
@@ -1618,6 +1618,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       } finally {
         s.data = undefined;
         s.ranged = undefined;
+        s.before = undefined;
         s.ranges = false;
         s.len = 0;
         s.loaded = false;
@@ -1635,7 +1636,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
       const ranged = rangedOf(node);
       if (ranged) {
         const out = new Uint8Array(buffer.buffer, buffer.byteOffset + offset, Math.max(0, length));
-        return h.call(() => ranged.readInto(position, out));
+        return h.call(() => readRanged(stream, ranged, position, out));
       }
       ensureLoaded(node);
       const s = node.live;
@@ -1912,6 +1913,23 @@ export function flushLiveVfs(Fs: LiveFsApi, plugin: LiveVfsPlugin): void {
   }
 }
 
+function runOf(stream: LiveFsStream): ReadRun {
+  const shared = ((stream as { shared?: object }).shared ?? stream) as { sliccRun?: ReadRun };
+  shared.sliccRun ??= new ReadRun();
+  return shared.sliccRun;
+}
+
+function readRanged(
+  stream: LiveFsStream,
+  ranged: RangedFile,
+  position: number,
+  out: Uint8Array
+): number {
+  const n = ranged.readInto(position, out);
+  if (out.length > 0) runOf(stream).read(position, ranged.replaced, ranged.path);
+  return n;
+}
+
 function refresh(s: LiveNodeState): void {
   if (s.dirty || s.orphan) return;
   if (s.ranged?.pinnedVersion !== undefined) {
@@ -1919,6 +1937,7 @@ function refresh(s: LiveNodeState): void {
     return;
   }
   s.data = undefined;
+  s.before = s.ranged ?? s.before;
   s.ranged = undefined;
   s.len = 0;
   s.loaded = false;
