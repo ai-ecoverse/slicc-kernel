@@ -388,8 +388,30 @@ export class VfsNode {
   }
 
   async keep(): Promise<void> {
-    const ranged = await this.prepare(false);
-    if (ranged) await this.followed(() => ranged.pin(), false);
+    await this.onRanged((ranged) => this.followed(() => ranged.pin(), false), false);
+  }
+
+  private async onRanged(
+    op: (ranged: AsyncRangedFile) => Promise<void>,
+    onFd?: boolean
+  ): Promise<boolean> {
+    for (let looks = 1; ; looks++) {
+      const ranged = await this.prepare(onFd);
+      if (!ranged) return false;
+      if (looks > LOOKS) ranged.stamp = undefined;
+      try {
+        await op(ranged);
+        return true;
+      } catch (err) {
+        if (!isStale(err) || ranged.stamp === undefined || this.revoked) throw err;
+        this.lookAgain(ranged);
+      }
+    }
+  }
+
+  private lookAgain(ranged: AsyncRangedFile): void {
+    if (this.dirty || this.orphaned) ranged.stamp = undefined;
+    else if (this.ranged === ranged) this.ranged = undefined;
   }
 
   readonly moving = new Set<Promise<void>>();
@@ -651,10 +673,9 @@ export class VfsNode {
       this.landed(at, bytes);
       return bytes.length;
     }
-    const ranged = await this.prepare();
-    if (ranged || this.detached) {
-      if (ranged) await this.followed(() => ranged.write(at, bytes));
-      else this.detached!.write(at, bytes);
+    const put = await this.onRanged((ranged) => this.followed(() => ranged.write(at, bytes)));
+    if (put || this.detached) {
+      if (!put) this.detached!.write(at, bytes);
       this.markDirty();
       return bytes.length;
     }
