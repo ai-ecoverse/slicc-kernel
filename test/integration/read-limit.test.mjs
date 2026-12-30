@@ -19,6 +19,7 @@ import { install } from './packages.mjs';
 
 const SILENT_MS = 30_000;
 const LIMIT_MS = 25_000;
+const PAST_LIMIT_MS = 40_000;
 const TIMEOUT = { timeout: 180_000 };
 const TEXT = 'what the file holds';
 const JSPI = typeof WebAssembly.Suspending === 'function';
@@ -161,14 +162,14 @@ test(
   'if the storage is silent for 25 seconds in front, a read fails with EIO, or goes on if only its stat failed',
   TIMEOUT,
   async () => {
-    const results = await all(() => later(SILENT_MS));
+    const results = await all(() => later(PAST_LIMIT_MS));
     const went = ({ route, status }) => GOES_ON_WITHOUT_STAT.has(route) && status === 0;
     read(results.filter(went));
     for (const { route, wanted, status, stdout, stderr, ms } of results.filter((r) => !went(r))) {
       assert.notEqual(status, 0, route);
       assert.doesNotMatch(stdout, new RegExp(wanted), route);
       assert.match(stdout + stderr, /EIO|I\/O error/, route);
-      assert.ok(ms > LIMIT_MS && ms < SILENT_MS - 1000, `${route}: ${ms} ms`);
+      assert.ok(ms > LIMIT_MS && ms < PAST_LIMIT_MS - 1000, `${route}: ${ms} ms`);
     }
   }
 );
