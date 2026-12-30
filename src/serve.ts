@@ -997,7 +997,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         fs,
         ...(name ? { packageLocks: name } : {}),
         ...workers(deps),
-        ...(lasting ? { ports: localPorts } : {}),
+        ...(lasting ? { mountPorts: localPorts } : {}),
         ...(req.modules ? { modules: req.modules } : {}),
         ...(req.commands ? { commands: req.commands } : {}),
         ...(req.env ? { env: req.env } : {}),
