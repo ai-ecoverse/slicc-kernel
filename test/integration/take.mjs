@@ -10,7 +10,7 @@ import { launch as start } from '@ai-ecoverse/slicc-shared-web/harness';
 const OLD = 'https://registry.npmjs.org/@ai-ecoverse/slicc-kernel/-/slicc-kernel-1.228.0.tgz';
 const COUNT = 48;
 const AT_ONCE = 3;
-const MINUTES = 23;
+const MINUTES = 20;
 const ignore = () => undefined;
 const ENDS = {
   closed: (tab) => tab.close(),
@@ -65,6 +65,11 @@ export function measured(how) {
         await sleep(Math.random() * 120);
         void Promise.resolve(ENDS[how](ends)).catch(ignore);
         return await takes.evaluate((one) => window.took(one), id);
+      } catch (err) {
+        const at = await Promise.all(
+          [ends, takes].map((tab) => tab.evaluate(() => window.phase).catch(() => 'gone'))
+        );
+        throw new Error(`${build} ${at}: ${err.message}`);
       } finally {
         void ends.close().catch(ignore);
         void takes.close().catch(ignore);

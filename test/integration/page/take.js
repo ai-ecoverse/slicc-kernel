@@ -45,7 +45,7 @@ async function boot(build, id, watched) {
     root,
     metadata: id,
     users: 'enforce',
-    ...(watched && { worker: `/take-worker.js?build=${build}&id=${id}` }),
+    ...(watched && { worker: `/take-${build}-worker.js?id=${id}` }),
   });
 }
 
@@ -56,6 +56,7 @@ const run = async (kernel, how, count, user) => {
 };
 
 window.begin = async (build, id, count) => {
+  window.phase = 'lock';
   await new Promise((resolve) => {
     void navigator.locks.request(`agent-${id}`, () => {
       resolve();
@@ -73,12 +74,17 @@ window.begin = async (build, id, count) => {
     await put(root, `node_modules/${name}/main.mjs`, main);
   }
   await put(root, 'srv/w/.keep', '');
+  window.phase = 'boot';
   const kernel = await boot(build, id);
+  window.phase = 'users';
   for (const name of ['cone', 'guest']) await kernel.users.add({ name });
   kernels.set(id, kernel);
+  window.phase = 'opens';
   const opened = await kernel.run(['opens'], { cwd: '/' });
   if (opened.status !== 0) throw new Error(opened.stderr);
+  window.phase = 'secrets';
   await run(kernel, 'secrets', count, 'cone');
+  window.phase = 'names';
   await run(kernel, 'names', count, 'guest');
 };
 
@@ -96,7 +102,9 @@ window.wait = async (build, id, count) => {
   });
   const take = async () => {
     const from = now();
+    window.phase = 'takes';
     const kernel = await boot(build, id, true);
+    window.phase = 'looks';
     const ready = now() - from;
     const wrong = async () =>
       JSON.parse(await run(kernel, 'look', count)).filter(

@@ -1,5 +1,4 @@
-const asked = new URL(import.meta.url).searchParams;
-const said = new BroadcastChannel(`take-${asked.get('id')}`);
+const said = new BroadcastChannel(`take-${new URL(self.location.href).searchParams.get('id')}`);
 const { getFileHandle } = FileSystemDirectoryHandle.prototype;
 let first = true;
 FileSystemDirectoryHandle.prototype.getFileHandle = function (name, ...args) {
@@ -9,4 +8,3 @@ FileSystemDirectoryHandle.prototype.getFileHandle = function (name, ...args) {
   }
   return getFileHandle.call(this, name, ...args);
 };
-await import(`/${asked.get('build')}/kernel-worker.js`);
