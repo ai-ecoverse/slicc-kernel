@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { availableParallelism } from 'node:os';
 import { test } from 'node:test';
 import { attachKernel, createNodeKernel } from '../../dist/node.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
@@ -103,6 +105,14 @@ for (const { name, options } of HOSTS.filter(({ js }) => js).slice(0, 1)) {
     'a link that leads elsewhere at any step between the approval and the start runs nothing else',
     async (t) => {
       const { box, point, sudo, client } = await boot(t);
+      const burn = 'const e = Date.now() + 3e6; while (Date.now() < e);';
+      const burners = Array.from(
+        { length: Math.round(Number(process.env.HUNT_LOAD ?? 1.5) * availableParallelism()) },
+        () => spawn(process.execPath, ['-e', burn], { stdio: 'ignore' })
+      );
+      t.after(() => {
+        for (const burner of burners) burner.kill('SIGKILL');
+      });
       const wrong = [];
       const swallowed = [];
       const failed = [];
