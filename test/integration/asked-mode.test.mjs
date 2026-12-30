@@ -5,7 +5,6 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { attachKernel, createNodeKernel, serveHostfsPort } from '../../dist/node.js';
 import { setTestRootChannel } from '../../dist/testing.js';
 import { MemoryMeta } from '../../src/fs/meta.ts';
-import { Unsettled } from '../../src/fs/unsettled.ts';
 import { linkHost } from './hostfs-link-host.mjs';
 import { namedRoot, namedStore } from './named-root.mjs';
 import { installPrograms, stepped } from './opened-file.mjs';
@@ -71,8 +70,7 @@ const DEFAULT = {
   'open() in Python': python("f = open('new', 'w'); f.write('all'); f.close()"),
   'open() in Perl': ['perl', '-e', "open(F, '>', 'new'); print F 'all'; close F"],
 };
-const ENTER =
-  'cd dir || exit 0; for i in $(seq 40); do cat new 2> /dev/null && break; sleep .02; done';
+const ENTER = 'cd dir 2> /dev/null && echo entered; ls dir 2> /dev/null && echo listed';
 
 async function started(t, { options = {}, peer = false } = {}) {
   const disk = namedStore();
@@ -81,7 +79,11 @@ async function started(t, { options = {}, peer = false } = {}) {
   const step = (label) => state.step(label);
   const users = { users: 'enforce', ranged: true, onDenial: () => {} };
   if (peer) setTestRootChannel(`slicc-kernel-dirs:asked-${crypto.randomUUID()}`);
-  const root = () => ({ root: namedRoot(disk, step), meta: stepped(meta, step), ...users });
+  const plain = async () => {};
+  const root = (by = step) => ({
+    ...{ root: namedRoot(disk, by), meta: stepped(meta, by) },
+    ...users,
+  });
   const kernel = await createNodeKernel({ ...root(), ...options });
   t.after(() => kernel.terminate());
   await installPrograms(kernel, ['wasix-python', 'wasix-perl']);
@@ -98,11 +100,18 @@ async function started(t, { options = {}, peer = false } = {}) {
   setTestRootChannel(undefined);
   const cone = await attachKernel(await kernel.connect({ user: 'cone' }));
   const guest = await attachKernel(await other.connect({ user: 'guest', folders: LISTED }));
-  return { kernel, state, cone, guest };
+  const again = () => createNodeKernel(root(plain));
+  return { kernel, other, meta, state, cone, guest, again };
 }
 
 let runs = 0;
-async function between({ state, cone }, argv, act, at, { where = TOP, idleMs = IDLE_MS } = {}) {
+async function between(
+  { state, cone, meta },
+  argv,
+  act,
+  at,
+  { where = TOP, idleMs = IDLE_MS } = {}
+) {
   const dir = `${where}/r${runs++}`;
   await cone.run(['mkdir', '-m', '777', dir], { cwd: '/' });
   let steps = 0;
@@ -122,6 +131,7 @@ async function between({ state, cone }, argv, act, at, { where = TOP, idleMs = I
   const making = cone.run(argv, { cwd: dir });
   const stopped = await Promise.race([reached.promise, making.then(() => false)]);
   if (!stopped) return { over: true, made: await making };
+  const [record] = await meta.get([`${dir}/new`]);
   const acting = act(dir);
   let done = false;
   void acting.finally(() => {
@@ -136,7 +146,7 @@ async function between({ state, cone }, argv, act, at, { where = TOP, idleMs = I
   const [made, said] = await Promise.all([making, acting]);
   state.step = async () => {};
   assert.deepEqual([made.status, made.stderr], [0, '']);
-  return { dir, said, steps };
+  return { dir, said, steps, record };
 }
 
 async function everyStep(state, argv, act, check, how) {
@@ -162,6 +172,7 @@ else:
         if text: break
         time.sleep(.01)
     print('kept', text)`);
+const REFUSED = /mine|kept|entered|listed/;
 const reads = (guest) => ({
   'reads it': async (dir) => (await guest.run(['cat', 'new'], { cwd: dir })).stdout,
   'opens it and reads later': async (dir) => (await guest.run(['keep'], { cwd: dir })).stdout,
@@ -178,7 +189,7 @@ for (const [what, argv] of Object.entries(PRIVATE))
       const acts = Object.entries(reads(state.guest));
       for (const [how, act] of acts.filter(([name]) => name.includes('folder') === folder))
         await everyStep(state, argv, act, ({ said }, at) => {
-          assert.doesNotMatch(said, /mine/, `${how} at step ${at}`);
+          assert.doesNotMatch(said, REFUSED, `${how} at step ${at}`);
         });
     }
   );
@@ -237,8 +248,8 @@ test(
     const { guest, cone } = state;
     const act = reads(guest)['opens it and reads later'];
     const name = 'os.open() with mode 600';
-    await everyStep(state, PRIVATE[name], act, ({ said }, at) => {
-      assert.doesNotMatch(said, /mine/, `at step ${at}`);
+    await everyStep(state, PRIVATE[name], act, ({ said, record }, at) => {
+      assert.doesNotMatch(said, record ? REFUSED : /mine/, `at step ${at}`);
     });
     await everyStep(state, DEFAULT['open() in Python'], act, async ({ dir }) => {
       const { stdout } = await cone.run(['stat', '-c', '%a', 'new'], { cwd: dir });
@@ -259,7 +270,7 @@ test('on the async (JSPI) host, a file that Python makes with mode 600 is closed
     PRIVATE['os.open() with mode 600'],
     act,
     ({ said }, at) => {
-      assert.doesNotMatch(said, /mine/, `at step ${at}`);
+      assert.doesNotMatch(said, REFUSED, `at step ${at}`);
     },
     { idleMs: 1200 }
   );
@@ -288,28 +299,85 @@ test(
     await kernel.run(['mkdir', '-p', '/mnt/p'], { cwd: '/' });
     const options = { uid: '1000', gid: '1000' };
     await kernel.mount({ type: 'hostfs', source: 'p', target: '/mnt/p', options });
-    const check = ({ said }, at) => assert.doesNotMatch(said, /mine/, `at step ${at}`);
+    const check = ({ said }, at) => assert.doesNotMatch(said, REFUSED, `at step ${at}`);
     const argv = PRIVATE['os.open() with mode 600'];
     for (const how of ['reads it', 'opens it and reads later'])
       await everyStep(state, argv, reads(guest)[how], check, { where: '/mnt/p' });
   }
 );
 
-test('what a program that ends has made is opened, and a file that is renamed before stays closed until then', async () => {
-  const unsettled = new Unsettled();
-  const opened = [];
-  const open = async (path) => void opened.push(path);
-  unsettled.add('/a/new', { id: '1', by: 'one' }, { opens: 0o644, open });
-  unsettled.add('/b', { id: '2', by: 'two' }, {});
-  unsettled.moved('/a', '/c');
-  assert.deepEqual([unsettled.has('/a/new'), unsettled.has('/c/new')], [false, true]);
-  const waits = unsettled.settled('/c/new');
-  await unsettled.ended('one');
-  await waits;
-  assert.deepEqual(
-    [opened, unsettled.has('/c/new'), unsettled.has('/b')],
-    [['/c/new'], false, true]
+for (const [who, peer] of [
+  ['the only kernel', false],
+  ['a kernel beside another one', true],
+])
+  test(
+    `a file with the default mode is open to others when its program is killed while it makes the file, or right after: ${who}`,
+    TIMEOUT,
+    async (t) => {
+      const { state, cone, guest } = await started(t, { peer });
+      const script = `python3 -c "open('new', 'w').close(); import time; time.sleep(9)" & echo $! > ../pid; wait`;
+      const kill = ['bash', '-c', `kill -9 $(cat ${TOP}/pid)`];
+      let killed = 0;
+      for (let at = 1; at < 20; at++) {
+        const dir = `${TOP}/k${at}`;
+        await cone.run(['mkdir', '-m', '777', dir], { cwd: '/' });
+        const reached = Promise.withResolvers();
+        const go = Promise.withResolvers();
+        let steps = 0;
+        state.step = async (label) => {
+          if (!`${label} `.includes(`${dir}/new `) || ++steps !== at) return;
+          reached.resolve(true);
+          await go.promise;
+        };
+        const running = cone.run(['bash', '-c', script], { cwd: dir });
+        const stopped = await Promise.race([reached.promise, sleep(3000)]);
+        const { status, stderr } = await cone.run(kill, { cwd: '/' });
+        assert.deepEqual([status, stderr], [0, '']);
+        go.resolve();
+        await running;
+        state.step = async () => {};
+        const { stdout } = await cone.run(['ls', dir], { cwd: '/' });
+        if (stdout !== '') {
+          const read = await guest.run(['cat', `${dir}/new`], { cwd: '/' });
+          assert.deepEqual([read.status, read.stderr], [0, ''], `killed at step ${at}`);
+          killed++;
+        }
+        if (!stopped) break;
+      }
+      assert.ok(killed > 2, `${killed} files`);
+    }
   );
-  await unsettled.settle('2', true);
-  assert.equal(unsettled.has('/b'), false);
-});
+
+for (const [who, peer, closed] of [
+  ['the only kernel', false, '644 0\n'],
+  ['a kernel beside another one', true, '600 0\n'],
+])
+  for (const [what, argv, left] of [
+    ['the default mode', DEFAULT['open() in Python'], closed],
+    ['mode 600', PRIVATE['os.open() with mode 600'], closed],
+  ])
+    test(
+      `a file that a program makes with ${what} is empty after a crash before its next call, and has the mode that was stored: ${who}`,
+      TIMEOUT,
+      async (t) => {
+        const { kernel, other, meta, state, cone, again } = await started(t, { peer });
+        const dir = `${TOP}/crash`;
+        await cone.run(['mkdir', '-m', '777', dir], { cwd: '/' });
+        const reached = Promise.withResolvers();
+        state.step = async (label) => {
+          if (!`${label} `.includes(`${dir}/new `)) return;
+          const [record] = await meta.get([`${dir}/new`]);
+          if (!record) return;
+          reached.resolve();
+          await new Promise(() => {});
+        };
+        cone.run(argv, { cwd: dir }).catch(() => {});
+        await reached.promise;
+        other.terminate();
+        kernel.terminate();
+        const next = await again();
+        t.after(() => next.terminate());
+        const { stdout } = await next.run(['stat', '-c', '%a %s', `${dir}/new`], { cwd: '/' });
+        assert.equal(stdout, left);
+      }
+    );

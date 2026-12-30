@@ -310,7 +310,7 @@ interface WorkerSays {
   message?: unknown;
   thread?: WasmThread;
   id?: unknown;
-  asked?: unknown;
+  how?: unknown;
 }
 
 class Dying {
@@ -772,7 +772,9 @@ type Hears = (data: WorkerSays | undefined, from?: WasmWorkerLike) => void;
 function settling({ unsettled }: SpawnWasmOptions, handle: Hears): Hears {
   return (data, from) => {
     if (data?.type !== WASM_SETTLE) return handle(data, from);
-    void unsettled?.settle(String(data.id), data.asked === true).catch(() => undefined);
+    const id = String(data.id);
+    if (data.how === 'asks') unsettled?.asks(id);
+    else void unsettled?.settle(id, data.how === 'asked').catch(() => undefined);
   };
 }
 

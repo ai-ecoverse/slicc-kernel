@@ -502,7 +502,7 @@ const importsFrom = (module: WebAssembly.Module, name: string): boolean =>
 
 function settlingOf(module: WebAssembly.Module, port: SabPostLike): WasiHost['settle'] {
   if (!isWasix(module) && !importsFrom(module, 'slicc_fs')) return undefined;
-  return (id, asked) => port.postMessage({ type: WASM_SETTLE, id, asked });
+  return (id, how) => port.postMessage({ type: WASM_SETTLE, id, how });
 }
 
 function isWasix(module: WebAssembly.Module): boolean {

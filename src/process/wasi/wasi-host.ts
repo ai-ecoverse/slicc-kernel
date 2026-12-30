@@ -343,7 +343,7 @@ export class WasiHost {
   private readonly umasks: UmaskCache;
   private making: { at: number; of: number | string } | undefined;
   private readonly turn = new Turn();
-  settle: ((id: string, asked: boolean) => void) | undefined;
+  settle: ((id: string, how: Settled) => void) | undefined;
   private readonly started = performance.now();
   private cache: Record<string, WasiFunction> | undefined;
 
@@ -1054,7 +1054,7 @@ export class WasiHost {
     const { settle } = this;
     if (!settle || !this.o.fs.owners) return make(undefined);
     const id = `${Math.random()}:${this.turn.imported}`;
-    this.turn.makes((asked) => settle(id, asked));
+    this.turn.makes((how) => settle(id, how));
     return make(id);
   }
 
@@ -2662,11 +2662,14 @@ function direntRecord(next: number, ino: bigint, name: string, filetype: number)
 
 const ASKS = new Set(['fd_chmod', 'path_chmod']);
 
+export type Settled = 'asks' | 'asked' | 'default';
+type Settles = (how: Settled) => void;
+
 class Turn {
   imported = 0;
-  private due: { asked: boolean; settle(asked: boolean): void } | undefined;
+  private due: { asked: boolean; settle: Settles } | undefined;
 
-  makes(settle: (asked: boolean) => void): void {
+  makes(settle: Settles): void {
     this.due = { asked: false, settle };
   }
 
@@ -2675,13 +2678,15 @@ class Turn {
   }
 
   asks(): void {
-    if (this.due) this.due.asked = true;
+    if (!this.due) return;
+    this.due.asked = true;
+    this.due.settle('asks');
   }
 
   private settled(asked: boolean): void {
     const { due } = this;
     this.due = undefined;
-    due?.settle(asked && due.asked);
+    due?.settle(asked && due.asked ? 'asked' : 'default');
   }
 
   take(name: string, call: () => number): number {

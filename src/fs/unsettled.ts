@@ -3,6 +3,7 @@ import { normalizePath } from './types.ts';
 export interface Unasked {
   id: string;
   by: string;
+  ended?: () => boolean;
 }
 
 interface Opens {
@@ -12,6 +13,7 @@ interface Opens {
 
 interface Entry extends Unasked, Opens {
   path: string;
+  made?: true;
   settled: PromiseWithResolvers<void>;
 }
 
@@ -46,6 +48,16 @@ export class Unsettled {
     }
   }
 
+  async made({ id, ended }: Unasked): Promise<void> {
+    const entry = this.entries.get(id);
+    if (entry) entry.made = true;
+    if (ended?.()) await this.settle(id, false);
+  }
+
+  asks(id: string): void {
+    delete this.entries.get(id)?.open;
+  }
+
   async settle(id: string, asked: boolean): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry) return;
@@ -60,7 +72,7 @@ export class Unsettled {
 
   async ended(by: string): Promise<void> {
     for (const entry of [...this.entries.values()])
-      if (entry.by === by) await this.settle(entry.id, false).catch(() => undefined);
+      if (entry.by === by && entry.made) await this.settle(entry.id, false).catch(() => undefined);
   }
 
   settled(path: string): Promise<void> | undefined {
