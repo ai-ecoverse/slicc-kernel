@@ -247,6 +247,30 @@ for (const [what, call, step, act, check, code] of PEER)
     for (const each of [tab, peer.tab]) each.end();
   });
 
+for (const what of [
+  'writes a new large file',
+  'renames a file',
+  'renames a folder',
+  'removes a file',
+  'removes a tree',
+])
+  test(`${what}: a newer WebKit says that a cut move or removal failed, also if it was done, and the call still does the whole work once`, {
+    timeout: 60_000,
+  }, async () => {
+    const plain = await once(CALLS[what], []);
+    let cuts = 0;
+    for (const done of [false, true])
+      for (const [i, name] of plain.names.entries()) {
+        if (name !== 'move' && name !== 'removeEntry') continue;
+        const run = await once(CALLS[what], [{ at: i + 1, done, refuses: true }]);
+        const where = `step ${i + 1} (${name}), done: ${done}`;
+        assert.ifError(run.error && new Error(where, { cause: run.error }));
+        assert.deepEqual(run.after, plain.after, where);
+        cuts += run.cuts;
+      }
+    assert.ok(cuts >= 2);
+  });
+
 test('the storage breaks again and again, also while it is opened again', {
   timeout: 60_000,
 }, async () => {

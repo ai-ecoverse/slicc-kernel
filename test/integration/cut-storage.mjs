@@ -84,7 +84,7 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     if (!plan) return op();
     if (plan.done) await op().catch(() => undefined);
     cut(link, plan);
-    if (VOID.has(name)) return undefined;
+    if (VOID.has(name) && !plan.refuses) return undefined;
     throw transient();
   }
 
