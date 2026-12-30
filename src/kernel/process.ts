@@ -263,6 +263,8 @@ export type WasmSyscall = { rootVersion?: number } & (
 
       pin?: VersionPin;
 
+      begun?: string;
+
       handle?: number;
 
       ino?: number;
@@ -360,6 +362,8 @@ export type WasmSyscall = { rootVersion?: number } & (
       dirty?: boolean;
 
       pin?: VersionPin;
+
+      begun?: string;
 
       handle?: number;
 
@@ -2613,8 +2617,9 @@ export class WasmProcess {
     return st && !st.isDirectory ? st[fileRef] : undefined;
   }
 
-  private sameFile(st: Pick<FsStat, 'ino' | 'dev'>): Reach | undefined {
-    const known = st.dev === undefined && this.claims?.shared() && reachLook(this.guarded());
+  private sameFile(st: Pick<FsStat, 'ino' | 'dev' | 'keyed'>): Reach | undefined {
+    const told = st.dev === undefined ? this.claims?.shared() : st.keyed;
+    const known = told && reachLook(this.guarded());
     return known ? reachSame(st.ino) : undefined;
   }
 
@@ -2631,12 +2636,12 @@ export class WasmProcess {
   ): Promise<Reach | undefined> {
     const g = req.handle === undefined ? this.guarded() : undefined;
     const look = reachLook(g);
-    if (!g || !look || !this.claims?.shared()) return undefined;
+    if (!g || !look || !this.claims?.shared(path)) return undefined;
     const st = (await fs.stat?.(path, { [reach]: look })) as FsStat | undefined;
-    if (!st?.isFile || st.dev !== undefined) return undefined;
+    if (!st?.isFile || (st.dev !== undefined && !st.keyed)) return undefined;
     const want = accessBits(openWants(req.flags, req.truncate));
-    if (made ? st.uid !== g.cred.euid : !permits(g.cred, permOf(st), want, false))
-      throw outdated(path);
+    const own = st.dev === undefined ? st.uid === g.cred.euid : st.justMade === true;
+    if (made ? !own : !permits(g.cred, permOf(st), want, false)) throw outdated(path);
     return reachSame(st.ino);
   }
 
@@ -2864,6 +2869,7 @@ export class WasmProcess {
         ...(req.truncate ? { truncate: true } : {}),
         ...(req.created ? { created: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
+        ...(req.begun !== undefined ? { begun: req.begun } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
         ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
@@ -3422,6 +3428,7 @@ export class WasmProcess {
           ...(req.orphan ? { orphan: req.orphan } : {}),
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
+          ...(req.begun !== undefined ? { begun: req.begun } : {}),
           ...(id !== undefined ? { id } : {}),
           ...(!req.orphan && this.mountedIdentity(req.handle)),
           ...(!req.orphan && this.boundOf(req.handle)),
@@ -4631,7 +4638,7 @@ export class WasmProcess {
     this.watches.closeAll();
     for (const [target, sig] of this.deathSignals) this.sendDeath(target, sig);
     this.deathSignals.clear();
-    for (const pid of this.children.pids()) this.options.onReap?.(pid);
+    this.children.orphan((pid) => this.options.onReap?.(pid));
     await this.stampClipboards();
     await this.fds.closeAll();
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);

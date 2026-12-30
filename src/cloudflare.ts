@@ -188,7 +188,7 @@ function trackedWorker(
     ...worker,
     terminate() {
       live.delete(tracked);
-      worker.terminate();
+      void worker.terminate();
     },
   };
   live.add(tracked);

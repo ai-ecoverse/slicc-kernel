@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { MessageChannel, type MessagePort, Worker } from 'node:worker_threads';
 import type { WasmWorkerLike } from '../kernel/host.ts';
 import type { WasmProgram } from '../kernel/protocol.ts';
+import { endWorker } from '../node/worker-end.ts';
 import { importSource } from '../process/wasi/wasi-imports.ts';
 import type { KernelLink, ProcessLink } from './link.ts';
 import { type MessagePortLike, messageLinks } from './message-link.ts';
@@ -116,21 +117,22 @@ function threadOpen(entry: string, modules: (image: string) => WebAssembly.Modul
       }
     });
     let gone = false;
-    const stop = (reason: string): void => {
-      if (gone) return;
-      gone = true;
-      images.port1.close();
-      ends.close(reason);
-      void worker.terminate();
+    const stop = (reason: string, who?: string): Promise<void> => {
+      if (!gone) {
+        gone = true;
+        images.port1.close();
+        ends.close(reason);
+      }
+      return endWorker(worker, who);
     };
-    worker.on('error', (err) => stop(`the process worker failed: ${String(err)}`));
-    worker.on('exit', (code) => stop(`the process worker exited with ${code}`));
+    worker.on('error', (err) => void stop(`the process worker failed: ${String(err)}`));
+    worker.on('exit', (code) => void stop(`the process worker exited with ${code}`));
     return {
       post: ends.process.post,
       onPost: ends.process.onPost,
       onCall: ends.process.onCall,
       onClose: ends.process.onClose,
-      close: () => stop('closed'),
+      close: (who) => stop('closed', who),
     };
   };
 }
@@ -171,7 +173,7 @@ export function nodeAsyncHost(options: AsyncProcessOptions, live: Set<() => void
       }
       const worker = remoteWorker(open, settings);
       const kill = () => {
-        worker.terminate();
+        void worker.terminate();
         fail(TERMINATED);
       };
       live.add(kill);
@@ -185,9 +187,9 @@ export function nodeAsyncHost(options: AsyncProcessOptions, live: Set<() => void
           errors.delete(handler);
           worker.removeEventListener(type, handler);
         },
-        terminate() {
+        terminate(who) {
           live.delete(kill);
-          worker.terminate();
+          return worker.terminate(who);
         },
       };
     },

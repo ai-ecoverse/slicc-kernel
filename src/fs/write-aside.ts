@@ -1,3 +1,4 @@
+import { openAccess } from './open-access.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 
@@ -44,15 +45,6 @@ export interface AsideSteps {
   ready?: (() => Promise<void>) | undefined;
   shown<T>(op: () => Promise<T>): Promise<T>;
   step(): void;
-}
-
-export function leavesCopies(
-  scope: object = globalThis,
-  agent: string = navigator.userAgent
-): boolean {
-  const access = (scope as { FileSystemSyncAccessHandle?: { prototype: object } })
-    .FileSystemSyncAccessHandle;
-  return access !== undefined && !('mode' in access.prototype) && !/\bFirefox\//.test(agent);
 }
 
 export function bytesSource(content: Uint8Array | string): Source {
@@ -149,7 +141,7 @@ export class WriteAside {
   }
 
   private async inPlace(file: SyncFile, bytes: Uint8Array, steps: AsideSteps): Promise<boolean> {
-    const access = await patient(file.name, () => file.createSyncAccessHandle());
+    const access = await patient(file.name, () => openAccess(file));
     try {
       if (bytes.length > 0 && access.getSize() > 0) return false;
       await steps.ready?.();
@@ -187,7 +179,7 @@ export class WriteAside {
   }
 
   private async fill(file: SyncFile, source: Source, steps: AsideSteps): Promise<void> {
-    const access = await file.createSyncAccessHandle();
+    const access = await openAccess(file);
     try {
       for (let at = 0; at < source.size; at += PART) {
         const bytes = await source.part(at, Math.min(source.size, at + PART));

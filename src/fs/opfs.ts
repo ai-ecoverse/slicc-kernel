@@ -56,6 +56,7 @@ import { Invalidations } from './meta-reads.ts';
 import { decodeText, nameSize } from './name-bytes.ts';
 import { noticeOf } from './notice.ts';
 import { type NprocStore, nprocStore } from './nproc.ts';
+import { openAccess } from './open-access.ts';
 import { crossesReplay, OrphanPass } from './orphan-pass.ts';
 import { chain, inherit, ownOf, ROOT_OWNER, sameOwner } from './owners.ts';
 import { PathMap, SpelledMap } from './path-map.ts';
@@ -91,6 +92,7 @@ import {
   RenameManifest,
   storedStamps,
 } from './rename-manifest.ts';
+import { isContentOf, isGlanceOf, isUnsure, stampOf } from './replaced.ts';
 import type { Room } from './room.ts';
 import { anySpelling } from './spelling.ts';
 import {
@@ -670,7 +672,7 @@ class Extent {
 }
 
 type SyncCapable = FileSystemFileHandle & {
-  createSyncAccessHandle?(options?: { mode?: string }): Promise<SyncAccess>;
+  createSyncAccessHandle(options?: { mode?: string }): Promise<SyncAccess>;
 };
 
 const LOCKED = new Set(['NotReadableError', 'NoModificationAllowedError', 'InvalidStateError']);
@@ -691,11 +693,10 @@ async function unlocked<T>(name: string, op: () => Promise<T>): Promise<T> {
 }
 
 async function openSync(handle: FileSystemFileHandle): Promise<SyncAccess | undefined> {
-  const sync = (handle as SyncCapable).createSyncAccessHandle;
-  if (!sync) return undefined;
+  if (!(handle as Partial<SyncCapable>).createSyncAccessHandle) return undefined;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await sync.call(handle, { mode: 'readwrite-unsafe' });
+      return await openAccess(handle as SyncCapable, { mode: 'readwrite-unsafe' });
     } catch (err) {
       const delay = SYNC_BACKOFF_MS[attempt];
       if (!LOCKED.has((err as { name?: unknown })?.name as string)) throw err;
@@ -1428,9 +1429,9 @@ export class OpfsFs implements KernelFs {
     return this.remote?.announce(paths) ?? Promise.resolve();
   }
 
-  private committed(target: string): void {
+  private committed(target: string, replaced = false): void {
     this.fileTimes.delete(target);
-    if (this.remote?.watched() || this.remote?.crowded()) this.remote.wrote(target);
+    if (this.remote?.watched() || this.remote?.crowded()) this.remote.wrote(target, replaced);
   }
 
   private counted: readonly string[] = [];
@@ -2756,8 +2757,12 @@ export class OpfsFs implements KernelFs {
       ino: meta?.ino ?? inodeOf(path),
       ...(meta?.ino === undefined && { pathIno: true as const }),
       ...(meta?.fid !== undefined ? { fid: meta.fid } : {}),
-      ...(this.ranged && !directory ? { ranged: true } : {}),
+      ...(this.ranged && file ? { ranged: true, stamp: this.stampAt(path, file) } : {}),
     };
+  }
+
+  private stampAt(path: string, file: File): string {
+    return stampOf(this.remote?.replacements.countOf(path) ?? 0, file);
   }
 
   private readonly carriedInodes = new Set<number>();
@@ -3071,23 +3076,41 @@ export class OpfsFs implements KernelFs {
     });
   }
 
+  private async asOpened(
+    stamp: string | undefined,
+    file: { size: number; lastModified: number },
+    handle: FileSystemFileHandle,
+    at: string,
+    path: string
+  ): Promise<void> {
+    if (stamp === undefined) return;
+    if (isContentOf(stamp, file)) {
+      if (!isUnsure(stamp) || !this.remote) return;
+      await this.remote.replacementOf(at);
+      if (!this.remote.replacements.risen(at, stamp)) return;
+    }
+    this.glances.delete(handle);
+    throw fsError('ESTALE', path);
+  }
+
   async pread(
     path: string,
     offset: number,
     length: number,
-    _version?: string,
+    stamp?: string,
     options?: BoundOptions
   ): Promise<Uint8Array> {
     const bound = await this.boundAt(options, path);
     const end = offset + length;
     if (bound)
-      return this.staled(
-        path,
-        async () => (await this.bytesOf(bound.at, bound.handle, offset, end)).bytes
-      );
+      return this.staled(path, async () => {
+        const { file, bytes } = await this.bytesOf(bound.at, bound.handle, offset, end);
+        await this.asOpened(stamp, file, bound.handle, bound.at, path);
+        return bytes;
+      });
     const look = async (handle: FileSystemFileHandle, at: string) => {
       const seen = this.aside ? undefined : this.glanced(handle);
-      if (seen && length > 0 && end <= seen.size) {
+      if (seen && length > 0 && end <= seen.size && isGlanceOf(stamp, seen)) {
         const bytes = await this.lengthening(at, 'shared', () =>
           this.io(seen.slice(offset, end).arrayBuffer())
         ).then(
@@ -3099,6 +3122,7 @@ export class OpfsFs implements KernelFs {
       }
       const { file, bytes } = await this.bytesOf(at, handle, offset, end);
       await this.refuseNode(path, file.size === 0);
+      await this.asOpened(stamp, file, handle, at, path);
       return bytes;
     };
     return this.readAs(options?.[reach], path, () => this.reading(path, look));
@@ -3361,6 +3385,8 @@ export class OpfsFs implements KernelFs {
     may?: Reach
   ): Promise<void> {
     const op = (io: Positioned) => (grow ? io.grow(size) : io.truncate(size));
+    const at = () => this.positionedAt(target, handle, op, { growing: grow, ...(may && { may }) });
+    const cut = () => (this.aside && !grow ? this.lengthening(target, 'exclusive', at) : at());
     await this.counting(target);
     this.wrote(handle);
     try {
@@ -3371,8 +3397,7 @@ export class OpfsFs implements KernelFs {
             target,
             handle,
             (before) => (grow ? Math.max(before, size) : size),
-            () =>
-              this.io(this.positionedAt(target, handle, op, { growing: grow, ...(may && { may }) }))
+            () => this.io(cut())
           ),
         true
       );
@@ -3594,6 +3619,16 @@ export class OpfsFs implements KernelFs {
     );
   }
 
+  private async putWhole(target: string, put: () => Promise<void>): Promise<void> {
+    this.remote?.replacing(target);
+    try {
+      await put();
+    } catch (err) {
+      this.remote?.unreplaced(target);
+      throw err;
+    }
+  }
+
   private async rewrite(
     file: FileSystemFileHandle,
     target: string,
@@ -3607,11 +3642,16 @@ export class OpfsFs implements KernelFs {
       const size = () =>
         typeof content === 'string' ? new TextEncoder().encode(content).length : content.length;
       await this.contents(target, file, size, async () => {
-        if (this.aside) return this.putAside(this.aside, target, bytesSource(content), opened);
-        writable = await this.io(file.createWritable());
+        const { aside } = this;
+        if (aside)
+          return this.putWhole(target, () =>
+            this.putAside(aside, target, bytesSource(content), opened)
+          );
+        const stream = await this.io(file.createWritable());
+        writable = stream;
         await opened?.();
-        await writable.write(content as FileSystemWriteChunkType);
-        await writable.close();
+        await stream.write(content as FileSystemWriteChunkType);
+        await this.putWhole(target, () => stream.close());
       });
     } catch (err) {
       await writable?.abort().catch(() => undefined);
@@ -3619,7 +3659,7 @@ export class OpfsFs implements KernelFs {
     } finally {
       this.wrote(file);
     }
-    this.committed(target);
+    this.committed(target, true);
     this.room?.stored(content.length);
   }
 
@@ -6658,13 +6698,15 @@ export class OpfsFs implements KernelFs {
             await this.openedAs(options.over, target);
             await unchanged();
           };
-          if (this.aside) return this.putAside(this.aside, target, file as Source, ready);
+          const { aside } = this;
+          if (aside)
+            return this.putWhole(target, () => this.putAside(aside, target, file as Source, ready));
           const copy = await into.createWritable();
           writable = copy;
           await this.openedAs(options.over, target);
           await this.lengthening(source, 'shared', () => copy.write(file as File));
           await unchanged();
-          await copy.close();
+          await this.putWhole(target, () => copy.close());
         }
       );
     } catch (err) {
@@ -6675,7 +6717,7 @@ export class OpfsFs implements KernelFs {
     } finally {
       if (handle) this.wrote(handle);
     }
-    this.committed(target);
+    this.committed(target, true);
   }
 
   private checkListingTarget(at: string): undefined {

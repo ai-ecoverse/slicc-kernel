@@ -5,8 +5,9 @@ import { join } from 'node:path';
 const fail = (code) => Object.assign(new Error(code), { code });
 const TO_ITSELF = new Set(['stat', 'readlink', 'unlink', 'mkdir', 'rmdir', 'symlink', 'rename']);
 
-function attrOf(path) {
-  const st = fs.lstatSync(path);
+const attrOf = (path) => attrIn(fs.lstatSync(path));
+
+function attrIn(st) {
   const kind = st.isDirectory() ? 'directory' : st.isSymbolicLink() ? 'symlink' : 'file';
   return {
     kind,
@@ -19,7 +20,11 @@ function attrOf(path) {
   };
 }
 
-export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } = {}) {
+export function linkHost(
+  t,
+  serveHostfsPort,
+  { nofollow = true, ranges = true, keyed = false } = {}
+) {
   const top = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'slicc-links-'));
   t.after(() => fs.rmSync(top, { recursive: true, force: true }));
   const capabilities = {
@@ -28,6 +33,7 @@ export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } 
     checkedCreate: true,
     checkedChmod: true,
     ...(nofollow && { nofollow: true }),
+    ...(keyed && { checkedPaths: true, setattrByHandle: true }),
   };
   const handles = new Map();
   let next = 0;
@@ -47,14 +53,30 @@ export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } 
     return join(top, ...names);
   };
   const above = (path, parent) => {
-    if (parent !== undefined && attrOf(join(path, '..')).directoryKey !== parent)
+    const at = join(path, '..');
+    if (parent !== undefined && (!fs.existsSync(at) || attrOf(at).directoryKey !== parent))
       throw fail('ESTALE');
+  };
+  const keysOf = ({ parent, fromParent, toParent, directory }) =>
+    [parent, fromParent, toParent, directory].filter((key) => key !== undefined);
+  const refused = (op, body) => {
+    if (keysOf(body).length === 0) return;
+    const older = ['mkdir', 'open'].includes(op) && (op === 'mkdir' || body.exclusive);
+    if (older || (op === 'setattr' && body.directory !== undefined && body.parent === undefined))
+      return;
+    if (!keyed) throw fail('ENOTSUP');
+    if (!body.nofollow || (body.path === '' && op !== 'list')) throw fail('EINVAL');
+    if (op === 'open' && body.create) throw fail('EINVAL');
   };
   const ops = {
     stat: (path) => attrOf(path),
-    list: (path) => ({
-      entries: fs.readdirSync(path).map((name) => ({ name, attr: attrOf(join(path, name)) })),
-    }),
+    list: (path, { directory }) => {
+      const at = fs.existsSync(path) ? attrOf(path) : undefined;
+      if (directory !== undefined && at?.directoryKey !== directory) throw fail('ESTALE');
+      return {
+        entries: fs.readdirSync(path).map((name) => ({ name, attr: attrOf(join(path, name)) })),
+      };
+    },
     readlink: (path) => ({ target: fs.readlinkSync(path) }),
     symlink: (path, { target }) => void fs.symlinkSync(target, path),
     unlink: (path) => fs.unlinkSync(path),
@@ -73,8 +95,9 @@ export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } 
         (create ? O_CREAT : 0) |
         (exclusive ? O_EXCL : 0) |
         (truncate ? O_TRUNC : 0);
-      handles.set(++next, { fd: fs.openSync(path, flags, mode), path });
-      return { fh: next, attr: attrOf(path), created: !there };
+      const fd = fs.openSync(path, flags, mode);
+      handles.set(++next, { fd, path, write });
+      return { fh: next, attr: attrIn(fs.fstatSync(fd)), created: !there };
     },
     setattr(path, { mode, size, mtime, atime = mtime, directory }) {
       if (directory !== undefined && attrOf(path).directoryKey !== directory) throw fail('ESTALE');
@@ -83,6 +106,16 @@ export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } 
       if (mtime !== undefined) fs.lutimesSync(path, atime / 1000, mtime / 1000);
     },
     statfs: () => ({ bsize: 4096, blocks: 1024, bfree: 1024 }),
+  };
+  const byHandle = ({ fh, size, mtime, mode, ...more }) => {
+    const { fd, path, write } = handles.get(fh);
+    step('setattr', { fh, path });
+    if (!keyed || Object.keys(more).some((key) => key !== 'nofollow')) throw fail('EINVAL');
+    if (!write) throw fail('EBADF');
+    if (size !== undefined) fs.ftruncateSync(fd, size);
+    if (mode !== undefined) fs.fchmodSync(fd, mode & 0o7777);
+    if (mtime !== undefined) fs.futimesSync(fd, mtime / 1000, mtime / 1000);
+    return { attr: attrIn(fs.fstatSync(fd)) };
   };
   const transport = {
     capabilities,
@@ -94,12 +127,18 @@ export function linkHost(t, serveHostfsPort, { nofollow = true, ranges = true } 
         handles.delete(body.fh);
         return {};
       }
+      if (op === 'setattr' && body.fh !== undefined) return byHandle(body);
       step(op, body);
+      refused(op, body);
       if (op === 'rename') {
+        above(join(top, body.from), body.fromParent);
+        above(join(top, body.to), body.toParent);
         fs.renameSync(walked(body.from, op, body), walked(body.to, op, body));
         return {};
       }
-      return ops[op](walked(body.path ?? '', op, body), body) ?? {};
+      const path = walked(body.path ?? '', op, body);
+      if (op !== 'list') above(path, body.parent);
+      return ops[op](path, body) ?? {};
     },
     async read(fh, offset, size) {
       const { fd, path } = handles.get(fh);

@@ -198,6 +198,7 @@ export interface ProcessSys {
       directory?: boolean;
       created?: boolean;
       pin?: { version: string; size: number };
+      begun?: string;
       handle?: number;
       ino?: number;
       fifo?: boolean;

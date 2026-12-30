@@ -28,6 +28,7 @@
    WFree    W lets go of the lock.
    Die      W's tab crashes, at any moment. Its lock goes with it, and what it stored stays.
    Cut      the file is truncated between two writes (OpfsFs.truncate), without the grow lock.
+            On WebKit's way of writing it takes the lock (#3133), so there are fewer orders there.
 
    Appended P's append. "locks": P takes the grow lock too, as W does, and if W appends, they also
             take turns by the append lock (OpfsFs.endingAt). "any": W's kernel and P's haven't heard
@@ -77,9 +78,9 @@
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.readFileBuffer 8f5e3e07
      src/fs/opfs.ts OpfsFs.readVersioned f061b379
-     src/fs/opfs.ts OpfsFs.pread d4c02277
+     src/fs/opfs.ts OpfsFs.pread 409af86d
      src/fs/opfs.ts OpfsFs.copyFile e2250478
-     src/fs/opfs.ts OpfsFs.copyInto e045affc
+     src/fs/opfs.ts OpfsFs.copyInto 9185845e
      src/fs/held-files.ts HeldFiles.use a15c72c6
 *)
 EXTENDS Naturals, Sequences
@@ -104,10 +105,10 @@ Put(f, i) == [Pad(f, i) EXCEPT ![i] = Rec]
 
 End == at + Size
 Inside == Min(Size, Max(0, Len(before) - at))
-Tail == Size - Inside
+Outside == Size - Inside
 Cell(n) == IF ~FixOrder THEN IF n = 0 THEN End ELSE at + n
            ELSE IF ~FixTail THEN at + n + 1
-           ELSE IF n < Tail THEN at + Inside + n + 1 ELSE at + (n - Tail) + 1
+           ELSE IF n < Outside THEN at + Inside + n + 1 ELSE at + (n - Outside) + 1
 
 Init ==
   /\ file \in {<<>>, <<Old>>, <<Old, Old>>}
@@ -260,10 +261,10 @@ Finished == [i \in 1..Max(Len(before), End) |->
                IF i > at /\ i <= End THEN Rec ELSE before[i]]
 Partly == /\ Len(file) = Len(before)
           /\ \A i \in 1..Len(file) :
-               file[i] = before[i] \/ (file[i] = Rec /\ i > at /\ i <= at + (k - Tail))
+               file[i] = before[i] \/ (file[i] = Rec /\ i > at /\ i <= at + (k - Outside))
 Whole == w = "over" => \/ k = Size /\ file = Finished
-                       \/ k < Tail /\ file = before
-                       \/ k >= Tail /\ k < Size /\ Partly
+                       \/ k < Outside /\ file = before
+                       \/ k >= Outside /\ k < Size /\ Partly
 Kept == Len(file) >= told
 AtRest == r = "idle" /\ clean => got = <<>> \/ got \in rest
 ====

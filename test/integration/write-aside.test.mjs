@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { leavesCopies } from '../../src/fs/leaves-copies.ts';
 import {
   bytesSource,
   fileSource,
   IN_PLACE_BYTES,
-  leavesCopies,
   ReadGate,
   WriteAside,
 } from '../../src/fs/write-aside.ts';

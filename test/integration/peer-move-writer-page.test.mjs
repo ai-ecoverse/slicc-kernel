@@ -97,7 +97,11 @@ for (const holdFiles of [false, true])
     console.log(`after: ${shown({ status: writer.status, backing: backed })}`);
     const busy = holdFiles ? 0 : Number(/ busy (\d+)\n$/.exec(mover.stdout)?.[1]);
     assert.deepEqual(mover, { status: 0, stdout: `moved 60 busy ${busy}\n`, stderr: '' });
-    assert.match(writer.stdout, /^\d+ \{\}\n$/, 'the writer saw errors');
+    assert.match(
+      writer.stdout,
+      /^\d+ \{\}\n$/,
+      'the writer saw errors, or stopped before the moves were done'
+    );
     if (backed.error) throw backed.error;
     const writes = Number.parseInt(writer.stdout, 10);
     const { f, g } = backed.value;

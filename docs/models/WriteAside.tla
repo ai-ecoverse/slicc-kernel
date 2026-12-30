@@ -49,7 +49,7 @@
 
    Code (compared with this model; `npm run models -- --stamp WriteAside` after comparing again):
      src/fs/write-aside.ts WriteAside.whole 9e53b97b
-     src/fs/write-aside.ts WriteAside.inPlace bdcef83c
+     src/fs/write-aside.ts WriteAside.inPlace 6bd2aff4
      src/fs/write-aside.ts WriteAside.aside aa18f700
      src/fs/write-aside.ts ReadGate.run 831910f4
      src/fs/opfs.ts OpfsFs.writeFile e96f25b5

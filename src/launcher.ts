@@ -1478,7 +1478,7 @@ export class Launcher {
     (path) => this.mounts.locate(path)?.mount.target ?? '/',
     (target) => this.mounts.stuck(target),
     () => this.usersMode === 'enforce',
-    () => this.locks.shared?.() === true
+    (path) => this.locks.shared?.() === true || (path !== undefined && this.mounts.keyedAt(path))
   );
   private readonly deciding = new Map<number, Set<(byParent: boolean) => void>>();
   readonly identities = { asked: 0, timedOut: 0 };
@@ -5603,7 +5603,7 @@ export class Launcher {
       port: driver.port1,
       callsBack: true,
       dispose: () => {
-        worker.terminate();
+        void worker.terminate();
         served.detach();
         driver.port1.close();
       },
