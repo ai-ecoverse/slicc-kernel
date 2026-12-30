@@ -38,8 +38,12 @@ const setUp = (page) =>
         await opfs.write(`node_modules/${name}/package.json`, JSON.stringify({ name, slicc }));
         await opfs.write(`node_modules/${name}/m.mjs`, text);
       }
-      for (let i = 0; i < files; i++)
-        await opfs.write(`srv/many/f${i}.js`, `export const v${i} = 'needle ${i}';\n`);
+      for (let i = 0; i < files; i += 16)
+        await Promise.all(
+          Array.from({ length: 16 }, (_, n) =>
+            opfs.write(`srv/many/f${i + n}.js`, `export const v${i + n} = 'needle';\n`)
+          )
+        );
     },
     READER,
     STARTER,
@@ -57,16 +61,26 @@ const started = (page, name, query) =>
     query
   );
 
-const run = (page, name, script) =>
-  page.evaluate(
-    async (n, s) => {
+async function run(page, name, script) {
+  await page.evaluate(
+    (n, s) => {
+      window.laneRun = undefined;
       const began = performance.now();
-      const r = await window[n].run(['bash', '-c', s], { cwd: '/' });
-      return { ms: performance.now() - began, ...r };
+      window[n].run(['bash', '-c', s], { cwd: '/' }).then(
+        (r) => {
+          window.laneRun = { ms: performance.now() - began, ...r };
+        },
+        (err) => {
+          window.laneRun = { status: -1, stdout: '', stderr: String(err) };
+        }
+      );
     },
     name,
     script
   );
+  await page.until(() => window.laneRun !== undefined);
+  return page.evaluate(() => window.laneRun);
+}
 
 const LOOP = `for i in $(seq ${STARTS}); do starter; done`;
 
