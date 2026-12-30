@@ -151,7 +151,12 @@ export interface SyncSabReqMsg {
   type: typeof SYNC_SAB_REQ_MSG;
   id: number;
   req: SyncSabRequestBody;
+  limit?: number;
 }
+
+export const limitOf = (ms: number): { limit?: number } =>
+  Number.isFinite(ms) ? { limit: ms } : {};
+
 export interface SyncSabNextMsg {
   type: typeof SYNC_SAB_NEXT_MSG;
   id: number;

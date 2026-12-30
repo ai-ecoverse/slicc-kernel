@@ -15,7 +15,7 @@
    there still has the number, the start moves that row first, as MoveM does (Fin, finishArrival). If
    it names the old name of a folder, it moves the rows of the whole folder, as DirM does (finishFolder).
    If the tab that wrote a file's row has stopped (who is 0), another tab that looks at the name does so
-   while the kernel runs (TakeP, takeOver): it notes both rows, and writes (TakeM, land) only if they are
+   while the kernel runs (TakeP, takeOver, landedLate): it notes both rows, and writes (TakeM, land) only if they are
    as they were (FixTook for the row of the old name). A folder's row names no tab, so that is for the start.
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number, but a row that
                     is still there usually goes, so that the file has the number of its path again, or, if that is
@@ -104,15 +104,15 @@
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrival da74da77
+     src/fs/opfs.ts OpfsFs.finishArrival 48b13772
      src/fs/opfs.ts OpfsFs.handFolder e6990ef3
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
-     src/fs/opfs.ts OpfsFs.takeOver a38f10a7
+     src/fs/opfs.ts OpfsFs.takeOver c6378076
      src/fs/opfs.ts OpfsFs.land 4003058d
      src/fs/opfs.ts OpfsFs.moveTo fb48476f
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
-     src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
+     src/fs/opfs.ts OpfsFs.reconcile e710b8b9
      src/fs/opfs.ts OpfsFs.statOf 13020a40
      src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
 *)

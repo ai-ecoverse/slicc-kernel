@@ -22,6 +22,7 @@ import {
 import {
   copyWindow,
   decodeSabResult,
+  limitOf,
   loadU53,
   publishMemory,
   SAB_I_CHUNK,
@@ -160,7 +161,7 @@ export function createSyncSabTransport(
     typical += (Math.min(now() - start, SPIN_CAP_MS) - typical) / 8;
   }
 
-  function awaitReady(id: number, deadline: number, label: string): void {
+  function awaitReady(id: number): void {
     const start = now();
     if (spinning && typical < SPIN_MS && spinUntil(id, start + SPIN_MS)) {
       settled(start);
@@ -172,9 +173,7 @@ export function createSyncSabTransport(
         settled(start);
         return;
       }
-      const remaining = deadline - now();
-      if (remaining <= 0) throw syncError('EIO', label);
-      wait(header, SAB_I_PUB, published, remaining);
+      wait(header, SAB_I_PUB, published);
     }
   }
 
@@ -193,7 +192,7 @@ export function createSyncSabTransport(
           sabStore(header, SAB_I_STATE, SAB_STATE_PENDING);
           const msg: SyncSabReqMsg | SyncSabNextMsg =
             offset === 0
-              ? { type: SYNC_SAB_REQ_MSG, id, req }
+              ? { type: SYNC_SAB_REQ_MSG, id, req, ...limitOf(timeoutMs) }
               : { type: SYNC_SAB_NEXT_MSG, id, offset };
           try {
             if (offset === 0 && transfer.length > 0) port.postMessage(msg, transfer);
@@ -201,7 +200,7 @@ export function createSyncSabTransport(
           } catch {
             throw syncError('EIO', label);
           }
-          awaitReady(id, now() + timeoutMs, label);
+          awaitReady(id);
           const total = loadU53(header, SAB_I_TOTAL, SAB_I_TOTAL_HI);
           const chunk = sabLoad(header, SAB_I_CHUNK);
           const at = loadU53(header, SAB_I_OFFSET, SAB_I_OFFSET_HI);
