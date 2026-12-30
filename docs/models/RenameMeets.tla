@@ -13,6 +13,8 @@
             done.
    Landing  so there A asks what is at T (checkLanding). FixLanding: if it is a folder and the file is
             in it, the file goes back to S, if that is free, and A says EISDIR.
+            A knows its file by the size and time that it had right before Move, within the turn. So it is
+            never another tab's file of the same name, nor missed because it was written after Look.
    B        one of: remove or rename away what is at S; remove the file at T; put another file there;
             make a folder at T, if nothing is there; remove the folder of T. FixTurns: on WebKit it
             waits while A is between Look and the end, for a file at S or T that it removes or moves.
@@ -29,8 +31,8 @@
      src/fs/opfs.ts OpfsFs.rename faaf2a35
      src/fs/opfs.ts OpfsFs.metAnother 3f4b3ee2
      src/fs/opfs.ts OpfsFs.renameOnce 59f62a3b
-     src/fs/opfs.ts OpfsFs.landingOf b9d496ed
-     src/fs/opfs.ts OpfsFs.moveTo d3586a72
+     src/fs/opfs.ts OpfsFs.landing c63f2129
+     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
      src/fs/opfs.ts OpfsFs.renaming f25ddb38
      src/fs/opfs.ts OpfsFs.moved 7c88d9ed
 *)
