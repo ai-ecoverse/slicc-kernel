@@ -65,6 +65,26 @@ except OSError as e: print('exec:', e.strerror, end='')
 `,
 };
 
+const WATCHER = {
+  bash: `trap 'echo "[size $(stty size)]"' WINCH
+trap 'echo "[int]"; exit 3' INT
+echo '[up]'
+while :; do sleep 0.05; done
+`,
+  python: `import os, signal, sys, time
+def size(*_):
+    now = os.get_terminal_size()
+    print(f'[size {now.lines} {now.columns}]', flush=True)
+signal.signal(signal.SIGWINCH, size)
+print('[up]', flush=True)
+try:
+    while True: time.sleep(0.05)
+except KeyboardInterrupt:
+    print('[int]', flush=True)
+    sys.exit(3)
+`,
+};
+
 const JS_IDS = `export default async (ctx) => {
   await ctx.write(1, ctx.pid + '\\n');
   return 7;
@@ -83,10 +103,11 @@ async function booted(t, options) {
   await kernel.chmod('/s/self', 0o755);
   await program(kernel, 'ids', JS_IDS);
   await program(kernel, 'runs', JS_RUNS);
-  return async (script) => {
+  const run = async (script) => {
     const { stdout, stderr } = await kernel.run(['bash', '-c', script]);
     return `${stdout}${stderr}`.trim().split('\n');
   };
+  return Object.assign(run, { kernel });
 }
 
 async function most(running) {
@@ -155,6 +176,63 @@ for (const { name, options, js, skip } of HOSTS) {
       'child',
     ]);
   });
+
+  row(
+    'on a terminal the new program is the one that ps, ^C, ^Z and fg and a new size reach',
+    async (t) => {
+      const { kernel } = await booted(t, options);
+      await install(kernel, 'wasm-procps');
+      await kernel.writeFile('/s/watch.sh', WATCHER.bash);
+      await kernel.writeFile('/s/watch.py', WATCHER.python);
+      let shown = '';
+      const term = await kernel.openTerminal(['bash', '--norc', '-i'], {
+        onData: (bytes) => {
+          shown += new TextDecoder().decode(bytes);
+        },
+        env: { PS1: '[ready] ' },
+        cols: 80,
+        rows: 24,
+      });
+      const after = async (keys, text) => {
+        const from = shown.length;
+        term.write(keys);
+        const until = Date.now() + 30_000;
+        while (!shown.slice(from).includes(text)) {
+          assert.ok(Date.now() < until, `no ${text} in ${JSON.stringify(shown.slice(from))}`);
+          await sleep(20);
+        }
+        return shown.slice(from);
+      };
+      await after('', '');
+      for (const [file, name] of [
+        ['bash /s/watch.sh', 'bash'],
+        ['python3 /s/watch.py', 'python3'],
+      ]) {
+        await kernel.writeFile('/s/wrapper', `#!/bin/bash\nexec ${file}\n`);
+        await kernel.chmod('/s/wrapper', 0o755);
+        await after('/s/wrapper\r', '[up]');
+        const listed = await kernel.run(['ps', '-eo', 'comm=,args=']);
+        const lines = listed.stdout.split('\n').map((line) => line.trim().split(/\s+/).join(' '));
+        assert.deepEqual(
+          lines.filter((line) => /watch|wrapper/.test(line)),
+          [`${name} ${file}`],
+          listed.stdout
+        );
+        const from = shown.length;
+        term.resize(100, 30);
+        await after('', '');
+        while (!shown.slice(from).includes('[size 30 100]')) await sleep(20);
+        await after('\x1a', 'Stopped');
+        await after('fg\r', '/s/wrapper');
+        term.resize(80, 24);
+        while (!shown.slice(from).includes('[size 24 80]')) await sleep(20);
+        await after('\x03', '[int]');
+        await after('echo "[status $?]"\r', '[status 3]');
+      }
+      term.write('exit\r');
+      await term.exited;
+    }
+  );
 
   row('exec under sudo', async (t) => {
     if (!js) return t.skip('sudo is a JS program');
