@@ -103,11 +103,9 @@ test('a picked and a linked folder go on for a client in another tab after the t
   timeout: 300_000,
 }, async (t) => {
   const { page: owner } = await booted(chrome, t);
-  const other = await chrome.page(t);
+  const other = await owner.tab();
   await other.goto('/');
-  const opening = other.evaluate(otherTab);
-  await owner.evaluate(kernelTab);
-  await opening;
+  await Promise.all([other.evaluate(otherTab), owner.evaluate(kernelTab)]);
   await other.until(() => Object.values(window.seen).every(({ turns }) => turns > 3));
   await owner.send('Page.setWebLifecycleState', { state: 'frozen' });
   await sleep(FROZEN_MS);
