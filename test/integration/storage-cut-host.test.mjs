@@ -195,6 +195,38 @@ test('an OPFS folder that is mounted as a drive goes on after the loss, and a sa
   assert.equal((await ask({ op: 'umount', target: '/mnt/drive' })).error, undefined);
 });
 
+test('a client dials a port, though the mounts use no MessageChannel', {
+  timeout: 60_000,
+}, async (t) => {
+  const { ask } = await served(t);
+  const client = await attachKernel((await ask({ op: 'connect' })).result);
+  t.after(() => client.close());
+  await assert.rejects(client.dial({ port: 9 }), { code: 'ECONNREFUSED' });
+  await client.fs.mkdir('/node_modules/listen');
+  const command = { abi: 'js', module: 'm.mjs' };
+  const manifest = { name: 'listen', slicc: { commands: { listen: command } } };
+  await client.fs.writeFile('/node_modules/listen/package.json', JSON.stringify(manifest));
+  await client.fs.writeFile(
+    '/node_modules/listen/m.mjs',
+    `export default async function main(ctx) {
+      const server = await ctx.net.listen({ port: 8080 });
+      await ctx.fs.writeFile('/tmp/ready', new Uint8Array(1));
+      for await (const conn of server) {
+        const writer = conn.writable.getWriter();
+        await writer.write(new TextEncoder().encode('hello'));
+        await writer.close();
+      }
+      return 0;
+    }`
+  );
+  void ask({ op: 'run', argv: ['listen'], options: {} });
+  while (!(await client.fs.exists('/tmp/ready'))) await new Promise((r) => setTimeout(r, 10));
+  const { readable, close } = await client.dial({ port: 8080 });
+  const { value } = await readable.getReader().read();
+  assert.equal(new TextDecoder().decode(value), 'hello');
+  close();
+});
+
 async function pageWith(t, more = {}) {
   const workers = [];
   class PageWorker extends EventTarget {

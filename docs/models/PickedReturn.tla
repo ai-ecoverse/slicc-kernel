@@ -38,7 +38,7 @@
      src/kernel/vfs-file.ts description 1d9c3ff5
      src/mount/mount-fs.ts MountTable.refused 3ad18a59
      src/mount/mount-fs.ts MountTable.changing b6b6f361
-     src/launcher.ts Launcher.fsaDriver f15e6432
+     src/launcher.ts Launcher.fsaDriver 479cc108
 *)
 EXTENDS Naturals
 

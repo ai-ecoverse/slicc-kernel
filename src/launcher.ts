@@ -397,6 +397,7 @@ export interface LauncherOptions {
   compile?: (bytes: Uint8Array, key: string, source: ProgramSource) => Promise<WebAssembly.Module>;
   tlsEngine?: () => Promise<TlsEngineModule>;
   ports?: MakePortPair;
+  mountPorts?: MakePortPair;
 }
 
 export interface ProgramSource {
@@ -1466,8 +1467,15 @@ export class Launcher {
   private readonly media: MediaStore;
   private readonly onMountPending: ((pending: PendingMedium) => void) | undefined;
   private readonly removable = new Map<string, Removable>();
-  private readonly hostfs: Pick<LauncherOptions, 'hostfs' | 'hostfsTiming' | 'ports'>;
+  private readonly hostfs: Pick<
+    LauncherOptions,
+    'hostfs' | 'hostfsTiming' | 'ports' | 'mountPorts'
+  >;
   private readonly origins: HostfsOrigins | undefined;
+
+  private get mountPorts(): MakePortPair {
+    return this.hostfs.mountPorts ?? this.ports;
+  }
 
   get ports(): MakePortPair {
     return this.hostfs.ports ?? messageChannel;
@@ -5560,7 +5568,7 @@ export class Launcher {
   }
 
   private async driver(type: string, spec: MountSpec): Promise<OpenedDriver> {
-    const inProcess = openInProcess(spec, this.ports);
+    const inProcess = openInProcess(spec, this.mountPorts);
     if (inProcess) return inProcess;
     if (type === 'fsa') return this.fsaDriver(spec);
     if (type === 'hostfs') {
@@ -5569,16 +5577,16 @@ export class Launcher {
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
       const { origins } = this;
       if (!origins)
-        return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.ports);
+        return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.mountPorts);
       const use = useOf(spec);
       const connect = grantConnect(origins.asking(use), hostfsTiming);
-      return openHostfs(spec, connect, hostfsTiming, this.ports, () => {
+      return openHostfs(spec, connect, hostfsTiming, this.mountPorts, () => {
         use.refused = true;
         void this.refusedLater(spec, use);
       });
     }
     if (type === 'tmpfs') {
-      const { port1, port2 } = this.ports();
+      const { port1, port2 } = this.mountPorts();
       serveFilesystem(
         port2,
         tmpfs(),
@@ -5658,7 +5666,7 @@ export class Launcher {
     );
     let close = () => {};
     const serve = () => {
-      const { port1, port2 } = this.ports();
+      const { port1, port2 } = this.mountPorts();
       close = () => {
         port1.close();
         port2.close();
