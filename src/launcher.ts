@@ -256,6 +256,7 @@ import {
   parseFstab,
 } from './mount/fstab.ts';
 import {
+  CutPorts,
   grantConnect,
   type HostfsGrantHook,
   HostfsRefused,
@@ -1472,6 +1473,12 @@ export class Launcher {
     'hostfs' | 'hostfsTiming' | 'ports' | 'mountPorts'
   >;
   private readonly origins: HostfsOrigins | undefined;
+
+  private readonly folderPorts = new CutPorts();
+
+  portsCut(): void {
+    this.folderPorts.cut();
+  }
 
   private get mountPorts(): MakePortPair {
     return this.hostfs.mountPorts ?? this.ports;
@@ -5575,9 +5582,14 @@ export class Launcher {
         throw fsError('ENODEV', 'this kernel has no hostfs hook (createKernel({ hostfs }))');
       const { origins } = this;
       if (!origins)
-        return openHostfs(spec, grantConnect(hostfs, hostfsTiming), hostfsTiming, this.mountPorts);
+        return openHostfs(
+          spec,
+          grantConnect(hostfs, hostfsTiming, this.folderPorts),
+          hostfsTiming,
+          this.mountPorts
+        );
       const use = useOf(spec);
-      const connect = grantConnect(origins.asking(use), hostfsTiming);
+      const connect = grantConnect(origins.asking(use), hostfsTiming, this.folderPorts);
       return openHostfs(spec, connect, hostfsTiming, this.mountPorts, () => {
         use.refused = true;
         void this.refusedLater(spec, use);

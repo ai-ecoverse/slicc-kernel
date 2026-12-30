@@ -7,10 +7,11 @@ import { attachKernel } from '../../src/client/attach.ts';
 import { dialStream } from '../../src/client/dial-stream.ts';
 import { portFacadeHook } from '../../src/facade/port.ts';
 import { lastingRoot } from '../../src/fs/lasting-meta.ts';
-import { createKernel } from '../../src/index.ts';
+import { createKernel, serveHostfsPort } from '../../src/index.ts';
 import { serveKernel } from '../../src/serve.ts';
 import { cutStorage } from './cut-storage.mjs';
 import { dyingPorts } from './dying-ports.mjs';
+import { memoryHost } from './hostfs-memory-host.mjs';
 import { webkitDisk } from './webkit-opfs.mjs';
 
 const TIMEOUT = { timeout: 60_000 };
@@ -42,7 +43,7 @@ const told = async (says) => {
   while (!says.some(({ cut }) => cut)) await pause(5);
 };
 
-async function served(t, { lasts = true, page = {} } = {}) {
+async function served(t, { lasts = true, page = {}, grant } = {}) {
   const storage = cutStorage(webkitDisk().tab().root);
   const { port1, port2 } = new MessageChannel();
   const killPorts = dyingPorts(t);
@@ -85,6 +86,10 @@ async function served(t, { lasts = true, page = {} } = {}) {
       says.push(data);
       data.port?.start();
       data.port?.postMessage({ open: true });
+      if (data.hostfs)
+        void grant().then((given) =>
+          port1.postMessage({ hostfsGrant: { id: data.hostfs.id, grant: given } }, [given.port])
+        );
     } else if (data.fd === undefined) waiting.get(data.id)?.(data);
   });
   const ask = (message) =>
@@ -177,6 +182,70 @@ test('a loss ends the sockets of a client and of the page, on both sides', TIMEO
   );
 });
 
+const TALK = `export default async function main(ctx) {
+  const cdp = new URL(ctx.env.SLICC_CDP_URL);
+  const conn = await ctx.net.connect({ port: Number(ctx.argv[1]) });
+  const hello = ctx.argv[1] === '7000' ? 'hello' : [
+    'GET ' + cdp.pathname + ' HTTP/1.1', 'Host: ' + cdp.host, 'Connection: Upgrade',
+    'Upgrade: websocket', 'Sec-WebSocket-Version: 13',
+    'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==', '', '',
+  ].join('\\r\\n');
+  await conn.writable.getWriter().write(new TextEncoder().encode(hello));
+  const reader = conn.readable.getReader();
+  let said = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      said += new TextDecoder().decode(value);
+    }
+  } catch {}
+  await ctx.write(1, new TextEncoder().encode(said));
+  return 0;
+}`;
+
+for (const [what, port, serve] of [
+  ['a facade', 7000, (client, hook) => client.serveFacade('api', hook)],
+  ['CDP', 9222, (client, hook) => client.serveCdp(hook)],
+])
+  test(
+    `a client serves ${what} to a program; a loss cuts it off, and the next client can serve it again`,
+    TIMEOUT,
+    async (t) => {
+      const page = { facades: { api: { port: 7000 } } };
+      const { connect, lose, ask } = await served(t, { page });
+      let client = await connect();
+      await client.fs.mkdir('/node_modules/talk');
+      const manifest = {
+        name: 'talk',
+        slicc: { commands: { talk: { abi: 'js', module: 'm.mjs' } } },
+      };
+      await client.fs.writeFile('/node_modules/talk/package.json', JSON.stringify(manifest));
+      await client.fs.writeFile('/node_modules/talk/m.mjs', TALK);
+      for (const _ of [1, 2]) {
+        const opened = Promise.withResolvers();
+        let closed = 0;
+        await serve(client, async () => {
+          const conn = { send() {}, close: () => closed++, onmessage: null };
+          setTimeout(() => {
+            conn.onmessage?.(port === 7000 ? new TextEncoder().encode('served') : '{"served":1}');
+            setTimeout(opened.resolve, 50);
+          }, 20);
+          return conn;
+        });
+        const talking = ask({ op: 'run', argv: ['talk', String(port)], options: {} });
+        await within(opened.promise, 3000);
+        lose();
+        const { result, error } = await within(talking, 5000);
+        assert.equal(error, undefined);
+        assert.match(new TextDecoder().decode(result.stdout), /served/);
+        await within(client.closed);
+        assert.equal(closed, 1);
+        client = await within(connect());
+      }
+    }
+  );
+
 for (const [what, port, hello] of [
   ['a facade', 7000, 'hello'],
   [
@@ -236,6 +305,47 @@ for (const [what, port, hello] of [
   );
 
 test(
+  'a folder of the page fails at once at a loss, and is asked for again when the storage is back',
+  TIMEOUT,
+  async (t) => {
+    const host = memoryHost(serveHostfsPort);
+    t.after(() => host.close());
+    let grants = 0;
+    const grant = async () => {
+      grants++;
+      return host.grant();
+    };
+    const { connect, lose, ask } = await served(t, { page: { hostfs: true }, grant });
+    const first = await connect();
+    await first.fs.mkdir('/mnt/h');
+    const spec = { type: 'hostfs', source: 'project', target: '/mnt/h', options: {} };
+    assert.equal((await ask({ op: 'mount', spec })).error, undefined);
+    await first.fs.writeFile('/mnt/h/f', 'kept');
+    assert.equal(grants, 1);
+    lose({ down: 300 });
+    await pause(100);
+    assert.equal(grants, 1);
+    const client = await within(connect());
+    const began = performance.now();
+    const text = async () => {
+      for (;;) {
+        try {
+          return await client.fs.readText('/mnt/h/f');
+        } catch (err) {
+          assert.ok(['ENOMEDIUM', 'ENOTCONN'].includes(err.code), err.message);
+          await pause(20);
+        }
+      }
+    };
+    assert.equal(await within(text(), 5000), 'kept');
+    assert.ok(performance.now() - began < 5000);
+    assert.equal(grants, 2);
+    await client.fs.writeFile('/mnt/h/f', 'and written');
+    assert.equal(await client.fs.readText('/mnt/h/f'), 'and written');
+  }
+);
+
+test(
   'a kernel that has no such layer keeps one lock for all its clients, and says nothing',
   TIMEOUT,
   async (t) => {
@@ -288,11 +398,22 @@ test(
       await pause(10);
     };
     await open();
+    const folder = new MessageChannel();
+    for (const port of [folder.port1, folder.port2]) t.after(() => port.close());
+    const released = [];
+    serveHostfsPort(folder.port1, {
+      capabilities: {},
+      token: 'folder',
+      call: async (op, { fh }) => (op === 'open' ? { fh: 7 } : void released.push([op, fh])),
+    });
+    folder.port2.postMessage({ id: 1, op: 'call', name: 'open', body: { path: 'f' } });
+    await new Promise((resolve) => folder.port2.once('message', resolve));
     const { readable } = await kernel.dial({ port: 80 });
     const reading = readable.getReader().read();
     worker.say({ cut: true });
     await within(assert.rejects(reading, { code: 'ECONNRESET' }));
     assert.deepEqual(ended.sort(), ['cdp', 'facade']);
+    assert.deepEqual(released, [['release', 7]]);
     await open();
     assert.equal(ended.length, 2);
     worker.say({ cut: true });

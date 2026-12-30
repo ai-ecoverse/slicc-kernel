@@ -51,7 +51,7 @@ import {
 import { quiet, signalField } from './kernel/signals.ts';
 import type { PendingMedium } from './launcher.ts';
 import type { MediumHandle } from './mount/fsa.ts';
-import type { HostfsGrantHook, HostfsGrantOptions } from './mount/hostfs.ts';
+import { type HostfsGrantHook, type HostfsGrantOptions, stopHostfsPorts } from './mount/hostfs.ts';
 import type { HostfsMountOrigin, PageMountEntry } from './mount/hostfs-origins.ts';
 import type { MountSpec } from './mount/mount-fs.ts';
 import type { ProcessMountPolicy, ProcessMountRequest } from './mount/syscall.ts';
@@ -617,6 +617,7 @@ const cutter =
   (dials: { reset(why: string): void }, hosts: ReadonlyArray<{ cut(): void }>) => () => {
     dials.reset('the browser cut the connection');
     for (const host of hosts) host.cut();
+    stopHostfsPorts();
   };
 
 function facadeBridge(specs: FacadeSpecs | undefined) {

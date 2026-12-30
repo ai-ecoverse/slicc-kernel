@@ -1082,12 +1082,16 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
         ...net,
         ...(media ? { media } : {}),
         onMountPending: (medium) => port.postMessage({ medium: crossable(medium) }),
-        ...(await hostfsHooks(deps, req, name, askGrant)),
+        ...(await hostfsHooks(deps, req, name, async (source, options) => {
+          await losses.over();
+          return askGrant(source, options);
+        })),
         ...pageHooks(req, port, losses),
         ...mountPolicy(req.processMounts),
         caStore: caStore(deps.metadata ? caDb(req) : false),
       });
       await started.prepare();
+      lasting?.storage.onLost(() => started.portsCut());
       lasting?.storage.onBack(() => started.reopened());
       void lasting?.storage.gone.then(({ message }) => port.postMessage({ ended: message }));
       supports = await checkedSupport(declared, users, found);

@@ -1050,6 +1050,12 @@ const errorOf = (err: unknown) => ({
   message: (err as Error | null)?.message ?? String(err),
 });
 
+const served = new Set<() => void>();
+
+export function stopHostfsPorts(): void {
+  for (const stop of [...served]) stop();
+}
+
 export function serveHostfsPort(port: MessagePort, transport: HostfsTransport): () => void {
   const watches = new Map<number, AbortController>();
   const handles = new Set<number>();
@@ -1130,6 +1136,7 @@ export function serveHostfsPort(port: MessagePort, transport: HostfsTransport): 
   };
   const stop = () => {
     stopped = true;
+    served.delete(stop);
     port.removeEventListener('message', listener as (event: MessageEvent) => void);
     port.removeEventListener('close', stop);
     for (const watch of watches.values()) watch.abort();
@@ -1139,15 +1146,36 @@ export function serveHostfsPort(port: MessagePort, transport: HostfsTransport): 
   port.addEventListener('message', listener as (event: MessageEvent) => void);
   port.addEventListener('close', stop);
   port.start();
+  served.add(stop);
   return stop;
 }
 
-export function grantConnect(hook: HostfsGrantHook, liveness: PortLiveness = {}): HostfsConnect {
+export class CutPorts {
+  private readonly open = new Set<PortTransport>();
+
+  add(transport: PortTransport): PortTransport {
+    for (const each of this.open) if (each.gone) this.open.delete(each);
+    this.open.add(transport);
+    return transport;
+  }
+
+  cut(): void {
+    for (const each of this.open) each.fail("the browser cut the folder's port");
+    this.open.clear();
+  }
+}
+
+export function grantConnect(
+  hook: HostfsGrantHook,
+  liveness: PortLiveness = {},
+  ports?: CutPorts
+): HostfsConnect {
   return async (source, options) => {
     const grant = await hook(source, options);
     if (typeof grant !== 'object' || !grant || !('port' in grant))
       throw fsError('EINVAL', 'a hostfs grant is { port, token?, capabilities? }');
-    return new PortTransport(grant, liveness);
+    const transport = new PortTransport(grant, liveness);
+    return ports?.add(transport) ?? transport;
   };
 }
 
