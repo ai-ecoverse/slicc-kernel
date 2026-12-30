@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fingerprint, models, run, verdict } from './models.mjs';
 
@@ -23,6 +26,23 @@ test(`docs/models still has every required model: ${REQUIRED.join(', ')}`, () =>
     [],
     'a required model is gone: retire or rename it in REQUIRED in test/integration/models.test.mjs with it'
   );
+});
+
+test("a model that the checker refuses or can't evaluate fails with the checker's message", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-models-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const checked = async (next, broken) => {
+    const [file, cfg] = ['M.tla', 'M.cfg'].map((name) => join(dir, name));
+    const lines = ['---- MODULE M ----', 'EXTENDS Naturals', 'VARIABLE x', 'Init == x = 0'];
+    await writeFile(file, [...lines, `Next == ${next}`, '====', ''].join('\n'));
+    await writeFile(cfg, 'INIT Init\nNEXT Next\n');
+    const config = { file: cfg, broken };
+    return verdict(config, await run({ file }, config));
+  };
+  assert.equal(await checked("x' = 1 - x", false), null);
+  assert.match(await checked("x' = Missing", false), /^setup-error: .*Missing/);
+  assert.match(await checked("x' = Missing", true), /^did not break \(setup-error: .*Missing.*\)$/);
+  assert.match(await checked('x\' = x + "a"', false), /^error: .*integer.*"a"$/);
 });
 
 for (const model of models()) {
