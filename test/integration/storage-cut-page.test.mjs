@@ -81,7 +81,7 @@ test('with the handles of WebKit, two tabs go on while handles, databases and bl
   assert.deepEqual(
     await sh(
       other,
-      'cd /root/w; cat jsx? jsx?? jsy? jsy??; echo; cat py* thread* | wc -c; ls | grep new; :'
+      'cd /root/w; cat jsx? jsx?? jsy? jsy??; echo; cat py* thread* | wc -c; for f in *.new; do test ! -e "$f" || echo "$f"; done'
     ),
     ok(`${js}${js}\n${80 * 72000}\n`)
   );
