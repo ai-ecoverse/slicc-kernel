@@ -42,13 +42,15 @@
    An older kernel takes no turns: then Gone doesn't hold (BrokenLimitOlder), and that is the limit. The
    rest does (Older), so no file is lost.
 
-   Left out: the folder above F, which another tab can move away between Look and Move; if it makes
+   Left out: the end of the browser's storage process: whole() then begins again (again), and a move()
+   that was cut is finished (StorageCut). The folder above F, which another tab can move away between Look and Move; if it makes
    one at the old name, the file lands there. The copy of a folder's files in a rename (copyBytes), which
    takes no turns, as its journal would do it again. Pages that write around the kernel. A power loss.
    The owner, mode and number, which belong to the name and which no step here touches.
 
    Code (compared with this model; `npm run models -- --stamp WriteAside` after comparing again):
-     src/fs/write-aside.ts WriteAside.whole eaacca0e
+     src/fs/write-aside.ts WriteAside.whole 75667544
+     src/fs/write-aside.ts WriteAside.stored 2fa97514
      src/fs/write-aside.ts WriteAside.inPlace 3f542c4d
      src/fs/write-aside.ts WriteAside.aside b12d5872
      src/fs/write-aside.ts ReadGate.run 831910f4
@@ -62,7 +64,7 @@
      src/fs/opfs.ts OpfsFs.placed 4c346e20
      src/fs/opfs.ts OpfsFs.ending cbec5e4d
      src/fs/opfs.ts OpfsFs.endingAt 9c82b1a3
-     src/fs/opfs.ts OpfsFs.positionedAt 8d3d87b1
+     src/fs/opfs.ts OpfsFs.positionedAt 70c2bfd3
      src/fs/opfs.ts OpfsFs.lengthening e798ed4b
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.copyBytes 0c6a6240

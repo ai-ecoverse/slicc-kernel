@@ -281,6 +281,11 @@ export class RemoteWatch {
     this.post({ hello: this.tab, renames: true, keeps: true });
   }
 
+  greetAgain(): void {
+    this.post({ hello: this.tab, renames: true, keeps: true });
+    this.emit({ paths: [], trees: ['/'], content: true });
+  }
+
   private marked(): Promise<void> {
     return new Promise<void>((resolve) => {
       void this.locks?.request(holdsMarker(this.name, this.tab), () => {

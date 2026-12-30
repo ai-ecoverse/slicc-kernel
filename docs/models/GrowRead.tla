@@ -72,7 +72,7 @@
      src/fs/opfs.ts accessed 203db6b3
      src/fs/opfs.ts cutBack cc8a2b66
      src/fs/opfs.ts positioned 2669c0c0
-     src/fs/opfs.ts OpfsFs.positionedAt 8d3d87b1
+     src/fs/opfs.ts OpfsFs.positionedAt 70c2bfd3
      src/fs/opfs.ts OpfsFs.lengthening e798ed4b
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.readFileBuffer 93c3fd92

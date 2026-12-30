@@ -37,6 +37,7 @@ export interface Source {
 export interface AsideHost {
   locks: LockManagerLike | undefined;
   folder(again: boolean): Promise<FileSystemDirectoryHandle>;
+  again?: (<T>(op: () => Promise<T>) => Promise<T>) | undefined;
 }
 
 export interface AsideSteps {
@@ -136,7 +137,15 @@ export class WriteAside {
     this.host = host;
   }
 
-  async whole(place: Place, source: Source, steps: AsideSteps): Promise<void> {
+  again<T>(op: () => Promise<T>): Promise<T> {
+    return this.host.again ? this.host.again(op) : op();
+  }
+
+  whole(place: Place, source: Source, steps: AsideSteps): Promise<void> {
+    return this.again(() => this.stored(place, source, steps));
+  }
+
+  private async stored(place: Place, source: Source, steps: AsideSteps): Promise<void> {
     const file = (await placed(place)) as SyncFile;
     const { size } = await file.getFile();
     if (source.size === 0 || (size === 0 && source.size <= IN_PLACE_BYTES)) {

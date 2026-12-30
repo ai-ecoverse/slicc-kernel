@@ -1,0 +1,473 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import 'fake-indexeddb/auto';
+import { lastingRoot } from '../../src/fs/lasting-meta.ts';
+import { openMeta } from '../../src/fs/meta.ts';
+import { OpfsFs } from '../../src/fs/opfs.ts';
+import { IN_PLACE_BYTES } from '../../src/fs/write-aside.ts';
+import { cutStorage } from './cut-storage.mjs';
+import { webkitDisk } from './webkit-opfs.mjs';
+
+const HIDDEN = '/.slicc-unlinked';
+const OLD = 'old '.repeat(100);
+const SMALL = 'small '.repeat(50);
+const LARGE = 'large '.repeat(IN_PLACE_BYTES / 4);
+const bytes = (text) => new TextEncoder().encode(text);
+const text = (data) => new TextDecoder().decode(data);
+
+async function tabOn(disk, name, channel = `slicc-kernel-dirs:${name}`) {
+  const tab = disk.tab();
+  const storage = cutStorage(tab.root, { factory: disk.idb });
+  const { storage: lasting, meta } = await lastingRoot(
+    { top: storage.top, locks: tab.locks, factory: storage.factory },
+    name,
+    channel
+  );
+  const fs = new OpfsFs(lasting.root(), meta, channel, {
+    ranged: true,
+    aside: true,
+    locks: tab.locks,
+  });
+  fs.trackOwners();
+  await fs.peers().joined();
+  return { fs, storage, lasting, tab, meta };
+}
+
+async function seen(disk, name) {
+  const meta = await openMeta(name, disk.idb);
+  const fs = new OpfsFs(disk.tab().root, meta);
+  fs.trackOwners();
+  const found = {};
+  const walk = async (dir) => {
+    for (const [each, st] of await fs.readdirStat(dir)) {
+      const path = `${dir === '/' ? '' : dir}/${each}`;
+      if (path === HIDDEN && (await fs.readdir(path)).length === 0) continue;
+      const what = st.isDirectory ? 'folder' : text(await fs.readFileBuffer(path));
+      found[path] = `${st.uid} ${(st.mode & 0o777).toString(8)} ${what}`;
+      if (st.isDirectory) await walk(path);
+    }
+  };
+  await walk('/');
+  meta.close();
+  return found;
+}
+
+const OWNER = { uid: 1000, gid: 1000, mode: 0o640 };
+
+async function prepared() {
+  const disk = webkitDisk();
+  disk.idb = new (await import('fake-indexeddb')).IDBFactory();
+  const name = `cut-${crypto.randomUUID()}`;
+  const tab = await tabOn(disk, name);
+  const { fs } = tab;
+  await fs.mkdir('/d');
+  await fs.writeFile('/d/old', OLD, OWNER);
+  await fs.writeFile('/d/other', SMALL, { ...OWNER, uid: 1001 });
+  await fs.mkdir('/tree');
+  await fs.mkdir('/tree/in');
+  await fs.writeFile('/tree/in/f', SMALL, OWNER);
+  await fs.writeFile('/tree/g', OLD, OWNER);
+  await fs.mkdir('/empty');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  return { ...tab, disk, name };
+}
+
+const CALLS = {
+  'reads a file': async (fs) => assert.equal(text(await fs.readFileBuffer('/d/old')), OLD),
+  'reads a part': async (fs) =>
+    assert.equal(text(await fs.pread('/d/old', 4, 8)), OLD.slice(4, 12)),
+  'lists a folder': async (fs) =>
+    assert.deepEqual((await fs.readdirStat('/tree')).map(([name]) => name).sort(), ['g', 'in']),
+  'writes a new file': (fs) => fs.writeFile('/d/new', SMALL, OWNER),
+  'writes a new large file': (fs) => fs.writeFile('/d/new', LARGE, OWNER),
+  'replaces the content': (fs) => fs.writeFile('/d/old', SMALL),
+  'empties a file': (fs) => fs.writeFile('/d/old', ''),
+  'writes inside a file': (fs) => fs.pwrite('/d/old', 4, bytes('NEW!')),
+  'writes past the end': (fs) => fs.pwrite('/d/old', OLD.length - 2, bytes('and more')),
+  appends: (fs) => fs.append('/d/old', bytes('.'), { alone: true }),
+  'cuts a file': (fs) => fs.truncate('/d/old', 10),
+  'copies a file': (fs) => fs.copyFile('/d/old', '/d/copy', {}),
+  'makes a folder': (fs) => fs.mkdir('/d/made'),
+  'makes a file only once': (fs) => fs.createExclusive('/d/once', OWNER),
+  'renames a file': (fs) => fs.rename('/d/old', '/moved'),
+  'renames a file onto another': (fs) => fs.rename('/d/old', '/d/other'),
+  'renames a folder': (fs) => fs.rename('/tree', '/d/tree'),
+  'renames a folder onto an empty one': (fs) => fs.rename('/tree', '/empty'),
+  'removes a file': (fs) => fs.rm('/d/old'),
+  'removes a folder': (fs) => fs.rm('/empty', { recursive: false }),
+  'removes a tree': (fs) => fs.rm('/tree', { recursive: true }),
+  'changes the mode': (fs) => fs.chmod('/d/old', 0o600),
+  'makes a link': (fs) => fs.symlink('old', '/d/link'),
+};
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+async function once(call, plan) {
+  const { fs, storage, disk, name, tab } = await prepared();
+  storage.plan(...plan);
+  let error;
+  try {
+    await call(fs);
+  } catch (err) {
+    error = err;
+  }
+  const { steps, names, cuts } = storage.state;
+  await settled();
+  storage.plan();
+  tab.end();
+  return { error, steps, names, cuts, after: await seen(disk, name) };
+}
+
+const CUTS = [{ done: false }, { done: true }, { done: false, late: 5 }, { done: true, late: 5 }];
+
+for (const [what, call] of Object.entries(CALLS))
+  test(`${what}: the storage breaks at every step, and the call still does the whole work once`, {
+    timeout: 120_000,
+  }, async () => {
+    const plain = await once(call, []);
+    assert.ifError(plain.error);
+    assert.ok(plain.steps > 0);
+    for (const cut of CUTS)
+      for (let at = 1; at <= plain.steps; at++) {
+        const run = await once(call, [{ at, ...cut }]);
+        const where = `step ${at} (${plain.names[at - 1]}) ${JSON.stringify(cut)}`;
+        assert.ifError(run.error && new Error(where, { cause: run.error }));
+        assert.equal(run.cuts, 1, where);
+        assert.deepEqual(run.after, plain.after, where);
+      }
+  });
+
+async function pair() {
+  const first = await prepared();
+  const second = await tabOn(first.disk, first.name);
+  await first.fs.peers().joined();
+  const cut = async (options = {}) => {
+    second.storage.cut();
+    await second.lasting.live();
+    return options;
+  };
+  return { ...first, peer: second, cut };
+}
+
+const stepNamed = async (call, wanted, count = 1) => {
+  const { fs, storage, tab, peer } = await pair();
+  storage.plan();
+  await call(fs);
+  const { names } = storage.state;
+  for (const each of [tab, peer.tab]) each.end();
+  let at = -1;
+  for (let n = 0; n < count; n++) at = names.indexOf(wanted, at + 1);
+  assert.notEqual(at, -1, `${wanted} in ${names}`);
+  return at + 1;
+};
+
+const content = (disk, path) => disk.text(path);
+
+const PEER = [
+  [
+    'a file that another tab makes at the name of a removed one stays',
+    (fs) => fs.rm('/d/old'),
+    'removeEntry',
+    async ({ peer }) => peer.fs.writeFile('/d/old', 'from the peer'),
+    async ({ disk, fs }) => {
+      assert.equal(content(disk, '/d/old'), 'from the peer');
+      assert.equal(text(await fs.readFileBuffer('/d/old')), 'from the peer');
+    },
+  ],
+  [
+    'a file that another tab makes at the old name of a renamed one stays, and the rename is done',
+    (fs) => fs.rename('/d/old', '/moved'),
+    'move',
+    async ({ peer }) => peer.fs.createExclusive('/d/old', { uid: 7, gid: 7, mode: 0o600 }),
+    async ({ disk, name }) => {
+      assert.equal(content(disk, '/d/old'), '');
+      const found = await seen(disk, name);
+      assert.equal(found['/moved'], `1000 640 ${OLD}`);
+      assert.equal(found['/d/old'], '7 600 ');
+    },
+  ],
+  [
+    'if a page has put other files at both names of a renamed file by then, the rename fails with EIO and leaves them',
+    (fs) => fs.rename('/d/old', '/moved'),
+    'move',
+    async ({ peer }) => {
+      const { root } = peer.tab;
+      await (await root.getDirectoryHandle('d')).getFileHandle('old', { create: true });
+      const access = await (await root.getFileHandle('moved')).createSyncAccessHandle();
+      access.write(bytes('page'), { at: 0 });
+      access.close();
+    },
+    async ({ disk }) => {
+      assert.equal(content(disk, '/d/old'), '');
+      assert.equal(content(disk, '/moved'), `page${OLD.slice(4)}`);
+    },
+    'EIO',
+  ],
+  [
+    'a tree that is still there is not removed again',
+    (fs) => fs.rm('/tree', { recursive: true }),
+    'removeEntry',
+    async ({ peer }) => {
+      await peer.fs.mkdir('/tree');
+      await peer.fs.writeFile('/tree/peer', 'from the peer');
+    },
+    async ({ disk }) => assert.equal(content(disk, '/tree/peer'), 'from the peer'),
+    'EIO',
+  ],
+  [
+    'a mode that another tab sets after the cut is not set back',
+    (fs) => fs.chmod('/d/old', 0o600),
+    'readwrite done',
+    async ({ peer }) => peer.fs.chmod('/d/old', 0o644),
+    async ({ disk, name }) =>
+      assert.equal((await seen(disk, name))['/d/old'].slice(0, 9), '1000 644 '),
+  ],
+];
+
+for (const [what, call, step, act, check, code] of PEER)
+  test(`with a second tab: ${what}`, { timeout: 60_000 }, async () => {
+    const at = await stepNamed(call, step);
+    const tabs = await pair();
+    const { fs, storage, tab, peer, cut } = tabs;
+    storage.plan({ at, done: true, down: 150 });
+    const running = call(fs);
+    while (storage.state.cuts === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+    await cut();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await act(tabs);
+    if (code) await assert.rejects(running, { code });
+    else await running;
+    await settled();
+    await check(tabs);
+    for (const each of [tab, peer.tab]) each.end();
+  });
+
+test('the storage breaks again and again, also while it is opened again', {
+  timeout: 60_000,
+}, async () => {
+  const call = (fs) => fs.rename('/tree', '/empty');
+  const plain = await once(call, []);
+  for (const every of [17, 23, 29]) {
+    const run = await once(call, [{ at: every, every, done: every % 2 === 0 }]);
+    assert.ifError(run.error);
+    assert.ok(run.cuts >= 2, `${run.cuts} losses`);
+    assert.deepEqual(run.after, plain.after);
+  }
+  const rename = await once(CALLS['renames a file'], []);
+  const moves = rename.names.indexOf('move') + 1;
+  for (const done of [false, true])
+    for (let next = 1; next <= 9; next++) {
+      const run = await once(CALLS['renames a file'], [
+        { at: moves, done },
+        { at: moves + next, done: false },
+        { at: moves + 2 * next, done: true },
+      ]);
+      assert.ifError(run.error);
+      assert.equal(run.cuts, 3);
+      assert.deepEqual(run.after, rename.after);
+    }
+  const { fs, storage, tab, disk } = await prepared();
+  storage.plan();
+  const writing = fs.writeFile('/d/new', LARGE);
+  for (let n = 0; n < 5; n++) {
+    storage.cut({ down: 5 });
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  await writing;
+  assert.equal(disk.text('/d/new'), LARGE);
+  tab.end();
+});
+
+test('a program that is told ENOSPC because of the loss gets its bytes stored instead', async () => {
+  const { fs, storage, tab, disk } = await prepared();
+  storage.plan();
+  await fs.pwrite('/d/old', OLD.length, bytes('+'));
+  const at = storage.state.names.indexOf('sync write') + 1;
+  storage.plan({ at, full: true });
+  await fs.pwrite('/d/old', OLD.length + 1, bytes('+'));
+  assert.equal(storage.state.cuts, 1);
+  assert.equal(disk.text('/d/old'), `${OLD}++`);
+  tab.end();
+});
+
+test('while the storage is away, calls wait; after ten seconds they fail with EIO, and work again later', {
+  timeout: 60_000,
+}, async () => {
+  const { fs, storage, tab, disk } = await prepared();
+  await fs.stat('/tree/g');
+  await fs.rm('/tree/g');
+  storage.cut({ down: 12_000 });
+  const began = Date.now();
+  await Promise.all([
+    assert.rejects(fs.writeFile('/d/old', 'late'), { code: 'EIO', message: /has not come back/ }),
+    assert.rejects(fs.chmod('/d/other', 0o600), { code: 'EIO' }),
+  ]);
+  assert.ok(Date.now() - began >= 10_000);
+  assert.equal(disk.text('/d/old'), OLD);
+  await fs.writeFile('/d/old', 'later');
+  assert.equal(disk.text('/d/old'), 'later');
+  await fs.writeFile('/tree/g', 'new');
+  assert.equal((await fs.stat('/tree/g')).uid, 0);
+  tab.end();
+});
+
+test('a kernel ends if a page deletes its metadata, and does not hold the page up', async () => {
+  const { fs, storage, lasting, tab, name } = await prepared();
+  await new Promise((resolve, reject) => {
+    const request = storage.raw.deleteDatabase(name);
+    request.onsuccess = resolve;
+    request.onblocked = () => reject(new Error('blocked'));
+  });
+  await assert.rejects(fs.chmod('/d/old', 0o600), { code: 'EIO', message: /emptied/ });
+  assert.match((await lasting.gone).message, /emptied/);
+  tab.end();
+});
+
+test('a kernel without metadata of its own goes on too', async () => {
+  const disk = webkitDisk();
+  const storage = cutStorage(disk.tab().root);
+  const { storage: lasting, meta } = await lastingRoot({ top: storage.top }, false);
+  assert.equal(meta, undefined);
+  const fs = new OpfsFs(lasting.root(), undefined, undefined, { ranged: true, aside: true });
+  await fs.writeFile('/f', 'one');
+  storage.cut();
+  await fs.writeFile('/f', LARGE);
+  storage.plan();
+  await fs.rm('/f');
+  await fs.writeFile('/f', LARGE);
+  const at = storage.state.names.indexOf('removeEntry') + 1;
+  storage.plan({ at, done: true });
+  await fs.rm('/f');
+  assert.equal(storage.state.cuts, 1);
+  assert.deepEqual(disk.names(), []);
+});
+
+test('the handles of the root do what those of the browser do', async () => {
+  const disk = webkitDisk();
+  const storage = cutStorage(disk.tab().root, { streams: true });
+  const { storage: lasting } = await lastingRoot({ top: storage.top }, false);
+  const root = lasting.root();
+  const dir = await root.getDirectoryHandle('d', { create: true });
+  const file = await dir.getFileHandle('f', { create: true });
+  const other = await dir.getFileHandle('g', { create: true });
+  const write = async (to, ...chunks) => {
+    const stream = await to.createWritable();
+    for (const chunk of chunks) await stream.write(chunk);
+    return stream;
+  };
+  await (await write(file, 'abcdef')).close();
+  const found = await file.getFile();
+  await (await write(other, found, { type: 'write', position: 1, data: found.slice(4) })).close();
+  assert.equal(disk.text('/d/g'), 'aefdef');
+  const cut = await write(other, 'xyz');
+  await cut.truncate(1);
+  await cut.close();
+  assert.equal(disk.text('/d/g'), 'x');
+  await (await write(other, 'no')).abort();
+  assert.deepEqual(await Array.fromAsync(dir.keys()), ['f', 'g']);
+  assert.deepEqual(
+    (await Array.fromAsync(dir.entries())).map(([name, { kind }]) => [name, kind]),
+    [
+      ['f', 'file'],
+      ['g', 'file'],
+    ]
+  );
+  assert.equal(await file.isSameEntry(await dir.getFileHandle('f')), true);
+  assert.equal(await file.isSameEntry(dir), false);
+  assert.deepEqual(await root.resolve(file), ['d', 'f']);
+  assert.equal(await dir.resolve(root), null);
+  assert.equal((await lasting.adopt(await storage.top())).name, '');
+  const stream = await write(other, 'lost');
+  storage.cut();
+  await assert.rejects(stream.write('more'), { name: 'NotReadableError' });
+  await stream.abort();
+  assert.equal(disk.text('/d/g'), 'x');
+  await assert.rejects(dir.getFileHandle('none'), { name: 'NotFoundError' });
+});
+
+test('a kernel ends if its storage came back empty, or its locks are gone', async () => {
+  const emptied = await prepared();
+  emptied.storage.state.emptied = true;
+  emptied.storage.cut();
+  assert.match((await emptied.lasting.gone).message, /emptied this kernel's storage/);
+  await assert.rejects(emptied.fs.readFileBuffer('/d/old'), { code: 'EIO', message: /emptied/ });
+  emptied.tab.end();
+  const unlocked = await prepared();
+  unlocked.tab.end();
+  await settled();
+  unlocked.storage.cut();
+  assert.match((await unlocked.lasting.gone).message, /locks/);
+});
+
+test('what another tab changed while the storage was away is seen, even if its message was lost', async () => {
+  const { fs, storage, tab, disk, name } = await prepared();
+  assert.equal((await fs.stat('/d/old')).mode & 0o777, 0o640);
+  const heard = [];
+  fs.remoteChanges((change) => heard.push(change));
+  const meta = await openMeta(name, disk.idb);
+  const silent = new OpfsFs(disk.tab().root, meta);
+  await silent.chmod('/d/old', 0o604);
+  await silent.rm('/d/other');
+  meta.close();
+  storage.cut();
+  assert.equal((await fs.stat('/d/old')).mode & 0o777, 0o604);
+  assert.equal(await fs.exists('/d/other'), false);
+  assert.ok(heard.some(({ trees }) => trees.includes('/')));
+  tab.end();
+});
+
+test('a file that was opened before the loss can be read, unless it has changed', async () => {
+  const { fs, storage, lasting, tab } = await prepared();
+  const file = await (
+    await (await lasting.root().getDirectoryHandle('d')).getFileHandle('old')
+  ).getFile();
+  const part = file.slice(4, 8);
+  storage.cut();
+  assert.equal(text(await part.arrayBuffer()), OLD.slice(4, 8));
+  assert.equal(await file.text(), OLD);
+  storage.cut();
+  await fs.writeFile('/d/old', 'other');
+  await assert.rejects(part.arrayBuffer(), { name: 'NotReadableError' });
+  tab.end();
+});
+
+for (const [what, call, moves] of [
+  ['saves a large file', (fs) => fs.writeFile('/d/old', LARGE), { '/d/old': `1000 640 ${LARGE}` }],
+  [
+    'renames a file onto another',
+    (fs) => fs.rename('/d/old', '/d/other'),
+    { '/d/old': undefined, '/d/other': `1000 640 ${OLD}` },
+  ],
+])
+  test(`${what}: if the tab ends too before the storage is back, the next start has the old or the new state`, {
+    timeout: 120_000,
+  }, async () => {
+    const before = await once(() => undefined, []);
+    const { steps } = await once(call, []);
+    const wanted = { ...before.after, ...moves };
+    for (const path of Object.keys(wanted)) if (wanted[path] === undefined) delete wanted[path];
+    const found = new Set();
+    for (const done of [false, true])
+      for (let at = 1; at <= steps; at++) {
+        const { fs, storage, tab, disk, name } = await prepared();
+        storage.plan({ at, done, down: 1e9 });
+        let ended = false;
+        const running = call(fs).then(
+          () => ended,
+          () => ended
+        );
+        while (storage.state.cuts === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+        ended = true;
+        tab.end();
+        const next = await tabOn(disk, name);
+        await next.fs.reconcile();
+        const after = await seen(disk, name);
+        for (const path of Object.keys(after)) if (path.startsWith(HIDDEN)) delete after[path];
+        next.tab.end();
+        const isOld = JSON.stringify(after) === JSON.stringify(before.after);
+        if (!isOld) assert.deepEqual(after, wanted, `step ${at}, done: ${done}`);
+        found.add(isOld);
+        void running;
+      }
+    assert.deepEqual([...found].sort(), [false, true]);
+  });

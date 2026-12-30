@@ -626,21 +626,31 @@ export class IndexedDbMeta implements MetaStore {
     if (this.removing.size > 0) void this.flushRemoves().catch(() => undefined);
   }
 
-  private flushRemoves(): Promise<void> {
+  private async flushRemoves(): Promise<void> {
     clearTimeout(this.removeTimer);
     this.removeTimer = undefined;
     const batch = this.removing;
-    if (batch.size === 0) return Promise.resolve();
-    this.removing = new Map();
-    const [transaction, store] = this.transaction('readwrite');
-    for (const [path, seen] of batch) {
-      const request = store.get(path);
-      request.onsuccess = () => {
-        if (request.result && JSON.stringify(request.result) === seen) store.delete(path);
-      };
+    if (batch.size === 0) return;
+    try {
+      const [transaction, store] = this.transaction('readwrite');
+      this.removing = new Map();
+      for (const [path, seen] of batch) {
+        const request = store.get(path);
+        request.onsuccess = () => {
+          if (request.result && JSON.stringify(request.result) === seen) store.delete(path);
+        };
+      }
+      const paths = [...batch.keys()];
+      await settle(transaction, () => void this.channel.postMessage({ paths }));
+    } catch (err) {
+      const { back } = err as { back?: Promise<unknown> };
+      if (!back) throw err;
+      this.removing = new Map([...batch, ...this.removing]);
+      back.then(
+        () => this.settleRemoves(),
+        () => undefined
+      );
     }
-    const paths = [...batch.keys()];
-    return settle(transaction, () => void this.channel.postMessage({ paths }));
   }
 
   async links(dir: string): Promise<MetaEntry[]> {

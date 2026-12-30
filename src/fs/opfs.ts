@@ -27,6 +27,7 @@ import {
 } from './handed-rights.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
 import { KeptRights, type Rights } from './kept-rights.ts';
+import type { LastingRoot } from './lasting.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
@@ -849,6 +850,8 @@ export class OpfsFs implements KernelFs {
     } = {}
   ) {
     this.root = root;
+    const { lasting } = root as LastingRoot;
+    lasting?.onBack(() => this.reopened());
     this.onDisk = options.onDisk === true;
     this.recordCopy = options.recordCopy;
     const Names = this.onDisk ? SpelledMap : PathMap;
@@ -873,6 +876,7 @@ export class OpfsFs implements KernelFs {
       this.aside = new WriteAside({
         locks: this.locks,
         folder: (again) => this.hiddenFolder(again),
+        again: lasting && ((op) => lasting.again(op)),
       });
     this.lockPrefix = `slicc-excl:${channel ?? ''}:`;
     this.appendPrefix = `slicc-append:${escapeRoot(channel ?? '')}:`;
@@ -1114,7 +1118,8 @@ export class OpfsFs implements KernelFs {
       if (access.getSize === undefined || access.getSize() >= end) return accessed(access, op);
       await this.lengthening(target, 'exclusive', async () => accessed(access, op));
     };
-    if (this.aside) return this.there(target).then((file) => positioned(file, op, store, true));
+    if (this.aside)
+      return this.aside.again(async () => positioned(await this.there(target), op, store, true));
     const apart = () => this.streamed(target, handle, () => positioned(handle, op, store, growing));
     if (this.heldFiles.size === 0) return apart();
     return this.heldFiles.use(target, store).then((used) => (used ? undefined : apart()));
@@ -2133,6 +2138,12 @@ export class OpfsFs implements KernelFs {
     this.dirs.forgetTree(path);
     this.files.forgetTree(path);
     this.absent.forgetTree(path);
+  }
+
+  private reopened(): void {
+    this.forget('/');
+    this.remote?.greetAgain();
+    void this.orphans().catch(nothing);
   }
 
   private missed(path: string): void {

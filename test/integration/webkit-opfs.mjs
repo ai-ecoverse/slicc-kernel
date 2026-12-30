@@ -15,12 +15,16 @@ export function webkitDisk(shared = sharedLocks()) {
   const nodes = new Map([['', { kind: 'directory' }]]);
   const open = new Map();
   const streams = [];
-  let clock = Date.now();
+  let last = 0;
+  const tick = () => {
+    last = Math.max(last + 1, Date.now());
+    return last;
+  };
 
   const has = (path, kind) => nodes.get(path)?.kind === kind;
   const under = (path) => [...nodes.keys()].filter((at) => at.startsWith(`${path}/`));
   const stored = (path, bytes) => {
-    nodes.set(path, { kind: 'file', bytes, lastModified: ++clock });
+    nodes.set(path, { kind: 'file', bytes, lastModified: tick() });
   };
 
   function liveFile(path, name, { bytes }, read) {
@@ -92,7 +96,7 @@ export function webkitDisk(shared = sharedLocks()) {
       const node = nodes.get(path);
       open.set(path, node);
       mine.add(path);
-      const put = (bytes) => Object.assign(node, { bytes, lastModified: ++clock });
+      const put = (bytes) => Object.assign(node, { bytes, lastModified: tick() });
       const sized = (size) => {
         const next = new Uint8Array(size);
         next.set(node.bytes.subarray(0, size));

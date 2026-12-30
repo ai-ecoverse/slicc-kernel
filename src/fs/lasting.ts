@@ -1,0 +1,555 @@
+import type { LockManagerLike } from './remote.ts';
+import { fsError } from './types.ts';
+
+export const BACK_MS = 10_000;
+const TRY_MS = 50;
+const TRY_MAX_MS = 1000;
+const AGAIN = 2;
+
+export type LastingHandle = LastingFile | LastingDirectory;
+type Native = FileSystemFileHandle | FileSystemDirectoryHandle;
+type Movable = Native & { move(dir: FileSystemDirectoryHandle, name: string): Promise<void> };
+type SyncFile = FileSystemFileHandle & {
+  createSyncAccessHandle(options?: object): Promise<object>;
+};
+
+interface Stamp {
+  size: number;
+  lastModified: number;
+}
+
+interface Moved {
+  kind: Native['kind'];
+  from: string;
+  to: string;
+  stamp: Stamp | undefined;
+}
+
+export interface Link {
+  readonly root: FileSystemDirectoryHandle;
+  readonly db: IDBDatabase | undefined;
+}
+
+export type LastingRoot = FileSystemDirectoryHandle & { lasting?: LastingStorage };
+
+export interface LastingOptions {
+  top(): Promise<FileSystemDirectoryHandle>;
+  open?: (() => Promise<IDBDatabase>) | undefined;
+  locks?: LockManagerLike | undefined;
+  alone?: (() => Promise<boolean>) | undefined;
+}
+
+const CERTAIN = new Set([
+  'NotFoundError',
+  'TypeMismatchError',
+  'InvalidModificationError',
+  'NoModificationAllowedError',
+  'NotAllowedError',
+  'NotSupportedError',
+  'TypeError',
+]);
+
+const nameOf = (err: unknown) => String((err as { name?: unknown } | null)?.name);
+const coded = (err: unknown) => typeof (err as { code?: unknown } | null)?.code === 'string';
+const unclear = (path: string) =>
+  fsError('EIO', `${path}: the browser's storage was cut off, and another tab was at work there`);
+const partsOf = (path: string) => path.split('/').filter(Boolean);
+
+const same = (a: Stamp, b: Stamp) => a.size === b.size && a.lastModified === b.lastModified;
+
+async function stampOf(found: Native | undefined): Promise<Stamp | undefined> {
+  if (found?.kind !== 'file') return undefined;
+  const { size, lastModified } = await found.getFile();
+  return { size, lastModified };
+}
+
+function there<T>(lookup: Promise<T>): Promise<T | undefined> {
+  return lookup.catch((err: unknown) => {
+    if (nameOf(err) === 'NotFoundError' || nameOf(err) === 'TypeMismatchError') return undefined;
+    throw err;
+  });
+}
+
+export function isOpen(db: IDBDatabase): boolean {
+  try {
+    db.transaction([]);
+    return true;
+  } catch (err) {
+    return nameOf(err) !== 'InvalidStateError';
+  }
+}
+
+export class StorageCut extends Error {
+  readonly back: Promise<unknown>;
+
+  constructor(back: Promise<unknown>) {
+    super("the browser's storage was cut off");
+    this.back = back;
+    back.catch(() => undefined);
+  }
+}
+
+export class StorageGone extends Error {
+  readonly code = 'EIO';
+}
+
+async function walk(root: FileSystemDirectoryHandle, path: string, kind: Native['kind']) {
+  const parts = partsOf(path);
+  const name = parts.pop();
+  let dir = root;
+  for (const part of parts) dir = await dir.getDirectoryHandle(part);
+  if (name === undefined) return dir;
+  return kind === 'file' ? dir.getFileHandle(name) : dir.getDirectoryHandle(name);
+}
+
+const look = async (link: Link, path: string, kinds: readonly Native['kind'][]) => {
+  for (const kind of kinds) {
+    const found = await there<Native>(walk(link.root, path, kind));
+    if (found) return found;
+  }
+  return undefined;
+};
+
+export class LastingStorage {
+  private readonly options: LastingOptions;
+  readonly id = crypto.randomUUID();
+  private link: Link | undefined;
+  private opening: Promise<Link>;
+  private readonly asked = new WeakMap<Link, { now: Promise<boolean>; next?: Promise<boolean> }>();
+  private readonly checks: Array<(link: Link) => Promise<void>> = [];
+  private readonly listeners: Array<() => void> = [];
+  private readonly over = Promise.withResolvers<StorageGone>();
+  readonly gone: Promise<StorageGone> = this.over.promise;
+
+  private constructor(options: LastingOptions) {
+    this.options = options;
+    this.opening = this.connect().then((link) => this.use(link));
+  }
+
+  static async start(options: LastingOptions): Promise<LastingStorage> {
+    const storage = new LastingStorage(options);
+    await storage.opening;
+    await storage.keepLock();
+    return storage;
+  }
+
+  root(): FileSystemDirectoryHandle {
+    return new LastingDirectory(this, '', '') as unknown as FileSystemDirectoryHandle;
+  }
+
+  async adopt(handle: FileSystemDirectoryHandle): Promise<FileSystemDirectoryHandle> {
+    const parts = await this.step((link) => link.root.resolve(handle));
+    if (!parts) return handle;
+    const path = parts.map((part) => `/${part}`).join('');
+    return new LastingDirectory(this, path, handle.name) as unknown as FileSystemDirectoryHandle;
+  }
+
+  check(run: (link: Link) => Promise<void>): void {
+    this.checks.push(run);
+  }
+
+  onBack(listener: () => void): void {
+    this.listeners.push(listener);
+  }
+
+  private async keepLock(): Promise<void> {
+    const { locks } = this.options;
+    if (!locks) return;
+    const name = `slicc-storage:${this.id}`;
+    await new Promise<void>((resolve, reject) => {
+      const held = () => {
+        resolve();
+        return new Promise<void>(() => undefined);
+      };
+      locks.request(name, held).catch(reject);
+    });
+    this.check(async () => {
+      const { held = [] } = await locks.query();
+      if (held.some((lock) => lock.name === name)) return;
+      throw new StorageGone("the browser has given this kernel's locks away");
+    });
+  }
+
+  private async connect(): Promise<Link> {
+    const [root, db] = await Promise.all([this.options.top(), this.options.open?.()]);
+    return { root, db };
+  }
+
+  private use(link: Link): Link {
+    this.link = link;
+    link.db?.addEventListener('close', () => this.lost(link));
+    if (link.db && !isOpen(link.db)) this.lost(link);
+    return link;
+  }
+
+  lost(link: Link): void {
+    if (this.link !== link) return;
+    this.link = undefined;
+    this.opening = this.reopen();
+    this.opening.catch(() => undefined);
+  }
+
+  private async reopen(): Promise<Link> {
+    for (let wait = 0; ; wait = Math.min(TRY_MAX_MS, wait * 2 || TRY_MS)) {
+      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      try {
+        const link = await this.connect();
+        for (const check of this.checks) await check(link);
+        if (!(await this.answers(link))) continue;
+        for (const listener of this.listeners) listener();
+        return this.use(link);
+      } catch (err) {
+        if (!(err instanceof StorageGone)) continue;
+        this.over.resolve(err);
+        throw err;
+      }
+    }
+  }
+
+  sure(): Promise<unknown> {
+    return this.step((link) => link.root.resolve(link.root));
+  }
+
+  now(): Link | undefined {
+    return this.link;
+  }
+
+  cut(): StorageCut {
+    return new StorageCut(this.live());
+  }
+
+  live(): Promise<Link> {
+    if (this.link) return Promise.resolve(this.link);
+    const late = Promise.withResolvers<never>();
+    const timer = setTimeout(
+      () => late.reject(fsError('EIO', "the browser's storage has not come back")),
+      BACK_MS
+    );
+    return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(() =>
+      clearTimeout(timer)
+    );
+  }
+
+  private answers(link: Link): Promise<boolean> {
+    const ask = () =>
+      link.root.resolve(link.root).then(
+        (parts) => parts !== null,
+        () => false
+      );
+    const asked = this.asked.get(link);
+    if (!asked) {
+      const now = ask();
+      const mine: { now: Promise<boolean>; next?: Promise<boolean> } = { now };
+      this.asked.set(link, mine);
+      void now.then(() => {
+        if (!mine.next) this.asked.delete(link);
+      });
+      return now;
+    }
+    asked.next ??= asked.now.then(() => {
+      this.asked.delete(link);
+      return this.answers(link);
+    });
+    return asked.next;
+  }
+
+  private async still(link: Link): Promise<boolean> {
+    return this.link === link && (await this.answers(link));
+  }
+
+  async failed(link: Link, err: unknown, sure = CERTAIN): Promise<boolean> {
+    if (coded(err) || sure.has(nameOf(err)) || (await this.still(link))) return true;
+    this.lost(link);
+    return false;
+  }
+
+  async step<T>(op: (link: Link) => Promise<T>, sure?: Set<string>): Promise<T> {
+    for (;;) {
+      const link = await this.live();
+      try {
+        return await op(link);
+      } catch (err) {
+        if (await this.failed(link, err, sure)) throw err;
+      }
+    }
+  }
+
+  async change(
+    op: (link: Link) => Promise<void>,
+    undone: (link: Link, sent: number) => Promise<boolean>
+  ): Promise<void> {
+    let sent: number | undefined;
+    for (;;) {
+      const link = await this.live();
+      try {
+        if (sent !== undefined && !(await undone(link, sent))) return;
+        sent ??= Date.now();
+        await op(link);
+        if (await this.still(link)) return;
+        this.lost(link);
+      } catch (err) {
+        if (await this.failed(link, err)) throw err;
+      }
+    }
+  }
+
+  async again<T>(op: () => Promise<T>): Promise<T> {
+    for (let left = AGAIN; ; left--) {
+      const link = await this.live();
+      try {
+        return await op();
+      } catch (err) {
+        if ((await this.failed(link, err)) || left === 0) throw err;
+      }
+    }
+  }
+
+  private alone(): Promise<boolean> {
+    return this.options.alone?.() ?? Promise.resolve(false);
+  }
+
+  async unmoved(link: Link, moved: Moved, sent: number): Promise<boolean> {
+    const { kind, from, to, stamp } = moved;
+    const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
+    if (!source && target) return false;
+    if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
+    const [mine, theirs] = [await stampOf(source), await stampOf(target)];
+    if (mine && (mine.lastModified < sent || (stamp && same(mine, stamp)))) return true;
+    if (theirs && stamp && same(theirs, stamp)) return false;
+    throw unclear(from);
+  }
+
+  async unremoved(link: Link, path: string, whole: boolean, sent: number): Promise<boolean> {
+    const found = await look(link, path, ['file', 'directory']);
+    if (!found) return false;
+    if ((found.kind === 'directory' && !whole) || (await this.alone())) return true;
+    const now = await stampOf(found);
+    if (!now || now.lastModified === sent) throw unclear(path);
+    return now.lastModified < sent;
+  }
+
+  async stream(
+    open: (link: Link) => Promise<FileSystemWritableFileStream>
+  ): Promise<FileSystemWritableFileStream> {
+    const [link, stream] = await this.step(async (at) => [at, await open(at)] as const);
+    const proved = async <T>(op: Promise<T>, prove = false): Promise<T> => {
+      let failure: unknown;
+      try {
+        const result = await op;
+        if (!prove || (await this.still(link))) return result;
+        this.lost(link);
+      } catch (err) {
+        if (await this.failed(link, err, new Set())) throw err;
+        failure = err;
+      }
+      throw Object.assign(new DOMException('the storage was cut off', 'NotReadableError'), {
+        cause: failure,
+      });
+    };
+    return {
+      write: (chunk: FileSystemWriteChunkType) => proved(stream.write(plain(chunk))),
+      truncate: (size: number) => proved(stream.truncate(size)),
+      close: () => proved(stream.close(), true),
+      abort: () => stream.abort().catch(() => undefined),
+    } as unknown as FileSystemWritableFileStream;
+  }
+}
+
+function plain(chunk: FileSystemWriteChunkType): FileSystemWriteChunkType {
+  if (chunk instanceof LastingBytes) return chunk.file as File;
+  const { data } = chunk as { data?: unknown };
+  if (!(data instanceof LastingBytes)) return chunk;
+  return { ...(chunk as WriteParams), data: data.file as File };
+}
+
+abstract class Lasting<T extends Native> {
+  readonly name: string;
+  readonly lasting: LastingStorage;
+  protected native: { link: Link; handle: T } | undefined;
+  at: string;
+  stamp: Stamp | undefined;
+
+  constructor(storage: LastingStorage, at: string, name: string, link?: Link, handle?: T) {
+    this.lasting = storage;
+    this.at = at;
+    this.name = name;
+    this.native = link && handle && { link, handle };
+  }
+
+  abstract get kind(): T['kind'];
+
+  async on(link: Link): Promise<T> {
+    if (this.native?.link !== link) {
+      const handle = (await walk(link.root, this.at, this.kind)) as T;
+      this.native = { link, handle };
+    }
+    return this.native.handle;
+  }
+
+  async isSameEntry(other: Lasting<Native>): Promise<boolean> {
+    return other.kind === this.kind && other.at === this.at;
+  }
+
+  async move(dir: LastingDirectory, name: string): Promise<void> {
+    const { lasting, at, kind, stamp } = this;
+    const to = `${dir.at}/${name}`;
+    const moved = { kind, from: at, to, stamp };
+    await lasting.change(
+      async (link) => {
+        const [mine, into] = [await this.on(link), await dir.on(link)];
+        await (mine as Native as Movable).move(into, name);
+      },
+      (link, sent) => lasting.unmoved(link, moved, sent)
+    );
+    this.at = to;
+  }
+}
+
+export class LastingFile extends Lasting<FileSystemFileHandle> {
+  get kind(): 'file' {
+    return 'file';
+  }
+
+  getFile(): Promise<File> {
+    return this.lasting.step(async (link) => {
+      const file = await (await this.on(link)).getFile();
+      const bytes = new LastingBytes(this.lasting, this, link, file);
+      this.stamp = bytes.whole;
+      return bytes as unknown as File;
+    });
+  }
+
+  createSyncAccessHandle(options?: object): Promise<object> {
+    return this.lasting.step(async (link) =>
+      ((await this.on(link)) as SyncFile).createSyncAccessHandle(options)
+    );
+  }
+
+  createWritable(options?: FileSystemCreateWritableOptions): Promise<FileSystemWritableFileStream> {
+    return this.lasting.stream(async (link) => (await this.on(link)).createWritable(options));
+  }
+}
+
+const NONE = new Set<string>();
+
+class LastingBytes {
+  readonly name: string;
+  readonly size: number;
+  readonly lastModified: number;
+  file: File | Blob;
+  private readonly storage: LastingStorage;
+  private readonly of: LastingFile;
+  readonly whole: Stamp;
+  private readonly from: number;
+  private link: Link;
+
+  constructor(
+    storage: LastingStorage,
+    of: LastingFile,
+    link: Link,
+    file: File,
+    part: { bytes: Blob; from: number } = { bytes: file, from: 0 }
+  ) {
+    this.storage = storage;
+    this.of = of;
+    this.link = link;
+    this.file = part.bytes;
+    this.from = part.from;
+    this.whole = { size: file.size, lastModified: file.lastModified };
+    this.name = file.name;
+    this.size = part.bytes.size;
+    this.lastModified = file.lastModified;
+  }
+
+  slice(start = 0, end = this.size): Blob {
+    const part = {
+      bytes: this.file.slice(start, end),
+      from: this.from + Math.min(start, this.size),
+    };
+    const { size, lastModified } = this.whole;
+    const file = { name: this.name, size, lastModified } as File;
+    return new LastingBytes(this.storage, this.of, this.link, file, part) as unknown as Blob;
+  }
+
+  arrayBuffer(): Promise<ArrayBuffer> {
+    return this.storage.step(async (link) => {
+      if (this.link !== link) await this.renew(link);
+      return this.file.arrayBuffer();
+    }, NONE);
+  }
+
+  async text(): Promise<string> {
+    return new TextDecoder().decode(await this.arrayBuffer());
+  }
+
+  private async renew(link: Link): Promise<void> {
+    const file = await (await this.of.on(link)).getFile();
+    const { whole } = this;
+    if (!same(file, whole)) throw new DOMException(`${this.name} has changed`, 'NotReadableError');
+    this.file = this.size === whole.size ? file : file.slice(this.from, this.from + this.size);
+    this.link = link;
+  }
+}
+
+export class LastingDirectory extends Lasting<FileSystemDirectoryHandle> {
+  get kind(): 'directory' {
+    return 'directory';
+  }
+
+  private child(link: Link, handle: Native): LastingHandle {
+    const at = `${this.at}/${handle.name}`;
+    return handle.kind === 'file'
+      ? new LastingFile(this.lasting, at, handle.name, link, handle)
+      : new LastingDirectory(this.lasting, at, handle.name, link, handle);
+  }
+
+  getFileHandle(name: string, options?: FileSystemGetFileOptions): Promise<LastingHandle> {
+    return this.lasting.step(async (link) =>
+      this.child(link, await (await this.on(link)).getFileHandle(name, options))
+    );
+  }
+
+  getDirectoryHandle(
+    name: string,
+    options?: FileSystemGetDirectoryOptions
+  ): Promise<LastingHandle> {
+    return this.lasting.step(async (link) =>
+      this.child(link, await (await this.on(link)).getDirectoryHandle(name, options))
+    );
+  }
+
+  removeEntry(name: string, options?: FileSystemRemoveOptions): Promise<void> {
+    const { lasting } = this;
+    const at = `${this.at}/${name}`;
+    return lasting.change(
+      async (link) => (await this.on(link)).removeEntry(name, options),
+      (link, sent) => lasting.unremoved(link, at, options?.recursive === true, sent)
+    );
+  }
+
+  async resolve(other: Lasting<Native>): Promise<string[] | null> {
+    if (other.at !== this.at && !other.at.startsWith(`${this.at}/`)) return null;
+    return partsOf(other.at.slice(this.at.length));
+  }
+
+  async *keys(): AsyncGenerator<string> {
+    yield* await this.lasting.step(async (link) => {
+      const names: string[] = [];
+      for await (const name of (await this.on(link)).keys()) names.push(name);
+      return names;
+    });
+  }
+
+  async *values(): AsyncGenerator<LastingHandle> {
+    yield* await this.lasting.step(async (link) => {
+      const found: LastingHandle[] = [];
+      for await (const each of (await this.on(link)).values())
+        found.push(this.child(link, each as Native));
+      return found;
+    });
+  }
+
+  async *entries(): AsyncGenerator<[string, LastingHandle]> {
+    for await (const each of this.values()) yield [each.name, each];
+  }
+}
