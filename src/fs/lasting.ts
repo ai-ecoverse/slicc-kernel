@@ -1,9 +1,8 @@
+import { WakingLimits } from '../waking-limit.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 
 export const BACK_MS = 10_000;
-const TICK_MS = 500;
-const ASLEEP_MS = 3000;
 const TRY_MS = 50;
 const TRY_MAX_MS = 1000;
 const AGAIN = 2;
@@ -67,25 +66,6 @@ function there<T>(lookup: Promise<T>): Promise<T | undefined> {
   });
 }
 
-function afterAwake(ms: number, awake: () => Promise<unknown>, run: () => void): () => void {
-  let stopped = false;
-  const count = async () => {
-    for (let left = ms; left > 0; ) {
-      const began = performance.now();
-      await new Promise((resolve) => setTimeout(resolve, TICK_MS));
-      if (stopped) return;
-      await Promise.allSettled([awake()]);
-      const took = performance.now() - began;
-      left = took > ASLEEP_MS ? ms : left - took;
-    }
-    if (!stopped) run();
-  };
-  void count();
-  return () => {
-    stopped = true;
-  };
-}
-
 export function isOpen(db: IDBDatabase): boolean {
   try {
     db.transaction([]);
@@ -129,6 +109,7 @@ const look = async (link: Link, path: string, kinds: readonly Native['kind'][]) 
 export class LastingStorage {
   private readonly options: LastingOptions;
   readonly id = crypto.randomUUID();
+  private readonly limits: WakingLimits;
   private link: Link | undefined;
   private opening: Promise<Link>;
   private readonly asked = new WeakMap<Link, { now: Promise<boolean>; next?: Promise<boolean> }>();
@@ -139,6 +120,7 @@ export class LastingStorage {
 
   private constructor(options: LastingOptions) {
     this.options = options;
+    this.limits = new WakingLimits({ tidy: true, locks: options.locks });
     this.opening = this.connect().then((link) => this.use(link));
   }
 
@@ -237,11 +219,10 @@ export class LastingStorage {
   live(): Promise<Link> {
     if (this.link) return Promise.resolve(this.link);
     const late = Promise.withResolvers<never>();
-    const awake = async () => this.options.locks?.query();
-    const stop = afterAwake(BACK_MS, awake, () =>
+    const limit = this.limits.limited(BACK_MS, () =>
       late.reject(fsError('EIO', "the browser's storage has not come back"))
     );
-    return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(stop);
+    return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(limit.stop);
   }
 
   private answers(link: Link): Promise<boolean> {

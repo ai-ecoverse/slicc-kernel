@@ -1,4 +1,4 @@
-import { lockManager } from './fs/remote.ts';
+import { type LockManagerLike, lockManager } from './fs/remote.ts';
 
 const TICK_MS = 1000;
 const ASLEEP_MS = 3000;
@@ -19,12 +19,14 @@ interface Waiting {
 export class WakingLimits {
   private readonly waiting = new Set<Waiting>();
   private readonly tidy: boolean;
+  private readonly locks: LockManagerLike | undefined;
   private ticking = false;
   private ticked = 0;
   private endTick: (() => void) | undefined;
 
-  constructor({ tidy = false } = {}) {
-    this.tidy = tidy;
+  constructor(options: { tidy?: boolean; locks?: LockManagerLike | undefined } = {}) {
+    this.tidy = options.tidy === true;
+    this.locks = options.locks;
   }
 
   limited(ms: number, expired: () => void): WakingLimit {
@@ -66,7 +68,8 @@ export class WakingLimits {
     while (this.waiting.size > 0) {
       await this.tick();
       const [oldest] = this.waiting;
-      if (oldest && oldest.since < this.ticked) await Promise.allSettled([lockManager()?.query()]);
+      if (oldest && oldest.since < this.ticked)
+        await Promise.allSettled([(this.locks ?? lockManager())?.query()]);
       const now = performance.now();
       const asleep = now - this.ticked > ASLEEP_MS;
       for (const each of this.waiting) {
