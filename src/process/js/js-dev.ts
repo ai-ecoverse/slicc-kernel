@@ -7,6 +7,7 @@ import {
   DEVICE_NAME,
   type DeviceMetaChange,
   type DeviceNodeInfo,
+  TERMINAL_PATH,
 } from '../../kernel/devices.ts';
 import type { DeviceMeta } from '../../kernel/fd-table.ts';
 import { PROC_FD_DIR_MODE, type ProcOwner } from '../../kernel/proc-info.ts';
@@ -281,10 +282,8 @@ export function* devStat(abs: string, follow: boolean): DevStep<SyncFsBridgeStat
 
 export function* devMeta(abs: string, follow: boolean, change: DeviceMetaChange): DevStep<boolean> {
   if (!abs.startsWith('/dev/')) return false;
-  if (
-    'mtimeMs' in change &&
-    (abs === '/dev/ptmx' || DEVICES.includes(abs.slice(5)) || /^\/dev\/pts\/\d+$/.test(abs))
-  ) {
+  const builtin = abs === '/dev/ptmx' || DEVICES.includes(abs.slice(5)) || TERMINAL_PATH.test(abs);
+  if (builtin || (abs === '/dev/tty' && !('mtimeMs' in change))) {
     yield { op: 'fd-dev-meta', path: abs, ...change };
     return true;
   }
