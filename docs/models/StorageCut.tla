@@ -30,7 +30,8 @@
    stored twice. Kept: what P made stays. Fresh: once A has reopened, it goes on with no cached row that P
    has changed. Heard: nor without news of P. Live: A answers in the end.
 
-   Left out: a move() whose hidden file is only half: the file is filled and flushed before, and
+   Left out: reading. WebKit asks for the size of a File later and answers 0 if the process has ended, so
+   a 0 counts only after an answer as in Prove (file). A move() whose hidden file is only half: the file is filled and flushed before, and
    whole() begins again with a new one if that is cut (again). Several steps at once: the locks and
    gates that order them are held meanwhile. A stream, which can't be written again and fails with EIO.
    The rename of a folder while another tab makes one at its old name: that is EIO too (unclear). Files of
@@ -40,18 +41,19 @@
      src/fs/lasting.ts LastingStorage.change 65c0790f
      src/fs/lasting.ts LastingStorage.step fa352617
      src/fs/lasting.ts LastingStorage.again 13be9735
+     src/fs/lasting.ts LastingStorage.file e838054e
      src/fs/lasting.ts LastingStorage.failed 6f6a52d3
      src/fs/lasting.ts LastingStorage.still e5c3b3f0
      src/fs/lasting.ts LastingStorage.answers d99bb16e
      src/fs/lasting.ts LastingStorage.lost 576e482e
      src/fs/lasting.ts LastingStorage.reopen e9c885b8
      src/fs/lasting.ts LastingStorage.live 0cec14a6
-     src/fs/lasting.ts LastingStorage.unmoved a071d591
-     src/fs/lasting.ts LastingStorage.unremoved fbabef77
+     src/fs/lasting.ts LastingStorage.unmoved 2d7a24a9
+     src/fs/lasting.ts LastingStorage.unremoved 0fb590d4
      src/fs/lasting-meta.ts LastingDb.mark bef041c0
      src/fs/lasting-meta.ts LastingDb.committed f37167bf
-     src/fs/lasting-meta.ts LastingDb.transaction ca067c17
-     src/fs/lasting-meta.ts LastingDb.watched 5d72a906
+     src/fs/lasting-meta.ts LastingDb.transaction a94c6b66
+     src/fs/lasting-meta.ts LastingDb.watched dbfd8d5e
      src/fs/lasting-meta.ts repeated 09ecefdf
      src/fs/opfs.ts OpfsFs.reopened 2b2e0854
      src/fs/remote.ts RemoteWatch.greetAgain ed800e59

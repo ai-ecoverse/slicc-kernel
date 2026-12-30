@@ -1,4 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
 import 'fake-indexeddb/auto';
 import { attachKernel } from '../../dist/node.js';
@@ -148,3 +152,45 @@ test('a client goes on while the storage breaks again and again', TIMEOUT, async
   }
   await client.close();
 });
+
+const FILES = 120;
+const content = (i) => (i % 9 === 0 ? `// ${i} ${'x'.repeat(IN_PLACE_BYTES)}\n` : `// file ${i}\n`);
+
+async function packed() {
+  const dir = await mkdtemp(join(tmpdir(), 'slicc-cut-'));
+  await mkdir(join(dir, 'package'));
+  await writeFile(join(dir, 'package/package.json'), '{"name":"many","version":"1.0.0"}');
+  for (let i = 0; i < FILES; i++) await writeFile(join(dir, `package/f${i}.js`), content(i));
+  execFileSync('tar', ['czf', join(dir, 'm.tgz'), '-C', dir, 'package']);
+  const bytes = await readFile(join(dir, 'm.tgz'));
+  await rm(dir, { recursive: true, force: true });
+  return bytes;
+}
+
+test(
+  'what pnpm installs while the storage breaks is whole, also a copy of an earlier install',
+  TIMEOUT,
+  async () => {
+    const { kernel, storage } = await cutKernel();
+    for (const name of ['wasm-bash', 'wasm-coreutils', 'wasm-tls-engine', 'wasi-pnpm'])
+      await install(kernel, name);
+    await kernel.writeFile('/srv/m.tgz', await packed());
+    for (const [home, every] of [
+      ['a', 211],
+      ['b', 97],
+      ['c', 151],
+    ]) {
+      storage.plan({ at: every, every, grows: 40, done: home === 'b' });
+      const add = `mkdir -p /home/${home} && cd /home/${home} && echo {} > package.json && pnpm add file:/srv/m.tgz`;
+      const r = await kernel.run(['bash', '-c', add], { cwd: '/' });
+      assert.equal(r.status, 0, r.stdout + r.stderr);
+      assert.ok(storage.state.cuts > 3, `${storage.state.cuts} losses`);
+      storage.plan();
+      for (let i = 0; i < FILES; i++) {
+        const found = await kernel.readFile(`/home/${home}/node_modules/many/f${i}.js`);
+        assert.equal(new TextDecoder().decode(found), content(i), `f${i}.js in ${home}`);
+      }
+    }
+    assert.deepEqual(storage.state.uncaught, []);
+  }
+);

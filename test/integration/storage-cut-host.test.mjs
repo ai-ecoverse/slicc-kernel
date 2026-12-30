@@ -407,6 +407,22 @@ test('the other databases of a kernel are opened again', async (t) => {
   assert.deepEqual({ ...left, root: left.root.at }, { ...cut, root: '/drive' });
   assert.equal(await records.refused(folder), true);
   assert.deepEqual((await cas.get('me')).cert, ca.cert);
+  const record = { ...folder, token: 't', type: 'hostfs', options: {}, origin: { kind: 'page' } };
+  const newer = { cert: new Uint8Array([2]) };
+  await records.keep(record);
+  for (const [at, change] of [
+    [3, () => records.keep({ ...record, token: 'u' })],
+    [1, () => cas.swap('me', ca, newer)],
+  ]) {
+    storage.plan({ at });
+    await assert.rejects(change());
+    assert.equal(storage.state.names[at - 1], 'got');
+    assert.deepEqual(storage.state.uncaught, []);
+    await change();
+  }
+  assert.deepEqual((await cas.get('me')).cert, newer.cert);
+  assert.equal(await records.get('t'), undefined);
+  await records.refuse(folder);
   storage.cut();
   storage.state.refuses = 1;
   await assert.rejects(records.refused(folder), { name: 'UnknownError' });

@@ -1,3 +1,13 @@
+import { isOpen } from './lasting.ts';
+
+export function unlessClosed(db: IDBDatabase, ask: () => unknown): void {
+  try {
+    ask();
+  } catch (err) {
+    if (isOpen(db)) throw err;
+  }
+}
+
 export function keptOpen(open: () => Promise<IDBDatabase>): () => Promise<IDBDatabase> {
   let opened: Promise<IDBDatabase> | undefined;
   const again = () => {

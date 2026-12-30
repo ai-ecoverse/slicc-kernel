@@ -25,6 +25,27 @@ const REPEATED = [
   'all',
 ] as const;
 
+type Store = Pick<IDBObjectStore, 'get' | 'getAll' | 'count' | 'put' | 'delete' | 'index'>;
+
+function guarded(store: IDBObjectStore, db: IDBDatabase): Store {
+  const ask = <T>(run: () => IDBRequest<T>): IDBRequest<T> => {
+    try {
+      return run();
+    } catch (err) {
+      if (isOpen(db)) throw err;
+      return {} as IDBRequest<T>;
+    }
+  };
+  return {
+    get: (key) => ask(() => store.get(key)),
+    getAll: (range) => ask(() => store.getAll(range)),
+    count: (range) => ask(() => store.count(range)),
+    put: (row) => ask(() => store.put(row)),
+    delete: (key) => ask(() => store.delete(key)),
+    index: (name) => store.index(name),
+  };
+}
+
 type Mark = MetaEntry & { cut: readonly number[] };
 
 function asked<T>(request: IDBRequest<T>): Promise<T> {
@@ -75,7 +96,7 @@ class LastingDb {
     return this.storage.step(async (link) => (await this.marked(link))?.cut.includes(n) === true);
   }
 
-  private mark(store: IDBObjectStore, n: number): void {
+  private mark(store: Store, n: number): void {
     const put = (before: readonly number[]) =>
       store.put({ path: this.key, cut: [...before.filter((each) => this.unsure.has(each)), n] });
     if (this.unsure.size === 0) put([]);
@@ -99,7 +120,7 @@ class LastingDb {
       throw this.storage.cut();
     }
     const n = mode === 'readwrite' ? ++this.count : undefined;
-    if (n !== undefined) this.mark(real.objectStore(store), n);
+    if (n !== undefined) this.mark(guarded(real.objectStore(store), db), n);
     return this.watched(link, real, n);
   }
 
@@ -108,7 +129,7 @@ class LastingDb {
       oncomplete: null as (() => void) | null,
       onabort: null as (() => void) | null,
       error: null as Error | null,
-      objectStore: (name: string) => real.objectStore(name),
+      objectStore: (name: string) => guarded(real.objectStore(name), link.db as IDBDatabase),
       abort: () => real.abort(),
     };
     const settle = (error?: Error | null) => {

@@ -1,4 +1,4 @@
-import { keptOpen } from '../../fs/kept-open.ts';
+import { keptOpen, unlessClosed } from '../../fs/kept-open.ts';
 import { certificate, type DistinguishedName, ipv6, pem, randomSerial } from './x509.ts';
 export interface CaRecord {
   key: CryptoKey;
@@ -48,14 +48,15 @@ export function indexedDbCaStore(dbName = 'slicc-realm-ca'): CaStore {
       return (await request(store.get(owner))) as CaRecord | undefined;
     },
     async swap(owner, expected, record) {
-      const tx = (await open()).transaction('ca', 'readwrite');
+      const db = await open();
+      const tx = db.transaction('ca', 'readwrite');
       const store = tx.objectStore('ca');
       let stored = record;
       const read = store.get(owner);
       read.onsuccess = () => {
         const current = read.result as CaRecord | undefined;
         const kept = winner(current, expected, record);
-        if (kept === record) store.put(record, owner);
+        if (kept === record) unlessClosed(db, () => store.put(record, owner));
         else stored = kept as CaRecord;
       };
       await new Promise<void>((resolve, reject) => {

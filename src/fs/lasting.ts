@@ -51,17 +51,12 @@ const CERTAIN = new Set([
 
 const nameOf = (err: unknown) => String((err as { name?: unknown } | null)?.name);
 const coded = (err: unknown) => typeof (err as { code?: unknown } | null)?.code === 'string';
+const cutOff = (name: string) => new DOMException('the storage was cut off', name);
 const unclear = (path: string) =>
   fsError('EIO', `${path}: the browser's storage was cut off, and another tab was at work there`);
 const partsOf = (path: string) => path.split('/').filter(Boolean);
 
 const same = (a: Stamp, b: Stamp) => a.size === b.size && a.lastModified === b.lastModified;
-
-async function stampOf(found: Native | undefined): Promise<Stamp | undefined> {
-  if (found?.kind !== 'file') return undefined;
-  const { size, lastModified } = await found.getFile();
-  return { size, lastModified };
-}
 
 function there<T>(lookup: Promise<T>): Promise<T | undefined> {
   return lookup.catch((err: unknown) => {
@@ -257,6 +252,17 @@ export class LastingStorage {
     return this.link === link && (await this.answers(link));
   }
 
+  async file(link: Link, handle: FileSystemFileHandle): Promise<[File, Stamp]> {
+    const file = await handle.getFile();
+    const { size, lastModified } = file;
+    if (size === 0 && !(await this.still(link))) throw cutOff('UnknownError');
+    return [file, { size, lastModified }];
+  }
+
+  private async stampOf(link: Link, found: Native | undefined): Promise<Stamp | undefined> {
+    return found?.kind === 'file' ? (await this.file(link, found))[1] : undefined;
+  }
+
   async failed(link: Link, err: unknown, sure = CERTAIN): Promise<boolean> {
     if (coded(err) || sure.has(nameOf(err)) || (await this.still(link))) return true;
     this.lost(link);
@@ -313,7 +319,7 @@ export class LastingStorage {
     const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
     if (!source && target) return false;
     if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
-    const [mine, theirs] = [await stampOf(source), await stampOf(target)];
+    const [mine, theirs] = [await this.stampOf(link, source), await this.stampOf(link, target)];
     if (mine && (mine.lastModified < sent || (stamp && same(mine, stamp)))) return true;
     if (theirs && stamp && same(theirs, stamp)) return false;
     throw unclear(from);
@@ -323,7 +329,7 @@ export class LastingStorage {
     const found = await look(link, path, ['file', 'directory']);
     if (!found) return false;
     if ((found.kind === 'directory' && !whole) || (await this.alone())) return true;
-    const now = await stampOf(found);
+    const now = await this.stampOf(link, found);
     if (!now || now.lastModified === sent) throw unclear(path);
     return now.lastModified < sent;
   }
@@ -342,9 +348,7 @@ export class LastingStorage {
         if (await this.failed(link, err, new Set())) throw err;
         failure = err;
       }
-      throw Object.assign(new DOMException('the storage was cut off', 'NotReadableError'), {
-        cause: failure,
-      });
+      throw Object.assign(cutOff('NotReadableError'), { cause: failure });
     };
     return {
       write: (chunk: FileSystemWriteChunkType) => proved(stream.write(plain(chunk))),
@@ -412,8 +416,8 @@ export class LastingFile extends Lasting<FileSystemFileHandle> {
 
   getFile(): Promise<File> {
     return this.lasting.step(async (link) => {
-      const file = await (await this.on(link)).getFile();
-      const bytes = new LastingBytes(this.lasting, this, link, file);
+      const [file, stamp] = await this.lasting.file(link, await this.on(link));
+      const bytes = new LastingBytes(this.lasting, this, link, file, stamp);
       this.stamp = bytes.whole;
       return bytes as unknown as File;
     });
@@ -447,28 +451,27 @@ class LastingBytes {
     storage: LastingStorage,
     of: LastingFile,
     link: Link,
-    file: File,
-    part: { bytes: Blob; from: number } = { bytes: file, from: 0 }
+    file: File | Blob,
+    whole: Stamp,
+    [from, to] = [0, whole.size]
   ) {
     this.storage = storage;
     this.of = of;
     this.link = link;
-    this.file = part.bytes;
-    this.from = part.from;
-    this.whole = { size: file.size, lastModified: file.lastModified };
-    this.name = file.name;
-    this.size = part.bytes.size;
-    this.lastModified = file.lastModified;
+    this.file = file;
+    this.from = from;
+    this.whole = whole;
+    this.name = of.name;
+    this.size = to - from;
+    this.lastModified = whole.lastModified;
   }
 
   slice(start = 0, end = this.size): Blob {
-    const part = {
-      bytes: this.file.slice(start, end),
-      from: this.from + Math.min(start, this.size),
-    };
-    const { size, lastModified } = this.whole;
-    const file = { name: this.name, size, lastModified } as File;
-    return new LastingBytes(this.storage, this.of, this.link, file, part) as unknown as Blob;
+    const [from, to] = [Math.min(start, this.size), Math.min(end, this.size)];
+    const range = [this.from + from, this.from + Math.max(from, to)] as [number, number];
+    const part = this.file.slice(from, Math.max(from, to));
+    const { storage, of, link, whole } = this;
+    return new LastingBytes(storage, of, link, part, whole, range) as unknown as Blob;
   }
 
   arrayBuffer(): Promise<ArrayBuffer> {
@@ -483,9 +486,9 @@ class LastingBytes {
   }
 
   private async renew(link: Link): Promise<void> {
-    const file = await (await this.of.on(link)).getFile();
+    const [file, now] = await this.storage.file(link, await this.of.on(link));
     const { whole } = this;
-    if (!same(file, whole)) throw new DOMException(`${this.name} has changed`, 'NotReadableError');
+    if (!same(now, whole)) throw new DOMException(`${this.name} has changed`, 'NotReadableError');
     this.file = this.size === whole.size ? file : file.slice(this.from, this.from + this.size);
     this.link = link;
   }

@@ -74,6 +74,10 @@ async function prepared() {
 
 const CALLS = {
   'reads a file': async (fs) => assert.equal(text(await fs.readFileBuffer('/d/old')), OLD),
+  'reads a file and its size': async (fs) => {
+    const { size } = await fs.stat('/d/old');
+    assert.equal(size, OLD.length);
+  },
   'reads a part': async (fs) =>
     assert.equal(text(await fs.pread('/d/old', 4, 8)), OLD.slice(4, 12)),
   'lists a folder': async (fs) =>
@@ -112,6 +116,7 @@ async function once(call, plan) {
     error = err;
   }
   const { steps, names, cuts } = storage.state;
+  assert.deepEqual(storage.state.uncaught, [], `step ${plan[0]?.at} (${names[plan[0]?.at - 1]})`);
   await settled();
   storage.plan();
   tab.end();
@@ -248,7 +253,7 @@ test('the storage breaks again and again, also while it is opened again', {
   const call = (fs) => fs.rename('/tree', '/empty');
   const plain = await once(call, []);
   for (const every of [17, 23, 29]) {
-    const run = await once(call, [{ at: every, every, done: every % 2 === 0 }]);
+    const run = await once(call, [{ at: every, every, grows: 5, done: every === 23 }]);
     assert.ifError(run.error);
     assert.ok(run.cuts >= 2, `${run.cuts} losses`);
     assert.deepEqual(run.after, plain.after);
@@ -471,3 +476,33 @@ for (const [what, call, moves] of [
       }
     assert.deepEqual([...found].sort(), [false, true]);
   });
+
+test('a guarded move of metadata is done once, whenever the storage breaks', async () => {
+  const moved = async (plan) => {
+    const { storage, meta, tab } = await prepared();
+    storage.plan(...plan);
+    const guard = { paths: ['/d'], accepts: ([row]) => row !== undefined };
+    const left = { path: '/d/old', ino: 7, vacated: true };
+    const done = await meta.moveIfVacant(
+      '/d/old',
+      '/moved',
+      (row) => ({ ...row, path: '/moved' }),
+      left,
+      guard
+    );
+    const { steps, uncaught } = storage.state;
+    assert.deepEqual(uncaught, []);
+    storage.plan();
+    const rows = await meta.fresh(['/moved', '/d/old']);
+    tab.end();
+    return { steps, done, rows: rows.map((row) => [row.uid, row.vacated]) };
+  };
+  const plain = await moved([]);
+  assert.deepEqual(plain.rows, [
+    [1000, undefined],
+    [undefined, true],
+  ]);
+  for (const done of [false, true])
+    for (let at = 1; at <= plain.steps; at++)
+      assert.deepEqual((await moved([{ at, done }])).rows, plain.rows, `step ${at}`);
+});

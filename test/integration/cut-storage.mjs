@@ -39,7 +39,7 @@ async function streamOf(file, { keepExistingData = false } = {}) {
 }
 
 export function cutStorage(disk, { factory = new IDBFactory(), streams = false } = {}) {
-  const state = { steps: 0, names: [], cuts: 0, refuses: 0 };
+  const state = { steps: 0, names: [], cuts: 0, refuses: 0, uncaught: [] };
   let plans = [];
   let current;
 
@@ -112,9 +112,18 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     return made;
   }
 
-  const fileOf = (link, file) => ({
+  const sizeOf = (link, file) => {
+    const plan = link.dead ? undefined : planned('size');
+    if (plan) cut(link, plan);
+    return link.dead ? 0 : file.size;
+  };
+
+  const fileOf = (link, file, known) => ({
     name: file.name,
-    size: file.size,
+    get size() {
+      known ??= sizeOf(link, file);
+      return known;
+    },
     lastModified: file.lastModified,
     slice: (...args) => fileOf(link, file.slice(...args)),
     arrayBuffer: () =>
@@ -212,13 +221,36 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     real.onabort = () => {
       if (!link.dead) end('onabort', real.error);
     };
+    const answering = (request) => {
+      let handler;
+      Object.defineProperty(request, 'onsuccess', {
+        set: (given) => {
+          handler = given;
+        },
+      });
+      request.addEventListener('success', (event) => {
+        if (!handler) return;
+        const plan = link.dead ? undefined : planned('got');
+        if (plan) cut(link, plan);
+        try {
+          handler.call(request, event);
+        } catch (err) {
+          state.uncaught.push(err);
+        }
+      });
+      return request;
+    };
     const writes = (store) =>
       new Proxy(store, {
         get(target, name) {
           const value = Reflect.get(target, name, target);
           if (typeof value !== 'function') return value;
+          if (/^(get|getAll|count|openCursor)$/.test(name))
+            return (...args) =>
+              link.dead && !link.told ? {} : answering(value.apply(target, args));
           if (name !== 'put' && name !== 'delete') return value.bind(target);
           return (...args) => {
+            if (link.dead && !link.told) return {};
             const request = value.apply(target, args);
             const plan = link.dead ? undefined : planned(name);
             if (plan) queueMicrotask(() => cut(link, plan));

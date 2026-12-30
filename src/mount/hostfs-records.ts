@@ -1,4 +1,4 @@
-import { keptOpen } from '../fs/kept-open.ts';
+import { keptOpen, unlessClosed } from '../fs/kept-open.ts';
 import type { UsersMode } from '../fs/types.ts';
 import { fsError } from './driver.ts';
 
@@ -78,14 +78,16 @@ function settled<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function endOthers(records: IDBObjectStore, record: HostfsRecord): void {
+function endOthers(db: IDBDatabase, records: IDBObjectStore, record: HostfsRecord): void {
   const each = records.openCursor();
   each.onsuccess = () => {
     const at = each.result;
     if (!at) return;
     const old = at.value as HostfsRecord;
-    if (old.token !== record.token && keyOf(old) === keyOf(record)) at.delete();
-    at.continue();
+    unlessClosed(db, () => {
+      if (old.token !== record.token && keyOf(old) === keyOf(record)) at.delete();
+      at.continue();
+    });
   };
 }
 
@@ -101,23 +103,25 @@ export async function openRecords(name: string, factory: IDBFactory): Promise<Ho
   await database();
   const read = async (store: string, key: string) =>
     settled((await database()).transaction(store).objectStore(store).get(key));
-  const write = async (change: (records: IDBObjectStore, refusals: IDBObjectStore) => void) => {
+  const write = async (
+    change: (records: IDBObjectStore, refusals: IDBObjectStore, db: IDBDatabase) => void
+  ) => {
     const db = await database();
     return new Promise<void>((resolve, reject) => {
       const tx = db.transaction([RECORDS, REFUSALS], 'readwrite', { durability: 'strict' });
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error);
-      change(tx.objectStore(RECORDS), tx.objectStore(REFUSALS));
+      change(tx.objectStore(RECORDS), tx.objectStore(REFUSALS), db);
     });
   };
   return {
     get: (token) => read(RECORDS, token) as Promise<HostfsRecord | undefined>,
     keep: (record) =>
-      write((records, refusals) => {
+      write((records, refusals, db) => {
         records.put(record, record.token);
         if (record.origin.kind !== 'page') return;
         refusals.delete(keyOf(record));
-        endOthers(records, record);
+        endOthers(db, records, record);
       }),
     drop: (token) => write((records) => void records.delete(token)),
     refused: async (folder) => (await read(REFUSALS, keyOf(folder))) === true,
