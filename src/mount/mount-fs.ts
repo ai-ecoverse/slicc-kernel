@@ -2314,6 +2314,7 @@ class MountFs implements KernelFs {
       await unsettled.settle(unasked.id, true);
       throw err;
     }
+    await unsettled.made(unasked);
   }
 
   private shown(path: string, st: FsStat): FsStat {

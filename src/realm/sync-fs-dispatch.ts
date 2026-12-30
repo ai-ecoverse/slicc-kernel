@@ -235,7 +235,7 @@ function madeBy(entry: SyncFsTokenEntry, mode: number): NewOwner {
 function askedLater(entry: SyncFsTokenEntry, { settles, token }: SyncFsRequest, owner: NewOwner) {
   const shared = ((owner.mode ?? 0) & 0o077) !== 0;
   return settles && entry.settles && shared
-    ? { ...owner, unasked: { id: settles, by: token } }
+    ? { ...owner, unasked: { id: settles, by: token, ended: () => !resolveSyncFsToken(token) } }
     : owner;
 }
 
