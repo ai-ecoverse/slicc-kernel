@@ -19,7 +19,8 @@
    as they were (FixTook for the row of the old name). A folder's row names no tab, so that is for the start.
      Make(n)        a file at n; the row there is left as it is, so a mark gives its number, but a row that
                     is still there usually goes, so that the file has the number of its path again, or, if that is
-                    on a file elsewhere (taken), a fresh one (prepareCreation, newRecord)
+                    on a file elsewhere (taken), a fresh one (prepareCreation, newRecord). With another tab
+                    open a file that gets a row has a fresh number at once (ownNumber)
      MoveP, MoveM   a file renamed from a to b; MoveP is a stat of a (describe) and the move
      MoveH, MoveG   the same when a's owner and mode aren't those that b has already: before the move
                     (MoveG) b's row takes them (handFile), names a and its number (by, n), and keeps
@@ -83,9 +84,9 @@
      src/fs/meta.ts rowsAfterMove 185fb6a4
      src/fs/meta.ts rowsAfterRemove 2f975b92
      src/fs/meta.ts vacatedAt 82835766
-     src/fs/meta.ts IndexedDbMeta.moveTree cbf4fd83
+     src/fs/meta.ts IndexedDbMeta.moveTree 8171659d
      src/fs/meta.ts IndexedDbMeta.removeFile 63a2051d
-     src/fs/meta.ts IndexedDbMeta.removeNow 11834e94
+     src/fs/meta.ts IndexedDbMeta.removeNow 47eb27f1
      src/fs/kept-rights.ts KeptRights.removed 5ed767c2
      src/fs/kept-rights.ts KeptRights.sweepRows 5800a296
      src/fs/handed-rights.ts handOver cd1f0080
@@ -98,7 +99,8 @@
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
      src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
      src/fs/opfs.ts OpfsFs.moveRecord 092378cc
-     src/fs/opfs.ts OpfsFs.moveBeside 626503db
+     src/fs/opfs.ts OpfsFs.ownNumber 1278d418
+     src/fs/opfs.ts OpfsFs.moveBeside e303c90d
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
@@ -172,7 +174,8 @@ Make(t, n) ==
   /\ ops' = ops + 1
   /\ reached' = IF Reach /\ View(t, n).vac /\ View(t, n).taken THEN reached \cup {"mark"} ELSE reached
   /\ row' \in {row, IF ~Live(row[n]) \/ mem[t][n].on THEN row
-                    ELSE [row EXCEPT ![n] = IF @.taken THEN Mark(Fresh(0), TRUE) ELSE None]}
+                    ELSE [row EXCEPT ![n] = IF @.taken THEN Mark(Fresh(0), TRUE) ELSE None],
+              IF row[n].vac \/ row[n].taken \/ mem[t][n].on THEN row ELSE [row EXCEPT ![n] = Row(Fresh(0), FALSE)]}
   /\ UNCHANGED <<tab, on, carried, kept, mem, refused>>
 
 Landed(r, n, over, fresh) ==

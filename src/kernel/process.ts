@@ -12,6 +12,9 @@ import {
   type Openable,
   openable,
   operationGuard,
+  reachLook,
+  reachNew,
+  reachSame,
   refuseFenced,
   reopenable,
   searchable,
@@ -41,6 +44,9 @@ import {
   normalizePath,
   outdated,
   type Perm,
+  type Reach,
+  type Reaching,
+  reach,
 } from '../fs/types.ts';
 import type { Replacements } from '../fs/unlinked.ts';
 import { joinName } from '../fs/walk.ts';
@@ -2301,7 +2307,8 @@ export class WasmProcess {
           throw new KernelError('ENOTDIR');
         const id = await nodes.identify(path);
         const bound = await this.openedRef(req, fs, path);
-        this.fds.installAt(fd, this.openVfsFile(open, id, fs, bound));
+        const may = await this.opened(req, fs, path);
+        this.fds.installAt(fd, this.openVfsFile(open, id, fs, bound, may));
         if (req.truncate) await this.fds.get(fd).file.stat?.(true);
       }
       if (req.existing && !(await present(fs, path, true))) throw new KernelError('ENOENT');
@@ -2324,7 +2331,9 @@ export class WasmProcess {
     await this.nodes.createExclusive(path, owner, into);
     if (plain !== undefined) await fs.chmod?.(path, plain, true);
     const bound = await this.openedRef(req, fs, path);
-    this.fds.installAt(fd, this.openVfsFile({ ...req, truncate: false }, undefined, fs, bound));
+    const may = await this.opened(req, fs, path, true);
+    const open = { ...req, truncate: false };
+    this.fds.installAt(fd, this.openVfsFile(open, undefined, fs, bound, may));
   }
 
   private async openOrCreate(
@@ -2338,12 +2347,14 @@ export class WasmProcess {
     const { path } = req;
     const there = await present(fs, path, true);
     if (checked !== undefined && there !== checked) return false;
-    const owner = this.creatorOf(req.mode);
+    const owner = { ...this.creatorOf(req.mode), [reach]: reachNew(this.guarded()) };
     const make = () => (claimed ? nodes.createNew(path, owner) : this.createNew(path, owner));
     if (!there && !(await make())) return false;
     const bound = await this.openedRef(req, fs, path);
     const open = { ...req, created: !there || req.created === true };
-    this.fds.installAt(fd, this.openVfsFile(open, await nodes.identify(path), fs, bound));
+    const may = await this.opened(req, fs, path, open.created);
+    const id = await nodes.identify(path);
+    this.fds.installAt(fd, this.openVfsFile(open, id, fs, bound, may));
     try {
       await this.fds.get(fd).file.stat?.(claimed);
     } catch (err) {
@@ -2571,6 +2582,33 @@ export class WasmProcess {
     return st && !st.isDirectory ? st[fileRef] : undefined;
   }
 
+  private sameFile(st: Pick<FsStat, 'ino' | 'dev'>): Reach | undefined {
+    const known = st.dev === undefined && this.claims?.shared() && reachLook(this.guarded());
+    return known ? reachSame(st.ino) : undefined;
+  }
+
+  private sameAs(handle: number | undefined): Reach | undefined {
+    const known = handle === undefined ? undefined : this.handleIdentity?.(handle);
+    return known && !known.mounted && reachLook(this.guarded()) ? reachSame(known.ino) : undefined;
+  }
+
+  private async opened(
+    req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
+    fs: KernelFs | VfsFileFs,
+    path: string,
+    made = req.created === true
+  ): Promise<Reach | undefined> {
+    const g = req.handle === undefined ? this.guarded() : undefined;
+    const look = reachLook(g);
+    if (!g || !look || !this.claims?.shared()) return undefined;
+    const st = (await fs.stat?.(path, { [reach]: look })) as FsStat | undefined;
+    if (!st?.isFile || st.dev !== undefined) return undefined;
+    const want = accessBits(openWants(req.flags, req.truncate));
+    if (made ? st.uid !== g.cred.euid : !permits(g.cred, permOf(st), want, false))
+      throw outdated(path);
+    return reachSame(st.ino);
+  }
+
   private async openPath(
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     marked: string | undefined
@@ -2721,7 +2759,20 @@ export class WasmProcess {
 
   private creatorOf(mode: number | undefined): NewOwner {
     const wanted = mode === undefined ? {} : { mode: mode & 0o7777 & ~this.umask };
-    return { uid: 0, gid: 0, ...wanted, ...this.newOwner(mode), plainCreate: true };
+    return {
+      uid: 0,
+      gid: 0,
+      ...wanted,
+      ...this.newOwner(mode),
+      plainCreate: true,
+      ...(this.straight && { nofollow: true as const }),
+    };
+  }
+
+  private get straight(): boolean {
+    const g = this.guarded();
+    if (this.options.confined !== undefined) return true;
+    return g?.dac.enforcing === true && g.cred.euid !== 0;
   }
 
   private async openProc(
@@ -2768,7 +2819,8 @@ export class WasmProcess {
     req: Extract<FdSyscall, { op: 'fd-open-vfs' }>,
     id?: string,
     fs = this.openedFs(),
-    bound?: object
+    bound?: object,
+    may?: Reach
   ): OpenFile {
     const file = vfsFile(
       fs,
@@ -2785,6 +2837,8 @@ export class WasmProcess {
         ...(!req.orphan && this.mountedIdentity(req.handle)),
         ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
         ...this.staleOf(req.handle),
+        may: may ?? this.sameAs(req.handle),
+        ...(this.straight && { nofollow: true as const }),
       },
       this.nodes
     );
@@ -3862,15 +3916,19 @@ export class WasmProcess {
         ...(req.uid !== undefined ? { uid: req.uid } : {}),
         ...(req.gid !== undefined ? { gid: req.gid } : {}),
       };
-      if (!this.options.owners || !fs.chown || !fs.stat) await this.heldStat(vfs, fs);
-      else await chownAs(fs as KernelFs, this.cred, path, { ...ids, follow: true });
+      const st = await this.heldStat(vfs, fs);
+      if (this.options.owners && fs.chown && fs.stat) {
+        const change = { ...ids, follow: true, ...this.sameHeld(st) };
+        await chownAs(fs as KernelFs, this.cred, path, change);
+      }
       return { ok: true, kind: 'void' };
     }
     const st = await this.heldStat(vfs, fs);
+    const same = this.sameHeld(st);
     if (req.op === 'fd-chmod') {
       if (!fs.chmod) throw new KernelError('ENOSYS');
       const mode = g ? heldChmodMode(g, path, st, req.mode) : req.mode;
-      await fs.chmod(path, mode, req.made === true && this.made.has(st));
+      await fs.chmod(path, mode, req.made === true && this.made.has(st), same);
       return { ok: true, kind: 'void' };
     }
     if (!fs.utimes) throw new KernelError('ENOSYS');
@@ -3879,8 +3937,12 @@ export class WasmProcess {
       ms === null ? kept : req.now ? new Date() : new Date(ms);
     const atime = at(req.atimeMs, st.atime);
     const mtime = at(req.mtimeMs, st.mtime);
-    await fs.utimes(path, atime, mtime);
+    await fs.utimes(path, atime, mtime, same);
     return { ok: true, kind: 'void' };
+  }
+
+  private sameHeld(st: FsStat): Reaching {
+    return { [reach]: this.sameFile(st) };
   }
 
   private fdInfo(fd: number): FdInfo {

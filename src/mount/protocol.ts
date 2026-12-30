@@ -5,6 +5,7 @@ export interface DriverCapabilities {
   checkedMkdir?: boolean;
   checkedCreate?: boolean;
   checkedChmod?: boolean;
+  nofollow?: boolean | 'always';
   readonly?: boolean;
   symlinks?: boolean;
   links?: boolean;
@@ -112,7 +113,7 @@ export type DriverCall =
     }
   | { op: 'statfs' };
 
-export type DriverRequest = DriverCall & { id: number };
+export type DriverRequest = DriverCall & { id: number; nofollow?: true };
 
 export interface DriverReply {
   id: number;

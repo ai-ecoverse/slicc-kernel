@@ -10,6 +10,7 @@ const GONE: Readonly<Record<string, string>> = {
   TypeMismatchError: 'EISDIR',
 };
 const FOLDER_TRIES = 3;
+const FOLDER_GONE = new Set(['NotFoundError', 'UnknownError']);
 
 interface Access {
   write(bytes: Uint8Array, options: { at: number }): number;
@@ -40,6 +41,7 @@ export interface AsideHost {
 }
 
 export interface AsideSteps {
+  ready?: (() => Promise<void>) | undefined;
   shown<T>(op: () => Promise<T>): Promise<T>;
   step(): void;
 }
@@ -141,16 +143,17 @@ export class WriteAside {
     const { size } = await file.getFile();
     if (source.size === 0 || (size === 0 && source.size <= IN_PLACE_BYTES)) {
       const bytes = await source.part(0, source.size);
-      if (await steps.shown(() => this.inPlace(file, bytes))) return;
+      if (await steps.shown(() => this.inPlace(file, bytes, steps))) return;
     }
     await this.aside(place, source, steps);
   }
 
-  private async inPlace(file: SyncFile, bytes: Uint8Array): Promise<boolean> {
+  private async inPlace(file: SyncFile, bytes: Uint8Array, steps: AsideSteps): Promise<boolean> {
     const access = await patient(file.name, () => file.createSyncAccessHandle());
     try {
+      if (bytes.length > 0 && access.getSize() > 0) return false;
+      await steps.ready?.();
       if (bytes.length === 0) access.truncate(0);
-      else if (access.getSize() > 0) return false;
       else this.once(access, bytes);
       access.flush();
       return true;
@@ -173,6 +176,7 @@ export class WriteAside {
     const { file, drop } = await this.hidden();
     try {
       await this.fill(file, source, steps);
+      await steps.ready?.();
       await placed(place);
       await steps.shown(() => patient(place.name, () => file.move(place.dir, place.name)));
     } catch (err) {
@@ -211,7 +215,7 @@ export class WriteAside {
         const file = (await dir.getFileHandle(name, { create: true })) as SyncFile;
         return { file, drop: () => dir.removeEntry(name).catch(() => undefined) };
       } catch (err) {
-        if (nameOf(err) !== 'NotFoundError' || tries >= FOLDER_TRIES) throw err;
+        if (!FOLDER_GONE.has(nameOf(err)) || tries >= FOLDER_TRIES) throw err;
       }
     }
   }

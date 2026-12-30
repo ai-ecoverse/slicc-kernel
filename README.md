@@ -139,6 +139,8 @@ const port = await kernel.connect({
 - **The list never changes** while the connection exists. Give each folder by its own path, not through a link: a link isn't followed to find a folder. A folder that doesn't exist yet can be listed. With `[]` the connection finds nothing.
 - **`/dev`, `/proc` and `/sys` stay**, because the kernel makes them. Links in `/proc` that lead off the list don't work, and `/dev/shm` is a folder like any other. A process of the same user outside the connection still shows in `ps`, with its arguments.
 
+With `kernel.supports('connect-folders-checked')` the kernel checks the list, and owner and mode, on the file or folder that it has opened, so you needn't check paths yourself before you hand them to the kernel. That is about the kernel's own files, not about a mount with `followsLinks` or `checksByName` in `kernel.mounts()`, and it takes a kernel with this answer in every tab that shares the root. It is false in a browser that can replace a file while the kernel has it open. The kernel tries that once at the start.
+
 It limits files only. A program can still reach the user's other programs over the network and abstract sockets, or signal them, so add `network: false` and use a user of its own if that matters. It needs `users: 'enforce'`; in the other modes `supports` is false and `connect` fails with `ENOSYS`.
 
 ### Headless in Node, for tests
@@ -320,6 +322,10 @@ Renaming a mount point, or a directory that contains one, fails with `EBUSY`: un
 A driver has 30 seconds to answer a call. After that the kernel gives up on it, and the whole mount fails until it is mounted again. Two things in a picked folder can take longer and don't fail the mount: renaming a folder, as long as the copy the browser needs for it moves on, and saving a change to a big file, which gets another second for every 4 MB. The `rename`, `write`, `release` and `setattr` of a package driver get a function as their last argument, and can call it while they are still at work.
 
 A driver whose code changes its own mount through the kernel while it answers a call waits for that call. After 15 seconds the change fails with `EBUSY`, so the call can end and the mount stays up.
+
+With `users: 'enforce'`, or for a connection with `folders`, the kernel looks up every link in a path itself before it acts. A `hostfs` host or a package driver that declares `nofollow` is then asked to act on exactly that path: a host gets `nofollow: true` with the call, a driver has a second set of handlers for it, as `nofollow`, for all calls that take a path. If a name on the way is a link by then, it answers `ELOOP` and changes nothing, and the kernel looks again. slicc-cli does this from v1.100.0 on, except on Windows. A driver that never follows links declares `nofollow: 'always'`. Any other mount has `followsLinks: true` in `kernel.mounts()`: a folder that becomes a link at that moment is followed there. A picked folder has it only below Chrome 161, or if the browser can't be told. From 161 on Chrome checks every name before it acts, so a link that is made on the computer in that instant can still be followed.
+
+A mount has `checksByName: true` in `kernel.mounts()` if the kernel checks owner and mode there by name, before it asks for the path. All mounts have it but `tmpfs`, which the kernel keeps itself, and picked folders, whose files all have the same owner and mode.
 
 `fallocate` on a mounted folder fails with `ENOTSUP`, unless the file is already long enough. Only `tmpfs`, and package drivers that declare the `growth` capability, can grow a file safely while others write to it.
 

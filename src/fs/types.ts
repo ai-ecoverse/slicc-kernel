@@ -17,6 +17,7 @@ export const directoryRef = Symbol('directoryRef');
 export const fileRef = Symbol('fileRef');
 export const publishForOpen = Symbol('publishForOpen');
 export const askRoom = Symbol('askRoom');
+export const reach = Symbol('reach');
 
 export interface MkdirGuard {
   cred: Readonly<Cred>;
@@ -25,15 +26,15 @@ export interface MkdirGuard {
 
 export interface CreateTarget {
   path: string;
-  createIn: Required<CheckedParent>;
+  createIn: CheckedParent & { checkedAs: MkdirGuard | 'report' };
 }
 
-export interface CheckedParent {
+export interface CheckedParent extends Reaching {
   parent: object;
   checkedAs?: MkdirGuard | 'report';
 }
 
-export interface MkdirOptions extends Partial<CheckedParent> {
+export interface MkdirOptions extends Partial<CheckedParent>, Reaching {
   recursive?: boolean;
   owner?: NewOwner;
 }
@@ -111,9 +112,30 @@ export interface Perm {
   gid: number;
   mode?: number;
   link?: string;
+  ino?: number;
+  was?: number;
+  there?: true;
 }
 
-export interface NewOwner extends Owner {
+export type Reach = (perms: readonly Perm[], path: string) => boolean;
+
+export interface LinkOptions {
+  nofollow?: true;
+}
+
+export interface Reaching extends LinkOptions {
+  [reach]?: Reach | undefined;
+}
+
+export function reachOf(args: readonly unknown[]): Reach | undefined {
+  for (const arg of args) {
+    const found = typeof arg === 'object' && arg !== null ? (arg as Reaching)[reach] : undefined;
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export interface NewOwner extends Owner, Reaching {
   mode?: number;
   parents?: number;
   socket?: boolean;
@@ -127,12 +149,17 @@ export function outdated(path: string): Error & { code: string; outdated: true }
   return Object.assign(fsError('ESTALE', path), { outdated: true as const });
 }
 
-export interface CopyOptions {
+export function isOutdated(err: unknown): boolean {
+  return (err as { outdated?: unknown } | null)?.outdated === true;
+}
+
+export interface CopyOptions extends Reaching {
   exclusive: boolean;
+  over?: Reach | undefined;
   owner?: NewOwner;
 }
 
-export interface OwnerChange {
+export interface OwnerChange extends Reaching {
   uid?: number;
   gid?: number;
   follow?: boolean;
@@ -161,6 +188,12 @@ export interface DirectoryEntry {
   ino?: number;
 }
 
+export interface RmOptions extends Reaching {
+  recursive?: boolean;
+  force?: boolean;
+  file?: boolean;
+}
+
 export type CheckedDirectory = Pick<FsStat, 'ino' | 'pathIno' | typeof directoryRef> & {
   keyed?: true;
 };
@@ -176,25 +209,22 @@ export interface KernelFs {
     owner?: NewOwner,
     options?: BoundOptions
   ): Promise<void>;
-  exists(path: string): Promise<boolean>;
+  exists(path: string, options?: Reaching): Promise<boolean>;
   stat(path: string, options?: BoundOptions): Promise<FsStat>;
-  linkEntryStat?(path: string, follow: boolean): Promise<FsStat>;
+  linkEntryStat?(path: string, follow: boolean, options?: Reaching): Promise<FsStat>;
   refreshParentMiss?(parent: string): boolean;
-  lstat(path: string): Promise<FsStat>;
-  readdir(path: string): Promise<string[]>;
-  readdirStat(path: string): Promise<Array<[string, FsStat | null]>>;
+  lstat(path: string, options?: Reaching): Promise<FsStat>;
+  readdir(path: string, options?: Reaching): Promise<string[]>;
+  readdirStat(path: string, options?: Reaching): Promise<Array<[string, FsStat | null]>>;
   mkdir(path: string, options?: MkdirOptions): Promise<void>;
-  rm(
-    path: string,
-    options?: { recursive?: boolean; force?: boolean; file?: boolean }
-  ): Promise<void>;
-  rename(from: string, to: string): Promise<void>;
-  checkedRename?(from: string, to: string, check: RenameCheck): Promise<void>;
+  rm(path: string, options?: RmOptions): Promise<void>;
+  rename(from: string, to: string, options?: Reaching): Promise<void>;
+  checkedRename?(from: string, to: string, check: RenameCheck, options?: Reaching): Promise<void>;
   mayMatchDirectory?(paths: readonly string[], matches: DirectoryMatch): Promise<boolean>;
   link(from: string, to: string, follow?: boolean, expected?: LinkSource): Promise<void>;
   links?(path: string): boolean;
   symlink(target: string, path: string, owner?: NewOwner): Promise<void>;
-  readlink(path: string): Promise<string>;
+  readlink(path: string, options?: Reaching): Promise<string>;
   realpath?(path: string, follow: boolean): Promise<string>;
   createExclusive?(path: string, owner?: NewOwner, into?: CheckedParent): Promise<void>;
   copyFile?(from: string, to: string, options: CopyOptions): Promise<void>;
@@ -218,7 +248,7 @@ export interface KernelFs {
   hasOwner?(path: string): Promise<boolean>;
   hasMode?(path: string): Promise<boolean>;
   keepRights?(path: string, change: OwnerChange): Promise<boolean>;
-  chmod(path: string, mode: number, exact?: boolean): Promise<void>;
+  chmod(path: string, mode: number, exact?: boolean, options?: Reaching): Promise<void>;
   chmodDirectory?(
     ref: object,
     mode: DirectoryMode,
@@ -230,8 +260,8 @@ export interface KernelFs {
   chmodsByPath?(path: string): boolean;
   readonly bindsFiles?: true;
   append?(path: string, bytes: Uint8Array, options?: PwriteOptions): Promise<number>;
-  utimes(path: string, atime: Date, mtime: Date): Promise<void>;
-  lutimes?(path: string, atime: Date, mtime: Date): Promise<void>;
+  utimes(path: string, atime: Date, mtime: Date, options?: Reaching): Promise<void>;
+  lutimes?(path: string, atime: Date, mtime: Date, options?: Reaching): Promise<void>;
   pread?(
     path: string,
     offset: number,
@@ -328,7 +358,12 @@ export interface PeerKeeps {
   ): Promise<boolean>;
 }
 
-export interface BoundOptions {
+export const refusesLinks = (args: readonly unknown[]): boolean =>
+  args.some(
+    (arg) => typeof arg === 'object' && arg !== null && (arg as LinkOptions).nofollow === true
+  );
+
+export interface BoundOptions extends Reaching {
   bound?: object;
 }
 
@@ -353,11 +388,12 @@ export async function lutimesOf(
   fs: KernelFs,
   path: string,
   atime: Date,
-  mtime: Date
+  mtime: Date,
+  options?: Reaching
 ): Promise<void> {
-  if (fs.lutimes) return fs.lutimes(path, atime, mtime);
-  if ((await fs.lstat(path)).isSymbolicLink) throw fsError('EOPNOTSUPP', path);
-  return fs.utimes(path, atime, mtime);
+  if (fs.lutimes) return fs.lutimes(path, atime, mtime, options);
+  if ((await fs.lstat(path, options)).isSymbolicLink) throw fsError('EOPNOTSUPP', path);
+  return fs.utimes(path, atime, mtime, options);
 }
 
 export function mayLink(fs: { links?(path: string): boolean }, path: string): boolean {
@@ -397,10 +433,10 @@ export function wrapRename(
 ): Pick<KernelFs, 'rename' | 'checkedRename'> {
   const checked = fs.checkedRename;
   return {
-    rename: (from, to) => around(from, to, () => fs.rename(from, to)),
+    rename: (from, to, options) => around(from, to, () => fs.rename(from, to, options)),
     ...(checked && {
-      checkedRename: (from, to, check) =>
-        around(from, to, () => checked.call(fs, from, to, check), check),
+      checkedRename: (from, to, check, options) =>
+        around(from, to, () => checked.call(fs, from, to, check, options), check),
     }),
   };
 }

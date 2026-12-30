@@ -74,6 +74,45 @@ const codeOf = (err: unknown) => (err as { code?: unknown } | null)?.code;
 
 export const unreachable = (err: unknown) => codeOf(err) === 'ENOTCONN';
 
+const WALKS: ReadonlySet<string> = new Set(
+  'open setattr list stat readlink unlink mkdir rmdir symlink rename'.split(' ')
+);
+
+const bases = new WeakMap<HostfsTransport, HostfsTransport>();
+const views = new WeakMap<HostfsTransport, HostfsTransport>();
+const baseOf = (client: HostfsTransport) => bases.get(client) ?? client;
+
+function straightOf(client: HostfsTransport): HostfsTransport {
+  const known = views.get(client);
+  if (known) return known;
+  const asked = (op: string) => (WALKS.has(op) ? { nofollow: true } : {});
+  const { cleanup } = client;
+  const view: HostfsTransport = {
+    get capabilities() {
+      return client.capabilities;
+    },
+    get token() {
+      return client.token;
+    },
+    get maxIo() {
+      return client.maxIo;
+    },
+    get gone() {
+      return client.gone;
+    },
+    ...(cleanup && {
+      cleanup: (op, body) => cleanup.call(client, op, { ...body, ...asked(op) }),
+    }),
+    call: (op, body, handle) => client.call(op, { ...body, ...asked(op) }, handle),
+    read: (fh, offset, size, ifMatch) => client.read(fh, offset, size, ifMatch),
+    write: (fh, offset, bytes) => client.write(fh, offset, bytes),
+    watch: client.watch.bind(client),
+  };
+  bases.set(view, client);
+  views.set(client, view);
+  return view;
+}
+
 function rel(path: string): string {
   return path.replace(/^\/+/, '');
 }
@@ -86,7 +125,14 @@ interface Remote {
   restore: Restore | undefined;
 }
 
-type Restore = { path: string; mode: number; client: HostfsTransport; ino?: number; lent?: number };
+type Restore = {
+  path: string;
+  mode: number;
+  client: HostfsTransport;
+  straight: boolean;
+  ino?: number;
+  lent?: number;
+};
 
 type Opened = { fh: number; attr?: DriverAttr; created?: boolean };
 
@@ -187,7 +233,7 @@ class Lending {
     path: string,
     write: () => Promise<T>
   ) {
-    if (this.restores.get(path)?.client === client)
+    if (this.restores.get(path)?.client === baseOf(client))
       try {
         return { done: await write(), restore: undefined };
       } catch (err) {
@@ -195,7 +241,8 @@ class Lending {
       }
     const { mode = 0, ino } = await client.call<DriverAttr>('stat', { path });
     if (mode & 0o200) return { done: await write(), restore: undefined };
-    const restore: Restore = { path, mode, client, ino };
+    const base = baseOf(client);
+    const restore: Restore = { path, mode, client: base, straight: base !== client, ino };
     this.restores.set(path, restore);
     try {
       await client.call('setattr', { path, mode: mode | 0o200 });
@@ -214,7 +261,9 @@ class Lending {
     return this.inTurn([path], async () => {
       if (this.restores.get(restore.path) !== restore) return undefined;
       if (restore.path !== path) return () => this.settle(client, restore);
-      await putBack(client, restore).finally(() => this.restores.delete(path));
+      const base = baseOf(client);
+      const by = restore.straight ? straightOf(base) : base;
+      await putBack(by, restore).finally(() => this.restores.delete(path));
       return undefined;
     }).then((again) => again?.());
   }
@@ -243,7 +292,7 @@ class Lending {
   shown(client: HostfsTransport, path: string, attr: DriverAttr): DriverAttr {
     const restore = [...this.restores.values()].find(
       ({ ino, ...lent }) =>
-        lent.client === client && ino === attr.ino && (ino || lent.path === path)
+        lent.client === baseOf(client) && ino === attr.ino && (ino || lent.path === path)
     );
     if (!restore) return attr;
     if (restore.lent !== undefined && restore.lent !== lentMode(attr)) return attr;
@@ -299,11 +348,11 @@ function modeRefusals() {
     mode: Asked,
     create: (how: Asked) => Promise<T>
   ): Promise<T> => {
-    const sent = refusing.has(client) ? {} : mode;
+    const sent = refusing.has(baseOf(client)) ? {} : mode;
     return create(sent).catch(async (err: unknown) => {
       if (codeOf(err) !== 'ENOTSUP' || sent.mode === undefined) throw err;
       const made = await create({});
-      refusing.add(client);
+      refusing.add(baseOf(client));
       return made;
     });
   };
@@ -362,7 +411,8 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
   const scopes = new WeakMap<HostfsTransport, string>();
   let nextFh = 0;
   let nextScope = 0;
-  const scope = (client: HostfsTransport): string => {
+  const scope = (granted: HostfsTransport): string => {
+    const client = baseOf(granted);
     const known = scopes.get(client);
     if (known) return known;
     const made = `${++nextScope}:`;
@@ -386,115 +436,120 @@ export function hostfsHandlers(current: () => HostfsTransport): MediumHandlers {
     if (!remote) throw fsError('EBADF', `handle ${fh}`);
     return fresh(remote);
   };
-  const call = <T>(op: string, body: Record<string, unknown> = {}) => current().call<T>(op, body);
-  const handlers: MediumHandlers = {
-    async getattr(path) {
-      const client = current();
-      const attr = await client.call<DriverAttr>('stat', { path: rel(path) });
-      return identified(client, lending.shown(client, rel(path), attr));
-    },
-    async readdir(path) {
-      const client = current();
-      const { entries } = await client.call<{
-        entries: Array<{ name: string; attr: DriverAttr }>;
-      }>('list', { path: rel(path) });
-      return entries.map(
-        ({ name, attr }): DriverEntry => ({
-          name,
-          kind: attr.kind,
-          attr: identified(client, lending.shown(client, rel(`${path}/${name}`), attr)),
-        })
-      );
-    },
-    async open(path: string, flags: OpenFlags) {
-      const client = current();
-      const token = client.token;
-      const mayCreate = flags.create && !flags.exclusive && flags.owner?.mode !== undefined;
-      const { opened, restore } = await (mayCreate ? openOrCreate : openAs)(
-        lending,
-        client,
-        path,
-        flags
-      );
-      handles.set(++nextFh, {
-        client,
-        token,
-        fh: opened.fh,
-        etag: flags.write ? undefined : opened.attr?.etag,
-        restore,
-      });
-      return nextFh;
-    },
-    async read(fh, offset, size) {
-      const remote = live(fh);
-      return remote.client.read(
-        remote.fh,
-        offset,
-        Math.min(size, remote.client.maxIo),
-        remote.etag
-      );
-    },
-    async write(fh, offset, bytes) {
-      const remote = live(fh);
-      const most = remote.client.maxIo;
-      for (let at = 0; at < bytes.length; at += most) {
-        await remote.client.write(remote.fh, offset + at, bytes.subarray(at, at + most));
-      }
-    },
-    async release(fh) {
-      const remote = handles.get(fh);
-      if (!remote) throw fsError('EBADF', `handle ${fh}`);
-      handles.delete(fh);
-      try {
-        await fresh(remote).client.call('release', { fh: remote.fh }, true);
-      } finally {
-        if (remote.restore) await lending.settle(current(), remote.restore);
-      }
-    },
-    async mkdir(path, owner, parentId) {
-      const client = current();
-      const parent =
-        parentId === undefined
-          ? {}
-          : { parent: hostDirectory(client, scope(client), path, parentId, 'checkedMkdir') };
-      await makeDirectory(client, path, owner, parent);
-    },
-    createChecked: async (path, parentId, kind, owner) => {
-      if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);
-      const client = current();
-      const parent = hostDirectory(client, scope(client), path, parentId, 'checkedCreate');
-      await createIn(client, path, parent, owner);
-    },
-    rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
-    unlink: async (path) => void (await call('unlink', { path: rel(path) })),
-    rename: (from, to) =>
-      lending.rename(rel(from).replace(/\/+$/, ''), rel(to), () =>
-        call('rename', { from: rel(from), to: rel(to) })
-      ),
-    symlink: async (target, path) => void (await call('symlink', { target, path: rel(path) })),
-    readlink: async (path) =>
-      (await call<{ target: string }>('readlink', { path: rel(path) })).target,
-    async setattr(path, { size, directoryId, ...change }) {
-      const client = current();
-      const directory =
-        directoryId === undefined
-          ? {}
-          : { directory: hostDirectory(client, scope(client), path, directoryId, 'checkedChmod') };
-      if (size !== undefined && client.capabilities.ranges) {
-        const cut = async () => {
-          await client.call('setattr', { path: rel(path), size });
-          return {};
-        };
-        const { restore } = await lending.write(client, rel(path), cut);
-        if (restore) await lending.settle(client, restore);
-      } else if (size !== undefined) await resize(handlers, path, size);
-      if (Object.keys(change).length === 0) return;
-      const set = () => client.call('setattr', { path: rel(path), ...change, ...directory });
-      await (change.mode === undefined ? set() : lending.chmod(rel(path), set));
-    },
-    statfs: () => call<DriverStatfs>('statfs'),
+  const serving = (current: () => HostfsTransport): MediumHandlers => {
+    const call = <T>(op: string, body: Record<string, unknown> = {}) => current().call<T>(op, body);
+    const handlers: MediumHandlers = {
+      async getattr(path) {
+        const client = current();
+        const attr = await client.call<DriverAttr>('stat', { path: rel(path) });
+        return identified(client, lending.shown(client, rel(path), attr));
+      },
+      async readdir(path) {
+        const client = current();
+        const { entries } = await client.call<{
+          entries: Array<{ name: string; attr: DriverAttr }>;
+        }>('list', { path: rel(path) });
+        return entries.map(
+          ({ name, attr }): DriverEntry => ({
+            name,
+            kind: attr.kind,
+            attr: identified(client, lending.shown(client, rel(`${path}/${name}`), attr)),
+          })
+        );
+      },
+      async open(path: string, flags: OpenFlags) {
+        const client = current();
+        const token = client.token;
+        const mayCreate = flags.create && !flags.exclusive && flags.owner?.mode !== undefined;
+        const { opened, restore } = await (mayCreate ? openOrCreate : openAs)(
+          lending,
+          client,
+          path,
+          flags
+        );
+        handles.set(++nextFh, {
+          client,
+          token,
+          fh: opened.fh,
+          etag: flags.write ? undefined : opened.attr?.etag,
+          restore,
+        });
+        return nextFh;
+      },
+      async read(fh, offset, size) {
+        const remote = live(fh);
+        return remote.client.read(
+          remote.fh,
+          offset,
+          Math.min(size, remote.client.maxIo),
+          remote.etag
+        );
+      },
+      async write(fh, offset, bytes) {
+        const remote = live(fh);
+        const most = remote.client.maxIo;
+        for (let at = 0; at < bytes.length; at += most) {
+          await remote.client.write(remote.fh, offset + at, bytes.subarray(at, at + most));
+        }
+      },
+      async release(fh) {
+        const remote = handles.get(fh);
+        if (!remote) throw fsError('EBADF', `handle ${fh}`);
+        handles.delete(fh);
+        try {
+          await fresh(remote).client.call('release', { fh: remote.fh }, true);
+        } finally {
+          if (remote.restore) await lending.settle(current(), remote.restore);
+        }
+      },
+      async mkdir(path, owner, parentId) {
+        const client = current();
+        const parent =
+          parentId === undefined
+            ? {}
+            : { parent: hostDirectory(client, scope(client), path, parentId, 'checkedMkdir') };
+        await makeDirectory(client, path, owner, parent);
+      },
+      createChecked: async (path, parentId, kind, owner) => {
+        if (kind !== 'file') throw fsError('EPERM', `${path}: this folder has no FIFOs`);
+        const client = current();
+        const parent = hostDirectory(client, scope(client), path, parentId, 'checkedCreate');
+        await createIn(client, path, parent, owner);
+      },
+      rmdir: async (path) => void (await call('rmdir', { path: rel(path) })),
+      unlink: async (path) => void (await call('unlink', { path: rel(path) })),
+      rename: (from, to) =>
+        lending.rename(rel(from).replace(/\/+$/, ''), rel(to), () =>
+          call('rename', { from: rel(from), to: rel(to) })
+        ),
+      symlink: async (target, path) => void (await call('symlink', { target, path: rel(path) })),
+      readlink: async (path) =>
+        (await call<{ target: string }>('readlink', { path: rel(path) })).target,
+      async setattr(path, { size, directoryId, ...change }) {
+        const client = current();
+        const directory =
+          directoryId === undefined
+            ? {}
+            : {
+                directory: hostDirectory(client, scope(client), path, directoryId, 'checkedChmod'),
+              };
+        if (size !== undefined && client.capabilities.ranges) {
+          const cut = async () => {
+            await client.call('setattr', { path: rel(path), size });
+            return {};
+          };
+          const { restore } = await lending.write(client, rel(path), cut);
+          if (restore) await lending.settle(client, restore);
+        } else if (size !== undefined) await resize(handlers, path, size);
+        if (Object.keys(change).length === 0) return;
+        const set = () => client.call('setattr', { path: rel(path), ...change, ...directory });
+        await (change.mode === undefined ? set() : lending.chmod(rel(path), set));
+      },
+      statfs: () => call<DriverStatfs>('statfs'),
+    };
+    return handlers;
   };
-  return handlers;
+  return { ...serving(current), nofollow: serving(() => straightOf(current())) };
 }
 
 function hostDirectory(
@@ -567,7 +622,7 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export interface Watching {
   ready: Promise<void>;
-  kick(): void;
+  lost(client: HostfsTransport): void;
 }
 
 export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
@@ -580,10 +635,9 @@ export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
   signal.addEventListener('abort', uncap, { once: true });
   let wait = first;
   let up = false;
-  let current: AbortController | undefined;
+  let current: { client: HostfsTransport; stop: () => void } | undefined;
   async function session(): Promise<boolean> {
     const session = new AbortController();
-    current = session;
     const stop = () => session.abort();
     signal.addEventListener('abort', stop);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -594,6 +648,7 @@ export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
     let opened = false;
     try {
       const client = await loop.connect();
+      current = { client, stop };
       quiet();
       await client.watch(
         session.signal,
@@ -635,7 +690,12 @@ export function keepWatching(loop: WatchLoop, signal: AbortSignal): Watching {
       wait = Math.min(wait * 2, most);
     }
   })();
-  return { ready: ready.promise, kick: () => current?.abort() };
+  return {
+    ready: ready.promise,
+    lost(client) {
+      if (current?.client === client) current.stop();
+    },
+  };
 }
 
 export function invalidation(event: HostfsEvent): string[] | true {
@@ -1051,7 +1111,7 @@ export async function openHostfs(
   const { port1, port2 } = ports();
   const slot = mediumSlot<HostfsTransport>(
     async (err) => unreachable(err),
-    () => watching.kick()
+    (client) => watching.lost(client)
   );
   const stop = new AbortController();
   let active: HostfsTransport | undefined;
@@ -1061,6 +1121,7 @@ export async function openHostfs(
     ...(active?.capabilities.checkedMkdir === true ? { checkedMkdir: true } : {}),
     ...(active?.capabilities.checkedCreate === true ? { checkedCreate: true } : {}),
     ...(active?.capabilities.checkedChmod === true ? { checkedChmod: true } : {}),
+    ...(active?.capabilities.nofollow === true ? { nofollow: true } : {}),
     ...(active ? { maxIo: Math.min(active.maxIo, HOSTFS_IO) } : {}),
   });
   const served = serveFilesystem(

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { MemoryMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
+import { reach } from '../../src/fs/types.ts';
 import { IN_PLACE_BYTES } from '../../src/fs/write-aside.ts';
 import { createKernelOn, webkitDisk } from './webkit-opfs.mjs';
 
@@ -24,7 +25,7 @@ function kernels(disk, { peers = false, users = false } = {}) {
     });
     if (users) fs.trackOwners();
     if (peers) await fs.peers().joined();
-    return { fs, tab };
+    return { fs, tab, meta };
   };
 }
 
@@ -269,6 +270,76 @@ test('a pwrite, an append and a truncate do not make a removed file again', asyn
     await assert.rejects(act(fs), { code: 'ENOENT' });
     assert.equal(disk.text('/f'), undefined);
     assert.ok(other);
+  }
+});
+
+test('a write whose folder for hidden files is removed by another tab, being empty, makes it again', async () => {
+  const disk = webkitDisk();
+  const start = kernels(disk);
+  let gone = 0;
+  const { fs } = await start({
+    before: async (name, path) => {
+      if (gone > 0 && name === 'make' && path.startsWith(`${HIDDEN}/`)) {
+        gone--;
+        await disk.tab().root.removeEntry(HIDDEN.slice(1));
+      }
+    },
+  });
+  await fs.writeFile('/f', OLD);
+  await fs.writeFile('/f', SMALL);
+  gone = 2;
+  await fs.writeFile('/f', LARGE);
+  assert.equal(gone, 0);
+  assert.equal(disk.text('/f'), LARGE);
+});
+
+const REACHED = {
+  'a small write into an empty file': ['', (fs, how) => fs.writeFile('/f', SMALL, undefined, how)],
+  'a write over a file': [OLD, (fs, how) => fs.writeFile('/f', LARGE, undefined, how)],
+  'a pwrite': [OLD, (fs, how) => fs.pwrite('/f', 1, new Uint8Array(3), false, how)],
+  'an append': [OLD, (fs, how) => fs.append('/f', new Uint8Array(3), how)],
+  'a truncate': [OLD, (fs, how) => fs.truncate('/f', 1, how)],
+  'a copy': [OLD, (fs, how) => fs.copyFile('/x', '/f', { exclusive: false, over: how[reach] })],
+};
+for (const [what, [old, act]] of Object.entries(REACHED))
+  test(`${what} looks at the rights of the file it has opened, and leaves one it may not write as it was`, async () => {
+    const disk = webkitDisk();
+    const start = kernels(disk, { peers: true, users: true });
+    const other = await start();
+    await other.fs.writeFile('/x', LARGE);
+    await other.fs.writeFile('/f', old);
+    const { fs } = await start();
+    await other.fs.peers().joined();
+    const asked = [];
+    const may = (yes) => (_perms, path) => {
+      asked.push(path);
+      return yes;
+    };
+    await assert.rejects(act(fs, { [reach]: may(false) }), { outdated: true });
+    assert.deepEqual(asked, ['/f']);
+    assert.equal(disk.text('/f'), old);
+    assert.deepEqual(disk.names(HIDDEN), []);
+    await act(fs, { [reach]: may(true) });
+    assert.notEqual(disk.text('/f'), old);
+  });
+
+test('a new file is written only if its record is still the one that this tab gave it', async () => {
+  for (const replaced of [false, true]) {
+    const disk = webkitDisk();
+    const start = kernels(disk, { peers: true, users: true });
+    const other = await start();
+    const { fs, meta } = await start({
+      before: async (name, path) => {
+        if (replaced && name === 'createSyncAccessHandle' && path === '/f')
+          await meta.update('/f', (row) => ({ ...row, made: 1, ino: 1 }));
+      },
+    });
+    await other.fs.peers().joined();
+    const owner = { uid: 1000, gid: 1000, mode: 0o600, fresh: true };
+    const writing = fs.writeFile('/f', SMALL, owner, { [reach]: () => true });
+    if (replaced) await assert.rejects(writing, { outdated: true });
+    else await writing;
+    assert.equal(disk.text('/f'), replaced ? '' : SMALL);
   }
 });
 

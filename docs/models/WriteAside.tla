@@ -48,12 +48,12 @@
    The owner, mode and number, which belong to the name and which no step here touches.
 
    Code (compared with this model; `npm run models -- --stamp WriteAside` after comparing again):
-     src/fs/write-aside.ts WriteAside.whole eaacca0e
-     src/fs/write-aside.ts WriteAside.inPlace 3f542c4d
-     src/fs/write-aside.ts WriteAside.aside b12d5872
+     src/fs/write-aside.ts WriteAside.whole 9e53b97b
+     src/fs/write-aside.ts WriteAside.inPlace bdcef83c
+     src/fs/write-aside.ts WriteAside.aside aa18f700
      src/fs/write-aside.ts ReadGate.run 831910f4
-     src/fs/opfs.ts OpfsFs.writeFile 6d3e9647
-     src/fs/opfs.ts OpfsFs.putAside 10539507
+     src/fs/opfs.ts OpfsFs.writeFile e96f25b5
+     src/fs/opfs.ts OpfsFs.putAside 21725b92
      src/fs/opfs.ts OpfsFs.there 1f637ffe
      src/fs/opfs.ts OpfsFs.turn 0b42a65e
      src/fs/opfs.ts OpfsFs.renaming f25ddb38
@@ -62,11 +62,11 @@
      src/fs/opfs.ts OpfsFs.placed 4c346e20
      src/fs/opfs.ts OpfsFs.ending cbec5e4d
      src/fs/opfs.ts OpfsFs.endingAt 9c82b1a3
-     src/fs/opfs.ts OpfsFs.positionedAt 8d3d87b1
+     src/fs/opfs.ts OpfsFs.positionedAt 0edbd880
      src/fs/opfs.ts OpfsFs.lengthening e798ed4b
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.copyBytes 0c6a6240
-     src/fs/write-aside.ts WriteAside.hidden 2bb96bd9
+     src/fs/write-aside.ts WriteAside.hidden ac8124de
 *)
 
 CONSTANTS Older, FixAnnounce, FixTurns, FixLook, FixEmpty, FixOne, FixRead

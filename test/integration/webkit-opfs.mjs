@@ -158,7 +158,7 @@ export function webkitDisk(shared = sharedLocks()) {
 
     function child(dir, name, kind, create) {
       const path = `${dir}/${name}`;
-      if (!has(dir, 'directory')) fail('NotFoundError');
+      if (!has(dir, 'directory')) fail(create ? 'UnknownError' : 'NotFoundError');
       if (nodes.has(path) && !has(path, kind)) fail('TypeMismatchError');
       if (!nodes.has(path)) {
         if (!create) fail('NotFoundError');

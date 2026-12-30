@@ -4,6 +4,7 @@ import {
   directoryRef,
   fsError,
   type HeldEntry,
+  isOutdated,
   type KernelFs,
   lutimesOf,
   mayLink,
@@ -279,24 +280,32 @@ function lookups(p: Places): Pick<View, Looks> {
     resolvePath: bound(open, 'resolvePath'),
     readFile: (path, names) => p.read(path, (at) => open.readFile(at, names)),
     readFileBuffer: (path, options) => p.read(path, (at) => open.readFileBuffer(at, options)),
-    exists: (path) =>
-      stat(path).then(
+    exists: (path, options) =>
+      stat(path, options).then(
         () => true,
-        () => false
+        (err: unknown) => {
+          if (isOutdated(err)) throw err;
+          return false;
+        }
       ),
     stat,
-    lstat: (path) => p.look(path, false, (at) => open.lstat(at)),
+    lstat: (path, options) => p.look(path, false, (at) => open.lstat(at, options)),
     linkEntryStat:
       linkEntryStat &&
-      ((path, follow) => p.look(path, follow, (at) => linkEntryStat.call(open, at, follow))),
+      ((path, follow, options) =>
+        p.look(path, follow, (at) => linkEntryStat.call(open, at, follow, options))),
     refreshParentMiss:
       refreshParentMiss &&
       ((parent) => p.shows(normalizePath(parent)) && refreshParentMiss.call(open, parent)),
-    readdir: (path) =>
-      p.look(path, true, async (at) => p.listed(at, await open.readdir(at), (name) => name)),
-    readdirStat: (path) =>
-      p.look(path, true, async (at) => p.listed(at, await open.readdirStat(at), ([name]) => name)),
-    readlink: (path) => p.look(path, false, (at) => open.readlink(at)),
+    readdir: (path, options) =>
+      p.look(path, true, async (at) =>
+        p.listed(at, await open.readdir(at, options), (name) => name)
+      ),
+    readdirStat: (path, options) =>
+      p.look(path, true, async (at) =>
+        p.listed(at, await open.readdirStat(at, options), ([name]) => name)
+      ),
+    readlink: (path, options) => p.look(path, false, (at) => open.readlink(at, options)),
     realpath: async (path, follow) => {
       const at = await p.reach(normalizePath(path), follow);
       if (realpath) return realpath.call(open, at, false);
@@ -384,13 +393,15 @@ function names(p: Places): Omit<View, Looks | Contents> {
         : p.change(path, false));
       if (at !== undefined) await open.rm(at, options);
     },
-    rename: async (from, to) => open.rename(await p.change(from, false), await p.change(to, false)),
+    rename: async (from, to, options) =>
+      open.rename(await p.change(from, false), await p.change(to, false), options),
     checkedRename:
       checkedRename &&
-      (async (from, to, check) => {
+      (async (from, to, check, options) => {
         const source = await p.change(from, false);
         const target = await p.change(to, false);
-        await checkedRename.call(open, source, target, (fs) => check(shownFs(fs, folders)));
+        const shown = (fs: KernelFs) => check(shownFs(fs, folders));
+        await checkedRename.call(open, source, target, shown, options);
       }),
     link: async (from, to, follow, expected) => {
       const source = await p.shownContent(await p.change(from, follow === true));
@@ -402,7 +413,8 @@ function names(p: Places): Omit<View, Looks | Contents> {
       chown &&
       (async (path, change) =>
         chown.call(open, await p.change(path, change.follow !== false), change)),
-    chmod: async (path, mode, exact) => open.chmod(await p.change(path, true), mode, exact),
+    chmod: async (path, mode, exact, options) =>
+      open.chmod(await p.change(path, true), mode, exact, options),
     chmodDirectory:
       chmodDirectory &&
       ((ref, mode, named) =>
@@ -422,9 +434,10 @@ function names(p: Places): Omit<View, Looks | Contents> {
       chmodIdentified &&
       (async (path, mode, expected) =>
         chmodIdentified.call(open, await p.change(path, true), mode, expected)),
-    utimes: async (path, atime, mtime) => open.utimes(await p.change(path, true), atime, mtime),
-    lutimes: async (path, atime, mtime) =>
-      lutimesOf(open, await p.change(path, false), atime, mtime),
+    utimes: async (path, atime, mtime, options) =>
+      open.utimes(await p.change(path, true), atime, mtime, options),
+    lutimes: async (path, atime, mtime, options) =>
+      lutimesOf(open, await p.change(path, false), atime, mtime, options),
   };
 }
 

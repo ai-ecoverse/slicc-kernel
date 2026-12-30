@@ -5,6 +5,7 @@ import {
   type KernelFs,
   normalizePath,
   type PwriteOptions,
+  type Reaching,
   rangedOps,
   type TruncateOptions,
 } from './types.ts';
@@ -96,11 +97,11 @@ export class FreshModules {
           );
         }
       },
-      chmod: async (path: string, mode: number, exact?: boolean) => {
+      chmod: async (path: string, mode: number, exact?: boolean, options?: Reaching) => {
         const fresh = this.fresh.get(normalizePath(path));
         if (fresh?.setup && (mode & 0o7777) === (0o666 & ~fresh.umask)) fresh.setup = false;
         else if (fresh) this.drop(fresh);
-        await fs.chmod(path, mode, exact);
+        await fs.chmod(path, mode, exact, options);
       },
       rm: async (path: string, options?: Parameters<KernelFs['rm']>[1]) => {
         await fs.rm(path, options);
@@ -109,8 +110,8 @@ export class FreshModules {
           if (key === at || within(key, at)) this.fresh.delete(key);
         }
       },
-      rename: async (from: string, to: string) => {
-        await fs.rename(from, to);
+      rename: async (from: string, to: string, options?: Reaching) => {
+        await fs.rename(from, to, options);
         this.moved(from, to);
       },
       link: async (...args: Parameters<KernelFs['link']>) => {
