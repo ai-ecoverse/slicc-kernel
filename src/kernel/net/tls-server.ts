@@ -488,7 +488,7 @@ export async function contextSecure(
     throw err;
   }
   const file = new OpenFile(new TlsContext(leaf, auth));
-  const fd = proc.fds.install(file, 3);
+  const fd = proc.fds.lowest(file);
   proc.fds.setCloseOnExec(fd);
   return fileRef(fd, file.file);
 }

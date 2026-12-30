@@ -491,10 +491,13 @@ export function fileRef(fd: number, file: KernelFile): FileRef {
   return { fd, fileId: fileIdOf(file) };
 }
 
+export const GLUE_FLOOR = 3;
+
 export class FdTable {
   static readonly MAX_FDS = 1024;
 
   handles: ForkedHandles | undefined;
+  floor = GLUE_FLOOR;
   limit: (() => number) | undefined;
   private fds = new Map<number, OpenFile>();
   private watching?: Map<number, Set<() => void>>;
@@ -505,7 +508,7 @@ export class FdTable {
     const top = this.top();
     let available = top - this.fds.size;
     if (top < FdTable.MAX_FDS) for (const fd of this.fds.keys()) if (fd >= top) available++;
-    for (let fd = 0; fd < Math.min(3, top); fd++) if (!this.fds.has(fd)) available--;
+    for (let fd = 0; fd < Math.min(this.floor, top); fd++) if (!this.fds.has(fd)) available--;
     if (available < this.directoryReservations.size + count) {
       for (const live of this.directoryReservations)
         if (!live()) this.directoryReservations.delete(live);
@@ -527,7 +530,7 @@ export class FdTable {
   }
 
   private checkGrowth(fd: number, file: OpenFile): void {
-    if (fd < 3 || !this.directoryReservations.size || this.directoryRoom()) return;
+    if (fd < this.floor || !this.directoryReservations.size || this.directoryRoom()) return;
     void Promise.resolve(file.release()).catch(() => undefined);
     throw new KernelError('EMFILE');
   }
@@ -610,13 +613,20 @@ export class FdTable {
   installOpened(file: OpenFile, flags: number): number {
     const terminal = (file.file.tty || file.file.pty) && !file.file.device;
     const access = openAccess(flags);
-    const fd = this.install(terminal && access !== 'both' ? file.withAccess(access) : file, 3);
+    const fd = this.install(
+      terminal && access !== 'both' ? file.withAccess(access) : file,
+      this.floor
+    );
     this.setStatusFlags(fd, flags);
     return fd;
   }
 
   top(): number {
     return Math.min(FdTable.MAX_FDS, this.limit?.() ?? FdTable.MAX_FDS);
+  }
+
+  lowest(file: OpenFile): number {
+    return this.install(file, this.floor);
   }
 
   install(file: OpenFile, min = 0): number {
@@ -667,8 +677,8 @@ export class FdTable {
     const source = this.get(fd).retain();
     try {
       const fresh = await open(source);
-      if (!fresh) return ifAvailable ? null : this.install(source.retain(), 3);
-      const at = this.install(fresh, 3);
+      if (!fresh) return ifAvailable ? null : this.lowest(source.retain());
+      const at = this.lowest(fresh);
       this.setStatusFlags(at, flags & STATUS_FLAGS);
       return at;
     } finally {
@@ -709,6 +719,7 @@ export class FdTable {
 
   copyFiles(): FdTable {
     const child = new FdTable();
+    child.floor = this.floor;
     for (const [fd, file] of this.fds) child.fds.set(fd, file.retain());
     for (const fd of this.cloexec) child.cloexec.add(fd);
     return child;
