@@ -67,7 +67,7 @@
      src/process/process-signals.ts SignalGate.report e8eaf78e
      src/kernel/process.ts WasmProcess.signalSyscall 0cd6a530
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
-     src/process/wasi/wasi-runtime.ts runWasiThread a8467592
+     src/process/wasi/wasi-runtime.ts runWasiThread 03384d3e
 *)
 EXTENDS Naturals
 

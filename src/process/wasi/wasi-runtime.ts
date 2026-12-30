@@ -9,6 +9,7 @@ import {
   type HeldCwdInit,
   WASM_PROCESS_EXIT,
   WASM_PROCESS_READY,
+  WASM_SETTLE,
   type WasmProcessInitMsg,
   type WasmProgram,
   type WasmThreadInitMsg,
@@ -497,8 +498,16 @@ function report(stats: WasiStats, sys: { write(fd: number, bytes: Uint8Array): u
 const START_STACK = 0;
 const START_STACK_SIZE = 56;
 
+const importsFrom = (module: WebAssembly.Module, name: string): boolean =>
+  WebAssembly.Module.imports(module).some((i) => i.module === name);
+
+function settlingOf(module: WebAssembly.Module, port: SabPostLike): WasiHost['settle'] {
+  if (!isWasix(module) && !importsFrom(module, 'slicc_fs')) return undefined;
+  return (id, how) => port.postMessage({ type: WASM_SETTLE, id, how });
+}
+
 function isWasix(module: WebAssembly.Module): boolean {
-  return WebAssembly.Module.imports(module).some((i) => i.module === WASIX);
+  return importsFrom(module, WASIX);
 }
 
 const MIN_THREAD_STACK = 4096;
@@ -995,6 +1004,7 @@ export async function runWasiProcess(
       if (!host.fds.isShared) host.fds.share(threads.ids, false);
     };
   }
+  host.settle = settlingOf(module, port);
   const program = await programImports(init.program, host, transport, MAIN_TID, given.imports);
   const linked = await instantiate(host, module, memory, threads, {
     forked: fork,
@@ -1159,6 +1169,7 @@ export async function runWasiThread(
 
   const program = await programImports(init.program, host, transport, thread.tid, given.imports);
   const { module } = init.program;
+  host.settle = settlingOf(module, port);
   const { memory } = thread;
   const { instance, driver, linkedStack } = await instantiate(host, module, memory, threads, {
     thread: true,

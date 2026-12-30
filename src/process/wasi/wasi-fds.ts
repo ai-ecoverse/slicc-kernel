@@ -87,6 +87,7 @@ function stdioAlias(path: string): number | undefined {
   return m[1] ? 0 : m[2] ? 1 : m[3] ? 2 : Number(m[4]);
 }
 
+const PTS = /^\/dev\/pts\/(\d+)$/;
 const FIRST_PREOPEN = 3;
 const DEVICE_PATH = /^\/dev\/tty(?:USB|ACM)\d+$/;
 
@@ -1284,6 +1285,25 @@ export class WasiFds {
     return fd;
   }
 
+  private openPts(
+    path: string,
+    oflags: number,
+    fdflags: number,
+    rights: bigint
+  ): number | undefined {
+    const { openPts } = this.kernel.sys;
+    const n = PTS.exec(path)?.[1];
+    if (!openPts || n === undefined) return undefined;
+    const nonblock = (fdflags & FDFLAGS.NONBLOCK) !== 0;
+    const fd = this.openCharDevice(
+      (flags) => openPts.call(this.kernel.sys, Number(n), true, flags),
+      oflags,
+      rights
+    );
+    this.adopt(fd, 'tty', nonblock);
+    return fd;
+  }
+
   private openSerial(
     path: string,
     oflags: number,
@@ -1437,8 +1457,9 @@ export class WasiFds {
         ...(readable && writable ? {} : { access: writable ? 'write' : 'read' }),
       });
     }
-    const serial = this.openSerial(path, oflags, fdflags, rights);
-    if (serial !== undefined) return serial;
+    const terminal =
+      this.openSerial(path, oflags, fdflags, rights) ?? this.openPts(path, oflags, fdflags, rights);
+    if (terminal !== undefined) return terminal;
     const kernelDevice = this.openKernelDevice(path, oflags, fdflags, rights);
     if (kernelDevice !== undefined) return kernelDevice;
     const alias = stdioAlias(path);
@@ -1777,11 +1798,12 @@ export class WasiFds {
   }
 
   created = false;
+  settles: string | undefined;
 
   private made: { st: SyncFsBridgeStat; seen: number | undefined } | undefined;
 
   private creating(path: string, mode?: number, exclusive = true): void {
-    const st = this.fs.create?.(path, mode, true, exclusive);
+    const st = this.fs.create?.(path, mode, true, exclusive, this.settles);
     this.made = st ? { st, seen: st.seen } : undefined;
     this.created = true;
   }

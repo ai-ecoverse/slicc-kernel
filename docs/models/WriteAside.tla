@@ -27,6 +27,9 @@
              holds the lock slicc-grow:<path> for both, and Put, Move and a rename onto F wait for
              it (FixRead); within one tab ReadGate does the same.
    Aside     A makes the hidden file, with half of its bytes; Fill writes the rest.
+             If A copies a file, and that seems changed between two parts, A drops the hidden file and
+             begins again with Look, up to four times in all (WriteAside.whole, #3168). For F that is a
+             later write, so it isn't modelled.
    Move      the hidden file takes the name, in one step. WebKit doesn't look whether F is open, or
              there, and puts the file inside if F is a folder. A looks again right before (Again).
              While every kernel takes turns, that isn't needed; it leaves an older kernel, or a page,
@@ -48,7 +51,8 @@
    The owner, mode and number, which belong to the name and which no step here touches.
 
    Code (compared with this model; `npm run models -- --stamp WriteAside` after comparing again):
-     src/fs/write-aside.ts WriteAside.whole 9e53b97b
+     src/fs/write-aside.ts WriteAside.whole 550f90d9
+     src/fs/write-aside.ts WriteAside.wholeOnce e8bb3c7b
      src/fs/write-aside.ts WriteAside.inPlace 6bd2aff4
      src/fs/write-aside.ts WriteAside.aside aa18f700
      src/fs/write-aside.ts ReadGate.run 831910f4

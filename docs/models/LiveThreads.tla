@@ -110,7 +110,7 @@
      src/process/process-signals.ts SignalGate.deliver b9a6d28c
      src/process/wasi/wasi-runtime.ts kernelOf 7dc8b786
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
-     src/process/wasi/wasi-runtime.ts runWasiThread a8467592
+     src/process/wasi/wasi-runtime.ts runWasiThread 03384d3e
 *)
 EXTENDS Naturals, FiniteSets
 

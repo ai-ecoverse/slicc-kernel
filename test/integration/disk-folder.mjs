@@ -49,7 +49,7 @@ export function diskFolder({ ignoresCase = true, moves = true } = {}) {
       count('createWritable');
       const node = nodeAt(this.path);
       if (node?.kind !== 'file') fail('NotFoundError');
-      let bytes = keepExistingData ? node.bytes : new Uint8Array(0);
+      let bytes = keepExistingData ? node.bytes.slice() : new Uint8Array(0);
       let position = 0;
       const resize = (size) => {
         const next = new Uint8Array(size);

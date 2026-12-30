@@ -389,6 +389,26 @@ function copyFlags(exclusive: boolean, keepsMode?: boolean) {
   return { ...(exclusive ? { exclusive } : {}), ...(keepsMode ? { keepsMode } : {}) };
 }
 
+function making(
+  run: (req: FsRequest, path: string) => SyncFsResult
+): Pick<SyncFsPosixBridge, 'mkdir'> & Required<Pick<SyncFsPosixBridge, 'create'>> {
+  return {
+    mkdir: (path, mode, settles) => {
+      const given = { ...(mode !== undefined ? { mode } : {}), ...(settles ? { settles } : {}) };
+      run({ op: 'mkdir', path, exclusive: true, ...given }, path);
+    },
+    create: (path, mode, opening, exclusive = true, settles) => {
+      const flags = {
+        ...(mode !== undefined ? { mode } : {}),
+        ...(opening ? { opening } : {}),
+        ...(settles ? { settles } : {}),
+      };
+      const r = run({ op: 'create', path, ...flags, exclusive, identity: true }, path);
+      return r.ok && r.kind === 'json' ? createdStat(r.json) : undefined;
+    },
+  };
+}
+
 export function createSyncFsSabBridge(
   transport: SyncSabTransport,
   opts: BridgeOptions = {}
@@ -494,9 +514,6 @@ export function createSyncFsSabBridge(
       if (typeof v !== 'boolean') throw errnoError('EIO', path);
       return v;
     },
-    mkdir: (path, mode) => {
-      run({ op: 'mkdir', path, exclusive: true, ...(mode !== undefined ? { mode } : {}) }, path);
-    },
     rm: (path) => {
       run({ op: 'rm', path }, path);
     },
@@ -548,11 +565,7 @@ export function createSyncFsSabBridge(
     copy: (from, to, mode, exclusive, keepsMode) => {
       run({ op: 'copy', path: from, arg2: to, mode, ...copyFlags(exclusive, keepsMode) }, to);
     },
-    create: (path, mode, opening, exclusive = true) => {
-      const flags = { ...(mode !== undefined ? { mode } : {}), ...(opening ? { opening } : {}) };
-      const r = run({ op: 'create', path, ...flags, exclusive, identity: true }, path);
-      return r.ok && r.kind === 'json' ? createdStat(r.json) : undefined;
-    },
+    ...making(run),
     chown: (path, uid, gid, follow, handle) => {
       const ids = { ...(uid !== undefined ? { uid } : {}), ...(gid !== undefined ? { gid } : {}) };
       changing(

@@ -104,6 +104,7 @@ export interface DriverPort {
 
 export interface ServedFilesystem {
   invalidate(paths: string[] | true): void;
+  ended(): Promise<void>;
 }
 
 export function fsError(code: string, message = code): Error & { code: string } {
@@ -281,6 +282,7 @@ export function serveFilesystem(
 ): ServedFilesystem {
   let open = false;
   let caps: DriverCapabilities = {};
+  const running = new Set<Promise<unknown>>();
   const reply = (message: object, transfer: Transferable[] = []) =>
     port.postMessage(message, transfer);
   let said = Number.NEGATIVE_INFINITY;
@@ -321,7 +323,11 @@ export function serveFilesystem(
       return;
     }
     if (!open) return;
-    dispatch(handlers, data, caps, alive).then(
+    const call = dispatch(handlers, data, caps, alive);
+    running.add(call);
+    const over = () => running.delete(call);
+    call.then(over, over);
+    call.then(
       (result) => {
         if (result instanceof Uint8Array) {
           const whole = result.byteOffset === 0 && result.byteLength === result.buffer.byteLength;
@@ -340,5 +346,11 @@ export function serveFilesystem(
     );
   });
   port.start?.();
-  return { invalidate: (paths) => reply({ invalidate: paths }) };
+  return {
+    invalidate: (paths) => reply({ invalidate: paths }),
+    async ended() {
+      open = false;
+      await Promise.allSettled(running);
+    },
+  };
 }
