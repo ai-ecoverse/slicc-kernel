@@ -117,7 +117,8 @@ export function stamp(model) {
 
 export function verdict(config, result) {
   let died = '';
-  if (result.status === 'error') {
+  if (result.message) died = `: ${result.message.trim().replace(/\s*\n\s*/g, ' ')}`;
+  else if (result.status === 'error') {
     const how = result.signal ? `killed by ${result.signal}` : `exit ${result.exit}`;
     const tail = (result.stderr || result.output || '').trim().split('\n').slice(-3).join(' | ');
     died = `: ${how}${tail ? `, ${tail}` : ''}`;
