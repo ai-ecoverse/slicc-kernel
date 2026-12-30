@@ -68,10 +68,10 @@ test('the mark of a tab that ended stays until it is cleared, and no new tab tak
   later.begin();
   later.end();
   assert.equal(reader.look(), undefined);
-  assert.deepEqual(await reader.left(), [1]);
+  assert.deepEqual(await reader.left(), [{ slot: 1, number: 0 }]);
   await reader.clear([]);
   assert.equal(reader.look(), undefined);
-  await reader.clear([1]);
+  await reader.clear(await reader.left());
   assert.deepEqual(await reader.left(), []);
   assert.ok(reader.look());
   assert.equal(reader.same(first), false);
@@ -88,6 +88,22 @@ test('clearing leaves the mark of a tab that is still there', async () => {
   next.begin();
   await reader.clear(left);
   assert.equal(reader.look(), undefined);
+});
+
+test('clearing leaves the mark of a later tab that ended in the same place', async () => {
+  const { tab, dies } = await world();
+  const [reader, writer] = [await tab(), await tab()];
+  writer.begin();
+  dies(1);
+  const left = await reader.left();
+  await reader.clear(left);
+  const next = await tab();
+  next.begin();
+  dies(1);
+  await reader.clear(left);
+  assert.equal(reader.look(), undefined);
+  await reader.clear(await reader.left());
+  assert.ok(reader.look());
 });
 
 test('an entry that is only half written counts as a change', async () => {

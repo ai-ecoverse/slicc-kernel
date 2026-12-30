@@ -14,6 +14,8 @@
    Send     it asks the browser for the native move or removal. Land: the browser does it. The two go through
             different processes, and the tab can end in between.
    Store    the record follows. Set: a change of mode or owner is this step alone.
+   Keep     the record couldn't be stored. The tab keeps it in memory and stores it later (StoreKept). Its mark
+            stays until then (FixKept), and other tabs can change N meanwhile.
    Clear    the number goes up again and the mark is taken away (FixTwo: a number that only goes up once,
             before the move, isn't enough).
             A look can meet a write and see only the new number or only the new mark. So an entry has a
@@ -21,6 +23,8 @@
             goes on only when its write has returned (Written).
    Die      a tab ends at any step. Its mark stays. Finish: another tab makes the record fit the file, and
             only then takes the mark away (FixFinish), and the number goes up, never back (FixUp).
+            A tab that is late to take the mark away (LateClear) does it only if the entry has the number that
+            it noted: another tab may have done it, and a new tab may have ended in the same place (FixNoted).
             FixLanded: by then the browser has done what the ended tab asked for.
    FixOrder: who can see what a move did, sees the entry that was written before it. Chrome doesn't promise
             it. It was measured: 9.7 million reads in Chrome 159, none wrong.
@@ -59,32 +63,33 @@
      src/fs/change-table.ts ChangeTable.look 6bd8669e
      src/fs/change-table.ts ChangeTable.same 03b04f4a
      src/fs/change-table.ts ChangeTable.put a00c3bdf
-     src/fs/change-table.ts ChangeTable.clear 8341f433
-     src/fs/change-table.ts ChangeTable.unowned e6de16ad
+     src/fs/change-table.ts ChangeTable.clear d3f54979
+     src/fs/change-table.ts ChangeTable.unowned c64283c4
 *)
 
 EXTENDS Naturals
 
 CONSTANTS Changes, Reads, FixFirst, FixTwo, FixCheck, FixOrder, FixFinish, FixUp, FixLanded, FixOld, FixOldAgain,
-          FixBusy, FixCount, FixKnown, FixSecond, FixAfter, FixMode
+          FixBusy, FixCount, FixKept, FixNoted, FixKnown, FixSecond, FixAfter, FixMode
 
 VARIABLES at, row, turn, step, goal, flight, entry, shown, left, old, finishing, finished,
-          pc, first, mem, got, reads, skipped, extra
+          pc, first, mem, got, reads, skipped, extra, noted
 vars == <<at, row, turn, step, goal, flight, entry, shown, left, old, finishing, finished,
-          pc, first, mem, got, reads, skipped, extra>>
+          pc, first, mem, got, reads, skipped, extra, noted>>
 
 Tabs == {"b", "c"}
 Files == {"mine", "closed", "none"}
 Goals == Files \cup {"mode"}
 Other(t) == IF t = "b" THEN "c" ELSE "b"
 Torn == [n |-> 98, busy |-> 1]
+None == [of |-> "no", e |-> Torn]
 Zero == [n |-> 0, busy |-> 0]
 Start == [t \in Tabs |-> Zero]
 Never == [t \in Tabs |-> [n |-> 99, busy |-> 1]]
 
 TypeOK ==
   /\ at \in Files /\ row \in Files /\ turn \in Tabs \cup {"free"} /\ flight \in Files \cup {"no"}
-  /\ step \in [Tabs -> {"idle", "marked", "sent", "landed", "stored", "dead"}]
+  /\ step \in [Tabs -> {"idle", "marked", "sent", "landed", "kept", "stored", "dead"}]
   /\ goal \in [Tabs -> Goals \cup {"none"}] /\ left \in 0..Changes
   /\ old \in {"no", "opening", "known"} /\ finishing \in Tabs \cup {"no"} /\ finished \in BOOLEAN
   /\ pc \in {"first", "rights", "early", "bytes", "second", "ask", "handed", "end"}
@@ -97,10 +102,10 @@ Init ==
   /\ left = Changes /\ old = "no" /\ finishing = "no" /\ finished = FALSE
   /\ pc = "first" /\ first = Never /\ mem \in {[of |-> at, under |-> Start], [of |-> at, under |-> Never]}
   /\ got = "none" /\ reads = Reads /\ skipped = FALSE
-  /\ extra = [t \in Tabs |-> "none"]
+  /\ extra = [t \in Tabs |-> "none"] /\ noted = None
 
 Reader == <<pc, first, mem, got, reads, skipped>>
-Rest == <<pc, first, mem, got, reads, skipped, extra>>
+Rest == <<pc, first, mem, got, reads, skipped, extra, noted>>
 More(t) == [n |-> entry[t].n, busy |-> IF FixCount THEN entry[t].busy + 1 ELSE 1]
 Less(t) == [n |-> entry[t].n + 1, busy |-> IF FixCount THEN entry[t].busy - 1 ELSE 0]
 Goes(t, to) == step' = [step EXCEPT ![t] = to]
@@ -135,6 +140,16 @@ Store(t) ==
   /\ Written(t)
   /\ step[t] = "landed" /\ row' = goal[t] /\ Goes(t, "stored")
   /\ UNCHANGED <<at, turn, goal, flight, left, old, finishing, finished>> /\ Quiet /\ UNCHANGED Rest
+Keep(t) ==
+  /\ Written(t)
+  /\ step[t] = "landed" /\ Goes(t, "kept") /\ turn' = "free"
+  /\ IF FixKept THEN Quiet ELSE Writes(t, Less(t))
+  /\ UNCHANGED <<at, row, goal, flight, left, old, finishing, finished>> /\ UNCHANGED Rest
+StoreKept(t) ==
+  /\ Written(t)
+  /\ step[t] = "kept" /\ turn = "free" /\ turn' = t /\ row' = at /\ flight = "no"
+  /\ IF FixKept THEN Goes(t, "stored") /\ Quiet ELSE Goes(t, "stored") /\ Writes(t, More(t))
+  /\ UNCHANGED <<at, goal, flight, left, old, finishing, finished>> /\ UNCHANGED Rest
 Set(t) ==
   /\ Written(t)
   /\ step[t] = "marked" /\ goal[t] = "mode" /\ Goes(t, "stored")
@@ -150,15 +165,16 @@ Clear(t) ==
 Beside(t) ==
   /\ Written(t)
   /\ step[t] # "dead" /\ extra[t] = "none" /\ extra' = [extra EXCEPT ![t] = "now"] /\ Writes(t, More(t))
-  /\ UNCHANGED <<at, row, turn, step, goal, flight, left, old, finishing, finished>> /\ UNCHANGED Reader
+  /\ UNCHANGED <<at, row, turn, step, goal, flight, left, old, finishing, finished, noted>> /\ UNCHANGED Reader
 Besides(t) ==
   /\ Written(t)
   /\ step[t] # "dead" /\ extra[t] = "now" /\ extra' = [extra EXCEPT ![t] = "over"] /\ Writes(t, Less(t))
-  /\ UNCHANGED <<at, row, turn, step, goal, flight, left, old, finishing, finished>> /\ UNCHANGED Reader
+  /\ UNCHANGED <<at, row, turn, step, goal, flight, left, old, finishing, finished, noted>> /\ UNCHANGED Reader
 
 Die(t) ==
   /\ step[t] \notin {"idle", "dead"} /\ step[Other(t)] # "dead" /\ Goes(t, "dead")
   /\ turn' = "free" /\ UNCHANGED <<at, row, goal, flight, left, old, finishing, finished>> /\ Quiet
+  /\ noted' = IF noted = None THEN [of |-> t, e |-> entry[t]] ELSE noted
   /\ extra' = [extra EXCEPT ![t] = "over"] /\ UNCHANGED Reader
 Finish(t) ==
   /\ Written(t) /\ Written(Other(t)) /\ step[t] = "dead" /\ step[Other(t)] = "idle" /\ turn = "free" /\ finishing = "no"
@@ -172,6 +188,10 @@ Finished(t) ==
   /\ row' = at
   /\ IF FixFinish THEN Writes(t, [n |-> IF FixUp THEN entry[t].n + 1 ELSE 0, busy |-> 0]) ELSE Quiet
   /\ UNCHANGED <<at, goal, flight, left, old>> /\ UNCHANGED Rest
+LateClear(t) ==
+  /\ ~FixNoted /\ noted.of = t /\ finished /\ step[t] = "dead" /\ finishing = "no" /\ Written(t)
+  /\ Writes(t, [n |-> entry[t].n + 1, busy |-> 0])
+  /\ UNCHANGED <<at, row, turn, step, goal, flight, left, old, finishing, finished>> /\ UNCHANGED Rest
 Show(t) ==
   /\ shown[t] # entry[t] /\ shown' = [shown EXCEPT ![t] = entry[t]]
   /\ UNCHANGED <<at, row, turn, step, goal, flight, entry, left, old, finishing, finished>>
@@ -189,7 +209,7 @@ OldMoves ==
   /\ \E f \in Files : f # at /\ at' = f /\ row' = f
   /\ UNCHANGED <<turn, step, goal, flight, old, finishing, finished>> /\ Quiet /\ UNCHANGED Rest
 
-Mover == <<at, row, turn, step, goal, flight, entry, shown, left, old, finishing, finished, extra>>
+Mover == <<at, row, turn, step, goal, flight, entry, shown, left, old, finishing, finished, extra, noted>>
 Marked(table) == \E t \in Tabs : table[t].busy > 0
 
 First ==
@@ -218,7 +238,7 @@ Asked ==
   /\ pc = "ask" /\ pc' = "first"
   /\ UNCHANGED <<first, mem, got, reads, skipped>> /\ UNCHANGED Mover
 
-Next == \/ \E t \in Tabs : Mark(t) \/ Send(t) \/ Store(t) \/ Set(t) \/ Clear(t) \/ Die(t)
+Next == \/ \E t \in Tabs : Mark(t) \/ Send(t) \/ Store(t) \/ Keep(t) \/ StoreKept(t) \/ LateClear(t) \/ Set(t) \/ Clear(t) \/ Die(t)
                            \/ Beside(t) \/ Besides(t)
                            \/ Finish(t) \/ Finished(t) \/ Show(t)
         \/ Land \/ OldOpens \/ OldKnown \/ OldMoves

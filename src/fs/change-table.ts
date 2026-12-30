@@ -25,6 +25,11 @@ type InPlace = FileSystemFileHandle & {
 
 export type Look = Uint32Array;
 
+export interface Left {
+  slot: number;
+  number: number;
+}
+
 export interface ChangeTableOptions {
   file: FileSystemFileHandle;
   name: string;
@@ -100,17 +105,18 @@ export class ChangeTable {
     return now?.every((word, i) => word === first[i]) ?? false;
   }
 
-  left(): Promise<number[]> {
-    return this.unowned(async () => true);
+  async left(): Promise<Left[]> {
+    const left: Left[] = [];
+    await this.unowned((slot, entry) => left.push({ slot, number: entry[NUMBER] as number }));
+    return left;
   }
 
-  async clear(slots: readonly number[]): Promise<void> {
-    await this.unowned(async (slot, entry) => {
-      if (!slots.includes(slot)) return false;
+  async clear(left: readonly Left[]): Promise<void> {
+    await this.unowned((slot, entry) => {
+      if (!left.some((one) => one.slot === slot && one.number === entry[NUMBER])) return;
       entry[NUMBER] = (entry[NUMBER] as number) + 1;
       entry[CHANGING] = 0;
       write(this.access, slot, entry);
-      return true;
     });
   }
 
@@ -136,22 +142,18 @@ export class ChangeTable {
     }
   }
 
-  private async unowned(
-    use: (slot: number, entry: Uint32Array) => Promise<boolean>
-  ): Promise<number[]> {
-    const used: number[] = [];
+  private async unowned(use: (slot: number, entry: Uint32Array) => void): Promise<void> {
     for (let slot = 0; slot < SLOTS; slot++) {
       if (slot === this.slot || quiet(entryAt(this.access, slot))) continue;
       const free = await held(this.locks, lockOf(this.name, slot));
       if (!free) continue;
       try {
         const entry = entryAt(this.access, slot);
-        if (entry && !quiet(entry) && (await use(slot, entry))) used.push(slot);
+        if (entry && !quiet(entry)) use(slot, entry);
       } finally {
         free();
       }
     }
-    return used;
   }
 }
 
