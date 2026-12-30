@@ -1,6 +1,7 @@
 import { longParent, PATH_MAX, storedSize } from '../../fs/limits.ts';
 import { type DylinkInfo, dylinkInfo } from './dylink.ts';
 import { E, wasiErrnoOf } from './wasi-abi.ts';
+import { bufferReaching } from './wasi-memory.ts';
 import { reseatTls } from './wasix-fork.ts';
 import { type Scalar, Trampolines } from './wasix-trampoline.ts';
 import { FuncTypes } from './wasm-functypes.ts';
@@ -517,7 +518,7 @@ export class WasixLinker {
     global.value = base;
     reseatTls(
       linked.instance.exports,
-      (at, length) => new Uint8Array(this.memory.buffer, at, length)
+      (at, length) => new Uint8Array(bufferReaching(this.memory, at + length), at, length)
     );
     return true;
   }
@@ -887,7 +888,7 @@ function align(n: number, to: number): number {
 }
 
 function growTo(memory: WebAssembly.Memory, bytes: number): void {
-  const pages = Math.ceil(bytes / PAGE) - memory.buffer.byteLength / PAGE;
+  const pages = Math.ceil(bytes / PAGE) - bufferReaching(memory, bytes).byteLength / PAGE;
   if (pages > 0) memory.grow(pages);
 }
 
