@@ -28,6 +28,7 @@ import {
 } from './handed-rights.ts';
 import { type HeldFile, HeldFiles } from './held-files.ts';
 import { KeptRights, type Rights } from './kept-rights.ts';
+import { checkLanding } from './landing.ts';
 import { bindDirectory, canClaimChild, claimChild, directoryAt, stillAt } from './legacy-copy.ts';
 import {
   fillMissing,
@@ -201,6 +202,13 @@ const REMOVALS = new Set(['rm', 'rename']);
 const CONTENTS = new Set(['readFileBuffer', 'pread', 'pwrite', 'append', 'truncate']);
 const CLOCK_SLACK_MS = 5000;
 const RETRY = Symbol('retry');
+const MEETINGS = 4;
+const MET: ReadonlySet<unknown> = new Set([
+  'NotFoundError',
+  'UnknownError',
+  'TypeMismatchError',
+  'InvalidModificationError',
+]);
 const PRIVATE_COPY = Symbol('private-copy');
 const UNBOUND = Symbol('unbound');
 const PRIVATE_NATIVE = Symbol('private-native');
@@ -4214,12 +4222,33 @@ export class OpfsFs implements KernelFs {
       to = to.replace(/\/+$/, '') || '/';
     } else if (from === to) return;
     await this.finishedAt(to);
-    for (;;) {
+    for (let met = 0; ; ) {
       try {
         return await this.renameOnce(from, to, directory, call);
       } catch (err) {
-        if (err !== RETRY) throw err;
+        if (err === RETRY) continue;
+        const why = await this.metAnother(err, from, to);
+        if (why !== RETRY || ++met === MEETINGS) throw why === RETRY ? err : why;
       }
+    }
+  }
+
+  private async metAnother(err: unknown, from: string, to: string): Promise<unknown> {
+    const { code, domName, name } = err as { code?: unknown; domName?: unknown; name?: unknown };
+    if (!MET.has(typeof code === 'string' ? domName : name)) return err;
+    for (const path of [from, to]) this.forget(`/${split(path)[0]}`);
+    try {
+      const source = await this.exactly(() => this.locate(from, false));
+      const parent = await this.exactly(() => this.locate(parentOf(to), true));
+      if (parent.handle?.kind !== 'directory') return fsError('ENOTDIR', to);
+      const target = await this.swapEntry(resolvePath(parent.path, baseOf(to)));
+      const folder = source.handle?.kind === 'directory';
+      if (target && (target.kind === 'directory') !== folder)
+        return fsError(folder ? 'ENOTDIR' : 'EISDIR', to);
+      if (folder) return err;
+      return (domName ?? name) === 'InvalidModificationError' ? fsError('EISDIR', to) : RETRY;
+    } catch (why) {
+      return missing(why) ? why : err;
     }
   }
 
@@ -4248,6 +4277,22 @@ export class OpfsFs implements KernelFs {
     }
     this.unfinished.delete(source.path);
     this.privateRename?.moved(source.path, destination);
+  }
+
+  private async landing<T>(
+    { path, handle }: Located,
+    to: { dir: FileSystemDirectoryHandle; name: string },
+    move: () => Promise<T>
+  ): Promise<T> {
+    if (!this.aside || handle?.kind !== 'file') return move();
+    const from = { dir: await this.dir(parentOf(path)), name: baseOf(path) };
+    const size = await this.io((handle as FileSystemFileHandle).getFile()).then(
+      (file) => file.size,
+      () => undefined
+    );
+    const moved = await move();
+    await checkLanding(from, to, size);
+    return moved;
   }
 
   private readonly unfinished = new Map<string, { to: string; error: Error }>();
@@ -4369,7 +4414,9 @@ export class OpfsFs implements KernelFs {
           const how = { target: target?.handle, intent: first, staged: swap, ino: ino() };
           given = await this.hand(source, staged, root, how);
           copies.left = given.left;
-          return this.place(source.handle as Handle, dir, staging, copies, copying);
+          return this.landing(source, { dir, name }, () =>
+            this.place(source.handle as Handle, dir, staging, copies, copying)
+          );
         });
       }).catch(async (err) => {
         if (first) await this.rollBack(staged, source.path, [first, second], given?.undo);
