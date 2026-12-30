@@ -340,6 +340,19 @@ test('while the storage is away, calls wait; after ten seconds they fail with EI
   tab.end();
 });
 
+test('the ten seconds start anew when the browser had put the page to sleep', {
+  timeout: 60_000,
+}, async () => {
+  const { fs, storage, tab, disk } = await prepared();
+  storage.cut({ down: 11_000 });
+  const writing = fs.writeFile('/d/old', 'awake');
+  await settled();
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11_500);
+  await writing;
+  assert.equal(disk.text('/d/old'), 'awake');
+  tab.end();
+});
+
 test('a kernel ends if a page deletes its metadata, and does not hold the page up', async () => {
   const { fs, storage, lasting, tab, name } = await prepared();
   await new Promise((resolve, reject) => {

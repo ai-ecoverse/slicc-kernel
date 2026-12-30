@@ -259,7 +259,7 @@ If the power goes in the middle of a write there, a new file of up to 64 KiB can
 
 WebKit keeps a page's storage in a process of its own. If that process ends while the page lives on, for instance because an iPhone needs its memory, the kernel opens its files and its metadata again and goes on ([#3111](https://github.com/ai-ecoverse/slicc-kernel/issues/3111)):
 
-- Programs wait until the storage is back. After ten seconds their calls fail with `EIO`, and work again once it is back.
+- Programs wait until the storage is back. After ten seconds their calls fail with `EIO`, and work again once it is back. If the browser put the page to sleep meanwhile, the ten seconds start anew when it wakes.
 - What `close` or `fsync` has reported as stored is stored.
 - A call that was under way is finished. It fails with `EIO` if another tab was at work on the same names and the kernel can't tell what happened.
 - A save on an OPFS folder that is mounted with `fsa` fails with `EIO` if it was cut, and the file can then be empty. Save it again.

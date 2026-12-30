@@ -2,6 +2,8 @@ import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 
 export const BACK_MS = 10_000;
+const TICK_MS = 500;
+const ASLEEP_MS = 3000;
 const TRY_MS = 50;
 const TRY_MAX_MS = 1000;
 const AGAIN = 2;
@@ -63,6 +65,20 @@ function there<T>(lookup: Promise<T>): Promise<T | undefined> {
     if (nameOf(err) === 'NotFoundError' || nameOf(err) === 'TypeMismatchError') return undefined;
     throw err;
   });
+}
+
+function afterAwake(ms: number, run: () => void): () => void {
+  let left = ms;
+  let last = performance.now();
+  const timer = setInterval(() => {
+    const gap = performance.now() - last;
+    last += gap;
+    left = gap > ASLEEP_MS ? ms : left - gap;
+    if (left > 0) return;
+    clearInterval(timer);
+    run();
+  }, TICK_MS);
+  return () => clearInterval(timer);
 }
 
 export function isOpen(db: IDBDatabase): boolean {
@@ -216,13 +232,10 @@ export class LastingStorage {
   live(): Promise<Link> {
     if (this.link) return Promise.resolve(this.link);
     const late = Promise.withResolvers<never>();
-    const timer = setTimeout(
-      () => late.reject(fsError('EIO', "the browser's storage has not come back")),
-      BACK_MS
+    const stop = afterAwake(BACK_MS, () =>
+      late.reject(fsError('EIO', "the browser's storage has not come back"))
     );
-    return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(() =>
-      clearTimeout(timer)
-    );
+    return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(stop);
   }
 
   private answers(link: Link): Promise<boolean> {
