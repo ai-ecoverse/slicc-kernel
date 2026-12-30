@@ -37,7 +37,9 @@
             both must be the same (FixAfter); else the bytes are dropped. A copy reads its source like
             this, and drops the bytes before they are stored.
    Write    Open: the file is held from here on. Opened: the record of now must allow it (openedAs,
-            FixOpened); else the file is closed unchanged. Store.
+            FixOpened); else the file is closed unchanged. Store. On WebKit (WriteAside) the file isn't
+            held against a move, so there connect-folders-checked is false; it is looked at all the same,
+            right before the write in place or the move of the hidden file.
    Create   Make: a file at N if there is none. If there is one by now, it is opened as for a write.
             Stamp: the record at N gets the user as owner, unless it is another file's by now (stampAlone,
             FixStamp). That of a file that is gone
@@ -61,21 +63,21 @@
 
    Code (compared with this model; `npm run models -- --stamp CheckedFile` after comparing again):
      src/fs/handed-rights.ts narrowed 8e23af09
-     src/fs/keeps-open.ts keepsOpenFiles c7bb3c2e
+     src/fs/keeps-open.ts keepsOpenFiles af85c523
      src/fs/opfs.ts sameFile 76633293
      src/fs/opfs.ts OpfsFs.ownNumber 1278d418
      src/fs/opfs.ts OpfsFs.moveBeside e303c90d
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
-     src/fs/opfs.ts OpfsFs.moveTo eaf4ea13
+     src/fs/opfs.ts OpfsFs.moveTo fb48476f
      src/fs/opfs.ts OpfsFs.mayReach a170b6fe
      src/fs/opfs.ts OpfsFs.sameWhile 87f84bb0
-     src/fs/opfs.ts OpfsFs.copyFile 293a15be
-     src/fs/opfs.ts OpfsFs.copyInto bae948c3
+     src/fs/opfs.ts OpfsFs.copyFile e2250478
+     src/fs/opfs.ts OpfsFs.copyInto 9185845e
      src/fs/opfs.ts OpfsFs.readAs f0b4b249
      src/fs/opfs.ts OpfsFs.openedAs 51af5932
-     src/fs/opfs.ts OpfsFs.positionedAt 6f7ac56a
-     src/fs/opfs.ts OpfsFs.rewrite 893dcef4
-     src/fs/opfs.ts OpfsFs.writeFile 1170c23e
+     src/fs/opfs.ts OpfsFs.positionedAt 0edbd880
+     src/fs/opfs.ts OpfsFs.rewrite adfbf61c
+     src/fs/opfs.ts OpfsFs.writeFile e96f25b5
      src/fs/opfs.ts OpfsFs.fileOrNew 14f407b8
      src/fs/opfs.ts OpfsFs.stampAlone 124d0fb4
      src/fs/opfs.ts OpfsFs.sameAs 33b08c71

@@ -301,6 +301,7 @@ export interface ServeDeps {
   rootId?: (root: FileSystemDirectoryHandle) => Promise<string>;
   storage: () => Promise<FileSystemDirectoryHandle>;
   syncAccess?: boolean;
+  leavesCopies?: boolean;
   createWorker: () => WasmWorkerLike;
   createDriverWorker?: () => WasmWorkerLike;
   pin?: (scripts: WorkerScripts | undefined) => void;
@@ -952,6 +953,7 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
       const fs = new OpfsFs(root, meta, dirsChannelOf(name), {
         ranged,
         room,
+        aside: deps.leavesCopies,
         ...holdFilesOf(req),
       });
       await fs.reconcile();

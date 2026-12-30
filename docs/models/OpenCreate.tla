@@ -52,7 +52,7 @@
      src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
      src/fs/opfs.ts OpfsFs.createInParent 965ae89d
      src/fs/opfs.ts OpfsFs.creating ce116925
-     src/fs/opfs.ts OpfsFs.writeFile 1170c23e
+     src/fs/opfs.ts OpfsFs.writeFile e96f25b5
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309
 *)

@@ -9,6 +9,7 @@ import { READAHEAD } from '../../src/fs/pages.ts';
 import { RangedFile } from '../../src/fs/ranged.ts';
 import { memoryRoot } from '../../src/node/memory-root.ts';
 import { install } from './cut-guests.mjs';
+import { createKernelOn, webkitDisk } from './webkit-opfs.mjs';
 
 const JSPI = typeof WebAssembly.Suspending === 'function';
 const SMALL = 'b'.repeat(18);
@@ -118,18 +119,39 @@ function hooked(root, change) {
   return wrap(root);
 }
 
-async function tabs(t, { options = {}, way = 'Node', packages = [], js = false }) {
+async function onWebKit(options, channel) {
+  const disk = webkitDisk();
+  let at;
+  const before = async (what, path) => {
+    if (path === PATH && (what === 'getFile' || what === 'bytes')) await at?.();
+  };
+  const kernel = await createKernelOn(disk, options, disk.tab({ before }), channel);
+  const { root } = disk.tab();
+  const peer = new OpfsFs(root, new MemoryMeta(), channel, { ranged: true, aside: true });
+  return { kernel, peer, onLook: (look) => (at = look) };
+}
+
+async function onStreams(options, channel, way) {
   let at;
   const plain = memoryRoot();
   if (way !== 'Node') Object.defineProperty(plain, 'directoryIdAt', { value: undefined });
   const root = hooked(plain, (getFile) => filed(getFile, FILES[way], async () => at?.()));
-  const channel = `slicc-kernel-dirs:replaced-${crypto.randomUUID()}`;
   setTestRootChannel(channel);
   const kernel = await createNodeKernel({ root, ranged: true, ...options }).finally(() =>
     setTestRootChannel(undefined)
   );
-  void t.after(() => kernel.terminate());
   const peer = new OpfsFs(root, new MemoryMeta(), channel, { ranged: true });
+  return { kernel, peer, onLook: (look) => (at = look) };
+}
+
+async function tabs(t, { options = {}, way = 'Node', packages = [], js = false }) {
+  const channel = `slicc-kernel-dirs:replaced-${crypto.randomUUID()}`;
+  const { kernel, peer, onLook } = await (way === 'WebKit' ? onWebKit : onStreams)(
+    options,
+    channel,
+    way
+  );
+  void t.after(() => kernel.terminate());
   await peer.peers().joined();
   for (const name of packages) await install(kernel, name);
   if (js) {
@@ -137,7 +159,7 @@ async function tabs(t, { options = {}, way = 'Node', packages = [], js = false }
     await kernel.writeFile('/node_modules/jr/package.json', JSON.stringify(manifest));
     await kernel.writeFile('/node_modules/jr/m.mjs', JS);
   }
-  return { kernel, peer, onLook: (look) => (at = look) };
+  return { kernel, peer, onLook };
 }
 
 const HOSTS = [
@@ -156,23 +178,29 @@ const HOSTS = [
   ['a JS program', { js: true }, ['jr']],
 ];
 
-const WAYS = ['Node', 'Chrome'];
+const WAYS = ['Node', 'Chrome', 'WebKit'];
+const TURN_MS = 15;
 const needsJspi = (setUp) =>
   setUp.options?.blocking === 'async' && !JSPI && 'this Node has no JSPI';
 
-async function atEveryStep({ kernel, onLook }, argv, was, heard, change, check) {
+async function atEveryStep(both, argv, was, heard, change, check) {
+  const { kernel, onLook } = both;
   for (let step = 1; ; step++) {
     await kernel.writeFile(PATH, was);
     await pause(heard ? 110 : 5);
     let looks = 0;
+    let done;
     onLook(async () => {
       if (++looks !== step) return;
       onLook(undefined);
-      await change(onLook);
+      done = change(onLook);
+      await Promise.race([done, pause(TURN_MS)]);
       if (heard) await pause(20);
     });
     const { status, stdout, stderr } = await kernel.run(argv);
     onLook(undefined);
+    await done;
+    await both.late;
     check(
       { status, stdout, stderr },
       `step ${step}, heard: ${heard}: ${status} ${shown(stdout)} ${stderr.slice(-200)}`
@@ -271,36 +299,37 @@ for (const [host, setUp, argv] of HOSTS)
     });
 
 for (const [host, setUp, argv] of HOSTS)
-  test(`${host}: another tab appends at any step and writes a new file a few steps later, and the program never gets a mix (#3133)`, {
-    timeout: 300_000,
-    skip: needsJspi(setUp),
-  }, async (t) => {
-    const both = await tabs(t, { ...setUp, way: 'Chrome' });
-    for (const waited of [true, false])
-      for (const later of [1, 2, 3])
-        await atEveryStep(
-          both,
-          argv,
-          LARGE,
-          false,
-          async (onLook) => {
-            await both.peer.append(PATH, encoded('+++'));
-            let left = later;
-            onLook(async () => {
-              if (--left > 0) return;
-              onLook(undefined);
-              const done = both.peer.writeFile(PATH, OTHER);
-              if (waited) await done;
-              else await pause(0);
-            });
-          },
-          ({ status, stdout, stderr }, step) => {
-            const what = `${later} later, waited: ${waited}: ${step}`;
-            if (status === 0) assert.ok([LARGE, `${LARGE}+++`, OTHER].includes(stdout), what);
-            else assert.match(stderr, STALE, what);
-          }
-        );
-  });
+  for (const way of WAYS)
+    test(`${host}, on files as ${way} has them: another tab appends at any step and writes a new file a few steps later, and the program never gets a mix (#3133)`, {
+      timeout: 300_000,
+      skip: needsJspi(setUp),
+    }, async (t) => {
+      const both = await tabs(t, { ...setUp, way });
+      for (const waited of [true, false])
+        for (const later of [1, 2, 3])
+          await atEveryStep(
+            both,
+            argv,
+            LARGE,
+            false,
+            async (onLook) => {
+              await both.peer.append(PATH, encoded('+++'));
+              let left = later;
+              onLook(async () => {
+                if (--left > 0) return;
+                onLook(undefined);
+                const done = both.peer.writeFile(PATH, OTHER);
+                both.late = done;
+                await Promise.race([done, pause(waited ? TURN_MS : 0)]);
+              });
+            },
+            ({ status, stdout, stderr }, step) => {
+              const what = `${later} later, waited: ${waited}: ${step}`;
+              if (status === 0) assert.ok([LARGE, `${LARGE}+++`, OTHER].includes(stdout), what);
+              else assert.match(stderr, STALE, what);
+            }
+          );
+    });
 
 test('in one tab, reading a file costs no more calls to the browser than before (#3133)', async (t) => {
   let looks = 0;

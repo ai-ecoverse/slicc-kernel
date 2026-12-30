@@ -1,3 +1,4 @@
+import { leavesCopies } from './leaves-copies.ts';
 import { openAccess } from './open-access.ts';
 import { TRIAL_PREFIX } from './room.ts';
 
@@ -65,7 +66,7 @@ async function keeps(
 }
 
 export async function keepsOpenFiles(root: FileSystemDirectoryHandle): Promise<boolean> {
-  if (!(await keeps(root, streamed))) return false;
+  if (leavesCopies() || !(await keeps(root, streamed))) return false;
   const file = globalThis.FileSystemFileHandle?.prototype;
   return !file || !('createSyncAccessHandle' in file) || keeps(root, accessed);
 }
