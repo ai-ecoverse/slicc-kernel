@@ -2,6 +2,8 @@ import { ChangeView } from '../fs/changes.ts';
 import { rawWait } from '../kernel/cpu-clock.ts';
 import {
   type DirectoryRoute,
+  HOLD_QUIET,
+  HOLD_SYNC,
   parseSyncFsStat,
   parseSyncFsUsage,
   ReplacedLookup,
@@ -259,7 +261,7 @@ type FsRequest = Omit<SyncFsRequest, 'token'>;
 function holds(
   json: (req: FsRequest, path: string) => unknown,
   run: (req: FsRequest, path: string) => SyncFsResult
-): Pick<SyncFsPosixBridge, 'hold' | 'heldReal' | 'openedStat' | 'resizeAccess'> {
+): Pick<SyncFsPosixBridge, 'hold' | 'sync' | 'heldReal' | 'openedStat' | 'resizeAccess'> {
   const reals = new Map<number, string>();
   const current = new Map<number, SyncFsBridgeStat>();
   return {
@@ -280,8 +282,12 @@ function holds(
         reals.delete(handle);
         current.delete(handle);
       }
-      run({ op: 'hold', path, mode, ...(handle !== undefined ? { handle } : {}) }, path);
+      const at = handle !== undefined ? { handle } : {};
+      run({ op: 'hold', path, mode: mode | (open ? want & HOLD_QUIET : 0), ...at }, path);
       return undefined;
+    },
+    sync: (path, handle) => {
+      run({ op: 'hold', path, mode: HOLD_SYNC, ...(handle !== undefined ? { handle } : {}) }, path);
     },
     heldReal: (handle) => reals.get(handle),
     openedStat: (handle) => current.get(handle),

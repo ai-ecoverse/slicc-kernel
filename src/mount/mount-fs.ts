@@ -51,6 +51,7 @@ import type {
   DriverOwner,
   DriverStatfs,
 } from './protocol.ts';
+import { lost, UnsavedError } from './unsaved.ts';
 
 export interface MountSpec {
   type: string;
@@ -84,6 +85,7 @@ export interface OpenedDriver {
 export interface MountDeps {
   open(type: string, spec: MountSpec): Promise<OpenedDriver>;
   busy(target: string): boolean;
+  writing?(path: string): boolean;
   changed?(...paths: string[]): void;
   doubted?(target: string): void;
   reshaped?(target: string): void;
@@ -235,20 +237,24 @@ export class HeldSet extends Set<HeldPaths> {
   private readonly idle: (path: string) => void;
   private readonly moved: ((from: string, to: string) => void) | undefined;
   private readonly writer: HeldWriter | undefined;
+  private readonly save: ((path: string) => Promise<void> | undefined) | undefined;
 
   constructor(
     idle: (path: string) => void,
     moved?: (from: string, to: string) => void,
-    writer?: HeldWriter
+    writer?: HeldWriter,
+    save?: (path: string) => Promise<void> | undefined
   ) {
     super();
     this.idle = idle;
     this.moved = moved;
     this.writer = writer;
+    this.save = save;
   }
 
   override add(holds: HeldPaths): this {
     holds.onIdle = this.idle;
+    holds.onSave = (path) => this.save?.(path);
     holds.onMoved = this.moved;
     const { writer } = this;
     if (writer) holds.onWriter = (id, path, on) => writer(holds, id, path, on);
@@ -260,6 +266,11 @@ export class HeldSet extends Set<HeldPaths> {
       for (const path of paths) holds.doubt(path, true);
       if (over !== undefined) holds.doubt(over);
     }
+  }
+
+  writes(path: string): boolean {
+    for (const holds of this) if (holds.writtenPaths().includes(path)) return true;
+    return false;
   }
 
   replace(path: string): void {
@@ -284,10 +295,24 @@ export class HeldSet extends Set<HeldPaths> {
   }
 
   override delete(holds: HeldPaths): boolean {
-    const removed = super.delete(holds);
+    const there = this.has(holds);
+    for (const saving of this.ended(holds)) void saving?.catch(lost);
+    return there;
+  }
+
+  execed(holds: HeldPaths): void {
+    const written = [...holds.keys()];
+    holds.clear();
+    for (const path of written) this.idle(path);
+    for (const path of holds.writtenPaths()) void this.save?.(path)?.catch(lost);
+  }
+
+  ended(holds: HeldPaths): Array<Promise<void> | undefined> {
+    super.delete(holds);
     for (const path of new Set([...holds.keys(), ...holds.opens.keys()])) this.idle(path);
+    const saving = holds.writtenPaths().map((path) => this.save?.(path));
     holds.releaseAll();
-    return removed;
+    return saving;
   }
 }
 
@@ -309,6 +334,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private readonly handles = new Map<number, string>();
   private readonly keptHandles = new Map<number, KeptFile>();
   private readonly uses = new Map<KeptFile, number>();
+  private saving: Promise<void> | undefined;
   private lastHandle = 0;
   private owning: string | undefined;
   private readonly bound = new Map<
@@ -323,6 +349,21 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
   private doubts = 0;
 
   onIdle?: (path: string) => void;
+
+  onSave?: (path: string) => Promise<void> | undefined;
+
+  takeSaving(): Promise<void> | undefined {
+    const { saving } = this;
+    this.saving = undefined;
+    return saving;
+  }
+
+  writtenPaths(): string[] {
+    const paths = new Set<string>();
+    for (const [id, mode] of this.modes)
+      if (mode & HOLD_WRITE && !this.keptHandles.has(id)) paths.add(this.handles.get(id) as string);
+    return [...paths];
+  }
 
   onWriter?: (id: number, path: string, on: boolean) => void;
 
@@ -532,6 +573,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
     const known = handle === undefined ? undefined : this.handles.get(handle);
     const key = known ?? real ?? this.keyOf(path);
     if (key !== path) this.aliases.set(path, key);
+    const wrote = !on && this.writtenPaths().includes(key);
     if (handle !== undefined) {
       const kept = this.keptHandles.get(handle);
       this.handles.delete(handle);
@@ -557,6 +599,7 @@ export class HeldPaths extends Map<string, number> implements UnlinkHolder {
       for (const [alias, target] of this.aliases) if (target === key) this.aliases.delete(alias);
       this.onIdle?.(key);
     }
+    if (wrote && !this.writtenPaths().includes(key)) this.saving = this.onSave?.(key);
     if (!on) return undefined;
     this.handles.set(++this.lastHandle, key);
     return this.lastHandle;
@@ -775,6 +818,8 @@ interface WriteSession {
   fh: Promise<number>;
   extents: Array<[number, number]>;
   truncated: boolean;
+  writes: Set<Promise<unknown>>;
+  cut?: { size: number; at: number };
 }
 
 export type AtRoot = <T>(version: number, run: (release: () => void) => Promise<T>) => Promise<T>;
@@ -785,6 +830,8 @@ export class MountTable {
   private readonly mounts = new Map<string, Mount>();
   private readonly sessions = new Map<string, WriteSession>();
   private readonly committing = new Map<string, { mount: Mount; done: Promise<void> }>();
+  private readonly unsaved = new Map<string, unknown>();
+  private readonly emptied = new Map<string, number>();
   private devices = 0;
   private rootGeneration = 0;
   private rootUsers = 0;
@@ -1051,7 +1098,7 @@ export class MountTable {
     this.reshaped(at);
     const waits = [...this.sessions]
       .filter(([, s]) => s.mount === mount)
-      .map(([real]) => this.commit(real));
+      .map(([real]) => this.saved(real).catch(lost));
     for (const c of this.committing.values()) if (c.mount === mount) waits.push(c.done);
     const close = () => {
       mount.conn.close();
@@ -1093,12 +1140,39 @@ export class MountTable {
           straight
         ) as Promise<number>;
       const before = this.committing.get(real)?.done ?? Promise.resolve();
-      const fh = before.then(open, open);
-      session = { mount, fh, extents: [], truncated: false };
+      const opened = before.then(open, open);
+      const again = this.emptied.delete(real);
+      const fh = again ? opened.then((it) => this.cutTo(mount, rel, 0).then(() => it)) : opened;
+      session = { mount, fh, extents: [], truncated: again, writes: new Set() };
+      if (again) session.cut = { size: 0, at: Date.now() };
       this.sessions.set(real, session);
       fh.catch(() => this.sessions.delete(real));
     }
     return session;
+  }
+
+  private cutTo(mount: Mount, rel: string, size: number): Promise<unknown> {
+    return mount.conn.call({ op: 'setattr', path: rel, size });
+  }
+
+  async cut(mount: Mount, real: string, rel: string, size: number, straight: boolean) {
+    const session = this.session(mount, real, rel, straight);
+    session.truncated = true;
+    session.cut = { size, at: Date.now() };
+    session.extents = session.extents
+      .filter(([from]) => from < size)
+      .map(([from, end]) => [from, Math.min(end, size)]);
+    await this.during(session, () => this.cutTo(mount, rel, size));
+  }
+
+  cuts(mount: Mount, real: string): boolean {
+    if (!mount.caps.sessions || !mount.caps.cutsInSession) return false;
+    return this.sessions.has(real) || this.deps.writing?.(real) === true;
+  }
+
+  unstored(real: string): { size: number; at: number } | undefined {
+    const at = this.emptied.get(real);
+    return this.sessions.get(real)?.cut ?? (at === undefined ? undefined : { size: 0, at });
   }
 
   writing(real: string): WriteSession | undefined {
@@ -1112,7 +1186,13 @@ export class MountTable {
     session.mount.epoch++;
     const done = (async () => {
       try {
-        await session.mount.conn.call({ op: 'release', fh: await session.fh });
+        const fh = await session.fh;
+        await Promise.allSettled(session.writes);
+        await session.mount.conn.call({ op: 'release', fh });
+      } catch (err) {
+        this.unsaved.set(real, err);
+        if (session.cut && this.deps.writing?.(real)) this.emptied.set(real, session.cut.at);
+        throw err;
       } finally {
         this.forget(session.mount, real);
       }
@@ -1124,6 +1204,30 @@ export class MountTable {
     };
     done.then(settle, settle);
     return done;
+  }
+
+  async saved(real: string): Promise<void> {
+    await this.commit(real).catch(() => undefined);
+    if (!this.deps.writing?.(real) && this.emptied.delete(real)) this.forgetAt(real);
+    if (!this.unsaved.has(real)) return;
+    const err = this.unsaved.get(real);
+    this.unsaved.delete(real);
+    throw new UnsavedError(real, err);
+  }
+
+  private forgetAt(real: string): void {
+    const found = this.locate(real);
+    if (found) this.forget(found.mount, real);
+  }
+
+  async during<T>(session: WriteSession, op: (fh: number) => Promise<T>): Promise<T> {
+    const run = session.fh.then(op);
+    session.writes.add(run);
+    try {
+      return await run;
+    } finally {
+      session.writes.delete(run);
+    }
   }
 
   async commitUnder(prefix: string): Promise<void> {
@@ -1230,7 +1334,7 @@ export class MountTable {
     return this.getattr(mount, path, rel, false, true).then(
       (attr) =>
         !attr.pathIno && attr.ino === ino && this.locate(path)?.mount === mount && mount.dev === dev
-          ? { dev, size: attr.size }
+          ? { dev, size: this.unstored(path)?.size ?? attr.size }
           : undefined,
       () => undefined
     );
@@ -1630,6 +1734,7 @@ class MountFs implements KernelFs {
   }
 
   private async readWhole(mount: Mount, real: string, rel: string): Promise<Uint8Array> {
+    if (this.table.unstored(real)?.size === 0) return new Uint8Array(0);
     await this.table.commit(real);
     const attr = await this.table.getattr(mount, real, rel, this.rejectLinks);
     if (attr.kind === 'directory') throw errnoError('EISDIR', real);
@@ -1769,6 +1874,8 @@ class MountFs implements KernelFs {
     ) {
       throw errnoError('EISDIR', real);
     }
+    if (offset >= (this.table.unstored(real)?.size ?? Number.POSITIVE_INFINITY))
+      return new Uint8Array(0);
     await this.table.commitOverlapping(real, offset, length);
     const fh = (await this.ask(mount, {
       op: 'open',
@@ -1862,8 +1969,9 @@ class MountFs implements KernelFs {
     if (mount.caps.sessions) {
       const session = this.table.session(mount, real, rel, this.rejectLinks);
       const end = offset + bytes.length;
-      await this.writeRuns(mount, await session.fh, offset, bytes, transfer);
+      await this.table.during(session, (fh) => this.writeRuns(mount, fh, offset, bytes, transfer));
       noteExtent(session.extents, offset, end);
+      if (session.cut) session.cut = { size: Math.max(session.cut.size, end), at: Date.now() };
       this.table.forget(mount, real);
       return;
     }
@@ -1927,10 +2035,17 @@ class MountFs implements KernelFs {
     this.writable(mount, real);
     this.fits(mount, real, size);
     this.table.forget(mount, real);
+    if (!grow && this.table.cuts(mount, real)) {
+      await this.table
+        .cut(mount, real, rel, size, this.rejectLinks)
+        .finally(() => this.table.forget(mount, real));
+      return;
+    }
     const session = this.table.writing(real);
     if (session) session.truncated = true;
+    const resize = () => this.ask(mount, { op: 'setattr', path: rel, size, ...grow });
     try {
-      await this.ask(mount, { op: 'setattr', path: rel, size, ...grow });
+      await (session ? this.table.during(session, resize) : resize());
     } finally {
       this.table.forget(mount, real);
     }
@@ -2086,7 +2201,8 @@ class MountFs implements KernelFs {
       );
     }
     const real = normalizePath(path);
-    if (this.table.writing(real)?.truncated) await this.table.commit(real);
+    const session = this.table.writing(real);
+    if (session?.truncated && !session.cut) await this.table.commit(real);
     return this.statWriting(
       await this.table.getattr(found.mount, real, found.rel, this.rejectLinks, true),
       real,
@@ -2096,7 +2212,11 @@ class MountFs implements KernelFs {
 
   private statWriting(attr: DriverAttr, real: string, mount: Mount): FsStat {
     const ends = (this.table.writing(real)?.extents ?? []).map(([, end]) => end);
-    const st = statOf({ ...attr, size: Math.max(attr.size, ...ends) }, real, mount);
+    const cut = this.table.unstored(real);
+    const now = cut
+      ? { size: cut.size, mtime: Math.max(attr.mtime, cut.at) }
+      : { size: Math.max(attr.size, ...ends) };
+    const st = statOf({ ...attr, ...now }, real, mount);
     if (attr.pendingIdentity)
       st[publishForOpen] = async () => {
         const found = this.at(real);
