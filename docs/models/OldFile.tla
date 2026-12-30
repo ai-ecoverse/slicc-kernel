@@ -26,8 +26,8 @@
    replaced by what was written so far, as with fsync. A rename, which saves first.
 
    Code (compared with this model; `npm run models -- --stamp OldFile` after comparing again):
-     src/mount/mount-fs.ts MountTable.session 00a4c417
-     src/mount/mount-fs.ts MountTable.commit 0a0396e1
+     src/mount/mount-fs.ts MountTable.session d5139ee2
+     src/mount/mount-fs.ts MountTable.commit c0624c44
      src/mount/mount-fs.ts MountTable.cut cc762c39
      src/mount/mount-fs.ts MountTable.cuts ed99eefb
      src/mount/mount-fs.ts MountTable.unstored e3610a2b

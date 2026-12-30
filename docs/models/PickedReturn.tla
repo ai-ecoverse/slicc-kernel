@@ -1,0 +1,88 @@
+---- MODULE PickedReturn ----
+(* A picked folder that didn't answer for 30 seconds, and comes back by itself (#3144). The kernel gave
+   up on every call that was under way: each has failed with EIO. The browser may still finish them.
+
+   Here one call was given up on, the save of file f with the text "old". Another program has file g
+   open. It wrote part 1 before, and writes 2 and 3 and closes at any time.
+
+   Deliver  the save was still on its way to the driver, and arrives there.
+   Finish   the browser finishes the save: f is "old". It may never do so.
+   Stop     the driver takes no more calls of the old connection (ServedFilesystem.ended, FixStop).
+   Return   the folder has a new connection (MountTable.comeBack). FixWait: only when no old call runs.
+            FixGone: not if the folder was unmounted meanwhile. The driver drops what it has of a file
+            that missed a write (Medium.keepOnly, in ReturningDriver.back).
+   Umount   somebody unmounts the folder while it is failed.
+   Save     a program saves f with the text "new", and is told that it is saved.
+   Write    the next part of g. If the folder is failed, the program gets EIO and the file has missed
+            something (WriteSession.lost, FixTold); from then on each write gets EIO.
+   Close    if g has missed something, the close says EIO and saves nothing. Otherwise it saves g, or
+            says EIO because the folder is failed.
+
+   Newest: once "new" is saved, f is "new". Whole: a close without an error has saved all of g. Gone: an
+   unmounted folder has no connection. Back: when the browser is done with the save, the folder comes
+   back or is unmounted. If it never is, nothing here lets the folder come back.
+
+   Left out: a folder mounted again by hand while an old save still runs, which nothing prevents, as
+   before. The permission, which only decides whether the drive is empty when it comes back. A call of
+   the new connection that isn't answered: that is the same again.
+
+   Code (compared with this model; `npm run models -- --stamp PickedReturn` after comparing again):
+     src/mount/driver.ts serveFilesystem a4d2541d
+     src/mount/mount-fs.ts MountTable.crashed c8b89c1e
+     src/mount/mount-fs.ts MountTable.comeBack d041ed9f
+     src/mount/mount-fs.ts MountTable.session d5139ee2
+     src/mount/mount-fs.ts MountTable.commit c0624c44
+     src/mount/mount-fs.ts MountTable.during 1157f8b1
+     src/mount/mount-fs.ts MountTable.missed 4a1b3adf
+     src/mount/mount-fs.ts MountTable.changing ec281f70
+     src/launcher.ts Launcher.fsaDriver f15e6432
+*)
+EXTENDS Naturals
+
+CONSTANTS FixStop, FixWait, FixGone, FixTold
+
+VARIABLES old, stopped, conn, mounted, f, saved, part, kept, lost, closed, g
+vars == <<old, stopped, conn, mounted, f, saved, part, kept, lost, closed, g>>
+
+Init ==
+  /\ old \in {"queued", "running"} /\ stopped = FALSE
+  /\ conn = "failed" /\ mounted = TRUE
+  /\ f = "first" /\ saved = FALSE
+  /\ part = 2 /\ kept = {1} /\ lost = FALSE /\ closed = "no" /\ g = {}
+
+OfF == <<f, saved>>
+OfG == <<part, kept, lost, closed, g>>
+
+Deliver == /\ old = "queued" /\ ~stopped /\ old' = "running"
+           /\ UNCHANGED <<stopped, conn, mounted, OfF, OfG>>
+Finish == /\ old = "running" /\ old' = "over" /\ f' = "old"
+          /\ UNCHANGED <<stopped, conn, mounted, saved, OfG>>
+Stop == /\ FixStop /\ conn = "failed" /\ ~stopped /\ stopped' = TRUE
+        /\ UNCHANGED <<old, conn, mounted, OfF, OfG>>
+Return == /\ conn = "failed" /\ conn' = "ok"
+          /\ (FixStop => stopped)
+          /\ (FixWait => old # "running")
+          /\ (FixGone => mounted)
+          /\ kept' = (IF lost THEN {} ELSE kept)
+          /\ UNCHANGED <<old, stopped, mounted, OfF, part, lost, closed, g>>
+Umount == /\ mounted /\ conn = "failed" /\ mounted' = FALSE
+          /\ UNCHANGED <<old, stopped, conn, OfF, OfG>>
+Save == /\ conn = "ok" /\ ~saved /\ f' = "new" /\ saved' = TRUE
+        /\ UNCHANGED <<old, stopped, conn, mounted, OfG>>
+Write == /\ closed = "no" /\ part <= 3 /\ part' = part + 1
+         /\ IF conn = "ok" /\ ~lost THEN kept' = kept \cup {part} /\ UNCHANGED lost
+            ELSE lost' = (lost \/ FixTold) /\ UNCHANGED kept
+         /\ UNCHANGED <<old, stopped, conn, mounted, OfF, closed, g>>
+Close == /\ closed = "no" /\ part = 4
+         /\ IF conn = "ok" /\ ~lost THEN closed' = "ok" /\ g' = kept
+            ELSE closed' = "EIO" /\ UNCHANGED g
+         /\ UNCHANGED <<old, stopped, conn, mounted, OfF, part, kept, lost>>
+
+Next == Deliver \/ Finish \/ Stop \/ Return \/ Umount \/ Save \/ Write \/ Close
+Spec == Init /\ [][Next]_vars /\ WF_vars(Stop) /\ WF_vars(Return)
+
+Newest == saved => f = "new"
+Whole == closed = "ok" => g = {1, 2, 3}
+Gone == ~mounted => conn # "ok"
+Back == (old = "over") ~> (conn = "ok" \/ ~mounted)
+====

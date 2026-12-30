@@ -801,6 +801,7 @@ export interface WriteSession {
   write(at: number, bytes: Uint8Array): Promise<void>;
   truncate(size: number): Promise<void>;
   close(): Promise<void>;
+  abort(): Promise<void>;
 }
 
 export function syncAccessHandles(scope: object = globalThis): boolean {
@@ -3337,6 +3338,7 @@ export class OpfsFs implements KernelFs {
         this.wrote(handle);
         this.committed(target);
       },
+      abort: () => writable.abort().finally(() => resume?.()),
     };
   }
 
