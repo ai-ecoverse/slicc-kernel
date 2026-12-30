@@ -67,7 +67,11 @@ const OPTIONS = {
   async: { blocking: 'async', emscripten: 'kernel' },
 };
 
-const UNLIMITED = new Set(["emscripten: 'kernel'", 'WASI', 'Emscripten on the async host']);
+const GOES_ON_WITHOUT_STAT = new Set([
+  "emscripten: 'kernel'",
+  'WASI',
+  'Emscripten on the async host',
+]);
 
 const kernels = {};
 let silence;
@@ -154,13 +158,13 @@ test('a read of every kind of program goes on after the kernel was asleep', TIME
 });
 
 test(
-  'if the storage is silent for 25 seconds in front, a read fails with EIO, or waits where it has no limit',
+  'if the storage is silent for 25 seconds in front, a read fails with EIO, or goes on if only its stat failed',
   TIMEOUT,
   async () => {
     const results = await all(() => later(SILENT_MS));
-    read(results.filter(({ route }) => UNLIMITED.has(route)));
-    for (const { route, wanted, status, stdout, stderr, ms } of results) {
-      if (UNLIMITED.has(route)) continue;
+    const went = ({ route, status }) => GOES_ON_WITHOUT_STAT.has(route) && status === 0;
+    read(results.filter(went));
+    for (const { route, wanted, status, stdout, stderr, ms } of results.filter((r) => !went(r))) {
       assert.notEqual(status, 0, route);
       assert.doesNotMatch(stdout, new RegExp(wanted), route);
       assert.match(stdout + stderr, /EIO|I\/O error/, route);

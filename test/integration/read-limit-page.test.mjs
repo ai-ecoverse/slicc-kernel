@@ -11,6 +11,7 @@ const FROZEN_MS = 32_000;
 const JS = `
 export default async function main(ctx) {
   let longest = 0;
+  ctx.sync.fs.writeFile('/tmp/began-js', '');
   for (const end = Date.now() + 40_000; Date.now() < end; ) {
     const began = performance.now();
     ctx.sync.fs.readFile('/tmp/kept');
@@ -23,6 +24,7 @@ export default async function main(ctx) {
 const PYTHON = `
 import os, time
 longest = 0
+open('/tmp/began-python', 'w').close()
 end = time.time() + 40
 while time.time() < end:
     began = time.monotonic()
@@ -32,7 +34,7 @@ while time.time() < end:
 print(round(longest * 1000))
 `;
 const SHELL =
-  'end=$((SECONDS + 40)); while [ $SECONDS -lt $end ]; do cat /tmp/kept > /dev/null || exit 1; done';
+  '> /tmp/began-shell; end=$((SECONDS + 40)); while [ $SECONDS -lt $end ]; do cat /tmp/kept > /dev/null || exit 1; done';
 
 test('programs that read go on after Chrome has frozen their page for 32 seconds', {
   timeout: 300_000,
@@ -57,7 +59,11 @@ test('programs that read go on after Chrome has frozen their page for 32 seconds
     },
     [['jw'], ['python3', '-c', PYTHON], ['bash', '-c', SHELL]]
   );
-  await sleep(4000);
+  await page.until(async () => {
+    const names = await window.opfs.list('tmp');
+    return names.filter((name) => name.startsWith('began-')).length === 3;
+  });
+  await sleep(1000);
   await page.send('Page.setWebLifecycleState', { state: 'frozen' });
   await sleep(FROZEN_MS);
   await page.send('Page.setWebLifecycleState', { state: 'active' });
