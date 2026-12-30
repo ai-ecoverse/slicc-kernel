@@ -278,7 +278,7 @@ export function serveFilesystem(
   port: DriverPort,
   handlers: FilesystemHandlers,
   capabilities: DriverCapabilities = {},
-  options: { owned?: boolean } = {}
+  options: { owned?: boolean; before?: () => Promise<void> | undefined } = {}
 ): ServedFilesystem {
   let open = false;
   let caps: DriverCapabilities = {};
@@ -316,6 +316,14 @@ export function serveFilesystem(
       });
     }
   }
+  async function started(request: DriverRequest): Promise<unknown> {
+    const before = options.before?.();
+    if (before !== undefined) {
+      await before;
+      if (!open) throw fsError('EIO');
+    }
+    return dispatch(handlers, request, caps, alive);
+  }
   port.addEventListener('message', (event) => {
     const data = event.data as { hello?: KernelDriverHello } & DriverRequest;
     if (data.hello) {
@@ -323,7 +331,7 @@ export function serveFilesystem(
       return;
     }
     if (!open) return;
-    const call = dispatch(handlers, data, caps, alive);
+    const call = started(data);
     running.add(call);
     const over = () => running.delete(call);
     call.then(over, over);

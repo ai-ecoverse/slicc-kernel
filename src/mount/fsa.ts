@@ -433,6 +433,13 @@ export function granted(handle: PermissionHandle): Promise<boolean> {
   );
 }
 
+export async function overlap(
+  a: FileSystemDirectoryHandle,
+  b: FileSystemDirectoryHandle
+): Promise<boolean> {
+  return (await a.resolve(b)) !== null || (await b.resolve(a)) !== null;
+}
+
 export function removableMedium(
   onLost: (handle: MediumHandle) => void,
   { renames: store, locks, changed }: MediumOptions = {}
