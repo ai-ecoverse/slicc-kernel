@@ -73,6 +73,9 @@ export function measured(how) {
     const got = { old: [], dist: [] };
     const failed = [];
     const until = Date.now() + MINUTES * 60_000;
+    const works = await round('dist');
+    console.log(`TAKE ${how} first ${JSON.stringify(works).slice(0, 300)}`);
+    console.log(`TAKE ${how} first old ${JSON.stringify(await round('old')).slice(0, 300)}`);
     const line = async (from) => {
       for (let n = from; Date.now() < until; n++) {
         const build = n % 2 ? 'old' : 'dist';

@@ -23,6 +23,16 @@ export default async (ctx) => {
     }
   await ctx.write(1, JSON.stringify(out));
 };`;
+const OPENS = `export default async (ctx) => { await ctx.fs.chmod('/srv/w', 0o777); };`;
+async function put(root, path, text) {
+  const names = path.split('/');
+  const name = names.pop();
+  let dir = root;
+  for (const part of names) dir = await dir.getDirectoryHandle(part, { create: true });
+  const out = await (await dir.getFileHandle(name, { create: true })).createWritable();
+  await out.write(text);
+  await out.close();
+}
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const now = () => performance.timeOrigin + performance.now();
 const kernels = new Map();
@@ -52,34 +62,25 @@ window.begin = async (build, id, count) => {
       return new Promise(() => {});
     });
   });
+  const top = await navigator.storage.getDirectory();
+  const root = await top.getDirectoryHandle(id, { create: true });
+  for (const [name, main] of [
+    ['take', MAIN],
+    ['opens', OPENS],
+  ]) {
+    const slicc = { commands: { [name]: { abi: 'js', module: 'main.mjs' } } };
+    await put(root, `node_modules/${name}/package.json`, JSON.stringify({ name, slicc }));
+    await put(root, `node_modules/${name}/main.mjs`, main);
+  }
+  await put(root, 'srv/w/.keep', '');
   const kernel = await boot(build, id);
-  const slicc = { commands: { take: { abi: 'js', module: 'main.mjs' } } };
-  await kernel.writeFile(
-    '/node_modules/take/package.json',
-    JSON.stringify({ name: 'take', slicc })
-  );
-  await kernel.writeFile('/node_modules/take/main.mjs', MAIN);
   for (const name of ['cone', 'guest']) await kernel.users.add({ name });
-  await kernel.writeFile('/srv/w/.keep', '');
-  const { stderr } = await kernel.run(['take', 'secrets', '0'], { cwd: '/srv/w' });
-  if (stderr) throw new Error(stderr);
   kernels.set(id, kernel);
-  await open(kernel);
+  const opened = await kernel.run(['opens'], { cwd: '/' });
+  if (opened.status !== 0) throw new Error(opened.stderr);
   await run(kernel, 'secrets', count, 'cone');
   await run(kernel, 'names', count, 'guest');
 };
-
-async function open(kernel) {
-  const main = `export default async (ctx) => { await ctx.fs.chmod('/srv/w', 0o777); };`;
-  const slicc = { commands: { opens: { abi: 'js', module: 'main.mjs' } } };
-  await kernel.writeFile(
-    '/node_modules/opens/package.json',
-    JSON.stringify({ name: 'opens', slicc })
-  );
-  await kernel.writeFile('/node_modules/opens/main.mjs', main);
-  const { status, stderr } = await kernel.run(['opens'], { cwd: '/' });
-  if (status !== 0) throw new Error(stderr);
-}
 
 window.move = (id, count) => {
   void run(kernels.get(id), 'move', count, 'cone');
