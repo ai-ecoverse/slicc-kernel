@@ -50,7 +50,7 @@
      src/kernel/vfs-file.ts keepingOpen f8cb0b8e
      src/kernel/vfs-file.ts VfsNodes.onEntry 69eb1f5b
      src/kernel/open-directory.ts OpenDirectory.stat 9c4385fc
-     src/kernel/process.ts WasmProcess.spawnOpen bb11467b
+     src/kernel/process.ts WasmProcess.spawnOpen 78960fd8
 *)
 EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS FixAdmission, FixNamespace, FixIdentity

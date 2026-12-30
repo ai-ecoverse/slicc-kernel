@@ -271,7 +271,7 @@ function openSocket(
       : req.domain === 'unix'
         ? new UnixDgram(net)
         : new KernelDgram(net);
-  const fd = fds.install(new OpenFile(file), 3);
+  const fd = fds.lowest(new OpenFile(file));
   return ok(req.withRef ? fileRef(fd, file) : fd);
 }
 
@@ -306,9 +306,9 @@ export async function socketSyscall(
         req.type === 'dgram' && req.domain === 'unix'
           ? UnixDgram.pair(net, proc.cred?.())
           : KernelSocket.pair(net, req.domain, proc.cred?.());
-      const first = fds.install(new OpenFile(a), 3);
+      const first = fds.lowest(new OpenFile(a));
       try {
-        return ok([first, fds.install(new OpenFile(b), 3)]);
+        return ok([first, fds.lowest(new OpenFile(b))]);
       } catch (e) {
         await Promise.resolve(fds.close(first));
         throw e;
@@ -515,7 +515,7 @@ function claimSecure(proc: SocketProcess, ref: ClaimRequest): SyncFsResult | Pro
   const { open, socket, session } = item;
   let fd: number;
   try {
-    fd = proc.fds.install(open.retain(), 3);
+    fd = proc.fds.lowest(open.retain());
   } catch (err) {
     sessions.put(item, true);
     throw err;
@@ -575,7 +575,7 @@ async function accept(
       );
       return;
     }
-    const fd = proc.fds.install(new OpenFile(socket), 3);
+    const fd = proc.fds.lowest(new OpenFile(socket));
     if (secures) socket.trackAdmission((removed) => proc.fds.onRemove(fd, removed));
     return { ...(ref.fileId === undefined ? { fd } : fileRef(fd, socket)), peer: socket.peer };
   } catch (err) {
@@ -626,7 +626,7 @@ async function secureConnect(
     return { ...(await tlsOverTransport(req, proc)), path: 'transport', substitutes: true };
   }
   const socket = proc.net.socket('inet');
-  const fd = proc.fds.install(new OpenFile(socket), 3);
+  const fd = proc.fds.lowest(new OpenFile(socket));
   try {
     const session = await connectSecure(proc, socket, req.host, req.port, req);
     return { ...fileRef(fd, socket), ...session };
@@ -674,7 +674,7 @@ async function tlsOverTransport(
     throw err;
   }
   return {
-    ...fileRef(proc.fds.install(new OpenFile(mine), 3), mine),
+    ...fileRef(proc.fds.lowest(new OpenFile(mine)), mine),
     alpnProtocol: 'http/1.1',
     servername,
   };

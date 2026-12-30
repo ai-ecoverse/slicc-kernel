@@ -43,7 +43,7 @@
    src/fs/opfs.ts OpfsFs.alonePlain ab21f74b
    src/fs/opfs.ts OpfsFs.copyFile 293a15be
    src/fs/opfs.ts OpfsFs.copyInto bae948c3
-   src/fs/opfs.ts OpfsFs.rm 536fd2c0
+   src/fs/opfs.ts OpfsFs.rm 32b7a2b6
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
    src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
    src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594

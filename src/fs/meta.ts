@@ -50,6 +50,7 @@ export interface MetaEntry {
       owner: { uid?: number; gid?: number; mode?: number };
     };
   };
+  late?: LateMove;
   rename?: {
     from: string;
     to: string;
@@ -79,6 +80,12 @@ export interface MetaEntry {
 }
 
 export type MetaChange = (entry: MetaEntry | undefined) => MetaEntry | undefined;
+
+export interface LateMove {
+  at: number;
+  given: MetaEntry;
+  sent: { size: number; mtime: number };
+}
 
 export interface MetaUpdate {
   path: string;
