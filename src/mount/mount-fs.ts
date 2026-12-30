@@ -197,6 +197,7 @@ const closesOther = (mount: Mount, mode: number | undefined): mode is number =>
   mode !== undefined && (mode & GROUP_BITS) === 0 && hidesOther(mount);
 
 type ModeChange = 'create' | 'chmod' | 'chown';
+const UNSTORED = new Set(['ENOSPC', 'EIO']);
 
 function modesOf(attr: DriverAttr, mount: Mount): Pick<FsStat, 'mode' | typeof HIDDEN_BITS> {
   const mode = maskedMode(attr, mount);
@@ -2402,6 +2403,17 @@ class MountFs implements KernelFs {
     await unsettled.made(unasked);
   }
 
+  private async askedMode(path: string, mode: number, set: () => Promise<void>): Promise<void> {
+    try {
+      await set();
+    } catch (err) {
+      const refused = UNSTORED.has((err as { code?: string }).code ?? '');
+      if (refused && this.table.unsettled.has(path))
+        await this.base.keepRights?.(path, { mode }, true);
+      throw err;
+    }
+  }
+
   private shown(path: string, st: FsStat): FsStat {
     const { unsettled } = this.table;
     const real = normalizePath(path);
@@ -3182,7 +3194,7 @@ class MountFs implements KernelFs {
       return this.based(
         [real],
         redirects,
-        () => this.base.chmod(real, mode, exact, options),
+        () => this.askedMode(real, mode, () => this.base.chmod(real, mode, exact, options)),
         ([to], n) => this.chmod(to as string, mode, exact, options, n)
       );
     }

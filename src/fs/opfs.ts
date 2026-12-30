@@ -200,6 +200,8 @@ const PAIRED = new Set(['rename', 'link', 'copyFile']);
 const LISTINGS = new Set(['readdir', 'readdirStat']);
 const REMOVALS = new Set(['rm', 'rename']);
 const CONTENTS = new Set(['readFileBuffer', 'pread', 'pwrite', 'append', 'truncate']);
+const TO_SECOND = new Set(['rename', 'link', 'copyFile', 'symlink']);
+const CHANGES_RIGHTS = new Set(['chmod', 'chown', 'utimes', 'lutimes', 'rm']);
 const CLOCK_SLACK_MS = 5000;
 const RETRY = Symbol('retry');
 const MEETINGS = 4;
@@ -390,6 +392,7 @@ type MetaOp =
   | 'quietly';
 
 const FILE_ID_TRIES = 3;
+const UNSTORED: ReadonlySet<unknown> = new Set(['ENOSPC', 'EIO']);
 
 function sidecar(meta: MetaStore): MetaStore {
   const pathOf = ([first]: unknown[]) =>
@@ -2116,7 +2119,7 @@ export class OpfsFs implements KernelFs {
     return this.amongPeers();
   }
 
-  async keepRights(path: string, change: OwnerChange): Promise<boolean> {
+  async keepRights(path: string, change: OwnerChange, owed = false): Promise<boolean> {
     const found = await this.locate(path, false);
     this.refuse(found.path);
     if (!found.handle) return false;
@@ -2130,9 +2133,11 @@ export class OpfsFs implements KernelFs {
         ...(mode !== undefined &&
           !this.modeStays(found, stored, mode) && { mode: mode & PERM_MASK }),
       },
-      stored
+      stored,
+      owed
     );
     if (!sameOwner(next, current)) await this.quota?.replayed();
+    if (owed && found.handle.kind === 'directory') await this.storeOrDrop(found.path);
     return true;
   }
 
@@ -3589,12 +3594,90 @@ export class OpfsFs implements KernelFs {
     const [file, existed, target] = await this.fileFor(path, create);
     if (existed) return { file, existed, target };
     if (!peered) {
-      await this.stampNew(target, owner, false);
+      await this.recorded(target, file, owner, () => this.stampNew(target, owner, false));
       return { file, existed, target };
     }
     if (!(await this.madeSince(began, file))) throw outdated(path);
-    const row = await this.stampAlone(target, owner, before);
+    const stamp = () => this.stampAlone(target, owner, before);
+    const row = await this.recorded(target, file, owner, stamp, before);
     return { file, existed, target, alone: true, row };
+  }
+
+  private async recorded<T>(
+    path: string,
+    handle: Handle,
+    owner: NewOwner | undefined,
+    record: () => Promise<T>,
+    before?: MetaEntry
+  ): Promise<T> {
+    try {
+      return await record();
+    } catch (err) {
+      if (UNSTORED.has((err as { code?: unknown }).code))
+        await this.unmake(path, handle, owner, before);
+      throw err;
+    }
+  }
+
+  private async unmake(
+    path: string,
+    handle: Handle,
+    owner: NewOwner | undefined,
+    before: MetaEntry | undefined
+  ): Promise<void> {
+    try {
+      const [row] = await this.recoveryRead([path]);
+      if (this.recordedMeanwhile(row, before) || (await this.unmade(path, handle))) return;
+      const fields = await this.newFields(path, owner, handle.kind === 'directory');
+      this.kept.keep(path, rightsOf(fields), row, true);
+    } finally {
+      this.forget(path);
+    }
+  }
+
+  private recordedMeanwhile(row: MetaEntry | undefined, before: MetaEntry | undefined): boolean {
+    if (!row || row.vacated || !this.amongPeers()) return false;
+    return (hasRights(row) || landed(row)) && !sameFile(before, row);
+  }
+
+  private async unmade(path: string, handle: Handle): Promise<boolean> {
+    const open =
+      this.heldUnder(parentOf(path)).includes(path) || this.remote?.heldWithin(path).length;
+    try {
+      if (handle.kind === 'file' && (await this.io(handle.getFile())).size > 0) return true;
+      if (open) return false;
+      await this.removePhysical(path, false, handle);
+      return true;
+    } catch (err) {
+      return missing(err);
+    }
+  }
+
+  unstored(path: string): (() => Promise<void>) | undefined {
+    return this.kept.owed().includes(path) ? () => this.storeOrDrop(path) : undefined;
+  }
+
+  private async storeOrDrop(path: string): Promise<void> {
+    const stored = await this.meta
+      .update(path, (row) => row)
+      .then(
+        () => true,
+        () => false
+      );
+    if (stored) return;
+    const handle = await this.swapEntry(path);
+    if (!handle || (await this.unmade(path, handle))) this.kept.forget(path);
+    this.changed(path);
+  }
+
+  async recordFirst(name: string, args: unknown[]): Promise<void> {
+    if (CHANGES_RIGHTS.has(name)) return;
+    const owed = this.kept.owed();
+    if (owed.length === 0) return;
+    const at = normalizePath(String(args[TO_SECOND.has(name) ? 1 : 0]));
+    const forms = [at, ...(await this.resolvedForms(at))];
+    for (const path of owed)
+      if (forms.some((form) => within(form, path))) await this.meta.update(path, (row) => row);
   }
 
   private async madeSince(began: number, file: FileSystemFileHandle): Promise<boolean> {
@@ -3879,27 +3962,31 @@ export class OpfsFs implements KernelFs {
         if (ino !== undefined && fields) {
           owner?.numbered?.(ino);
           const parent = parentOf(path);
-          await this.stampMade(path, async (leave) => {
-            let left = false;
-            await this.batched([
-              { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
-              {
-                path,
-                change: (entry) => {
-                  left = leave?.(entry) === true;
-                  return entry?.ino === ino && !left
-                    ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
-                    : entry;
+          await this.recorded(path, handle, owner, () =>
+            this.stampMade(path, async (leave) => {
+              let left = false;
+              await this.batched([
+                { path: parent, change: (entry) => directoryTime(parent, entry, stamp) },
+                {
+                  path,
+                  change: (entry) => {
+                    left = leave?.(entry) === true;
+                    return entry?.ino === ino && !left
+                      ? directoryTime(path, { ...occupied(entry), path, ...fields }, stamp)
+                      : entry;
+                  },
                 },
-              },
-            ]);
-            return !left;
-          });
+              ]);
+              return !left;
+            })
+          );
           return () => this.notifyDirectories([parent, path]);
         }
         if (fields)
-          await this.stampMade(path, (leave) =>
-            this.stampRow(path, fields, numbering(owner, newRecord), leave)
+          await this.recorded(path, handle, owner, () =>
+            this.stampMade(path, (leave) =>
+              this.stampRow(path, fields, numbering(owner, newRecord), leave)
+            )
           );
         return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
@@ -4023,7 +4110,9 @@ export class OpfsFs implements KernelFs {
         const stamp = directoryStamp();
         const own = { ...stamp, file: true as const, ino };
         void this.remember(made, handle, true);
-        await this.stampMade(made, (leave) => this.stampNew(made, owner, false, newRecord, leave));
+        await this.recorded(made, handle, owner, () =>
+          this.stampMade(made, (leave) => this.stampNew(made, owner, false, newRecord, leave))
+        );
         return () => this.touchCreated(stamp, made, own);
       })
     );
@@ -7617,6 +7706,7 @@ const WRITES = [
   const inner = proto.createExclusive as (...args: unknown[]) => Promise<unknown>;
   proto.createExclusive = async function (this: OpfsFs, ...args: unknown[]) {
     if (this.renamesLeft()) await this.tryAgain('createExclusive', args);
+    await this.recordFirst('createExclusive', args);
     return this.creationOp('createExclusive', args, inner).catch((err: unknown) => {
       throw this.failed(err, args[0], 'write');
     });
@@ -7636,6 +7726,7 @@ for (const [names, op] of [
     const dispatch = async function (this: OpfsFs, ...args: unknown[]) {
       try {
         if (this.renamesLeft()) await this.tryAgain(name, args);
+        if (op === 'write') await this.recordFirst(name, args);
         if (name === 'copyFile' && (args[2] as CopyOptions).exclusive)
           return await this.creationOp(name, args, inner);
         if (name === 'mkdir') {
