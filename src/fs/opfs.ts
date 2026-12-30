@@ -3626,10 +3626,11 @@ export class OpfsFs implements KernelFs {
     before: MetaEntry | undefined
   ): Promise<void> {
     try {
-      const [row] = await this.recoveryRead([path]);
+      const rows = await this.recoveryRead([path]).catch(nothing);
+      const row = rows?.[0];
       if (this.recordedMeanwhile(row, before) || (await this.unmade(path, handle))) return;
-      const fields = await this.newFields(path, owner, handle.kind === 'directory');
-      this.kept.keep(path, rightsOf(fields), row, true);
+      const fields = await this.newFields(path, owner, handle.kind === 'directory').catch(nothing);
+      this.kept.keep(path, rightsOf(fields ?? owner), row, true);
     } finally {
       this.forget(path);
     }
