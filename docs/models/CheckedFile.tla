@@ -72,11 +72,11 @@
      src/fs/opfs.ts OpfsFs.mayReach a170b6fe
      src/fs/opfs.ts OpfsFs.sameWhile 87f84bb0
      src/fs/opfs.ts OpfsFs.copyFile e2250478
-     src/fs/opfs.ts OpfsFs.copyInto e045affc
+     src/fs/opfs.ts OpfsFs.copyInto 9185845e
      src/fs/opfs.ts OpfsFs.readAs f0b4b249
      src/fs/opfs.ts OpfsFs.openedAs 51af5932
      src/fs/opfs.ts OpfsFs.positionedAt 0edbd880
-     src/fs/opfs.ts OpfsFs.rewrite 0d8bca25
+     src/fs/opfs.ts OpfsFs.rewrite adfbf61c
      src/fs/opfs.ts OpfsFs.writeFile e96f25b5
      src/fs/opfs.ts OpfsFs.fileOrNew 14f407b8
      src/fs/opfs.ts OpfsFs.stampAlone 124d0fb4

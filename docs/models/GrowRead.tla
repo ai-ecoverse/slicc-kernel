@@ -28,6 +28,7 @@
    WFree    W lets go of the lock.
    Die      W's tab crashes, at any moment. Its lock goes with it, and what it stored stays.
    Cut      the file is truncated between two writes (OpfsFs.truncate), without the grow lock.
+            On WebKit's way of writing it takes the lock (#3133), so there are fewer orders there.
 
    Appended P's append. "locks": P takes the grow lock too, as W does, and if W appends, they also
             take turns by the append lock (OpfsFs.endingAt). "any": W's kernel and P's haven't heard
@@ -77,9 +78,9 @@
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
      src/fs/opfs.ts OpfsFs.readFileBuffer 8f5e3e07
      src/fs/opfs.ts OpfsFs.readVersioned f061b379
-     src/fs/opfs.ts OpfsFs.pread d4c02277
+     src/fs/opfs.ts OpfsFs.pread 409af86d
      src/fs/opfs.ts OpfsFs.copyFile e2250478
-     src/fs/opfs.ts OpfsFs.copyInto e045affc
+     src/fs/opfs.ts OpfsFs.copyInto 9185845e
      src/fs/held-files.ts HeldFiles.use a15c72c6
 *)
 EXTENDS Naturals, Sequences

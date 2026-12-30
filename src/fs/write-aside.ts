@@ -1,3 +1,4 @@
+import { openAccess } from './open-access.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 
@@ -149,7 +150,7 @@ export class WriteAside {
   }
 
   private async inPlace(file: SyncFile, bytes: Uint8Array, steps: AsideSteps): Promise<boolean> {
-    const access = await patient(file.name, () => file.createSyncAccessHandle());
+    const access = await patient(file.name, () => openAccess(file));
     try {
       if (bytes.length > 0 && access.getSize() > 0) return false;
       await steps.ready?.();
@@ -187,7 +188,7 @@ export class WriteAside {
   }
 
   private async fill(file: SyncFile, source: Source, steps: AsideSteps): Promise<void> {
-    const access = await file.createSyncAccessHandle();
+    const access = await openAccess(file);
     try {
       for (let at = 0; at < source.size; at += PART) {
         const bytes = await source.part(at, Math.min(source.size, at + PART));

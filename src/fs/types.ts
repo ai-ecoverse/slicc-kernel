@@ -73,6 +73,7 @@ export interface FsStat {
   ranged?: boolean;
   linkable?: boolean;
   version?: string;
+  stamp?: string;
   uid?: number;
   gid?: number;
   fat?: true;

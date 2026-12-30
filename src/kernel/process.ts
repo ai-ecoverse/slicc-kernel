@@ -263,6 +263,8 @@ export type WasmSyscall = { rootVersion?: number } & (
 
       pin?: VersionPin;
 
+      begun?: string;
+
       handle?: number;
 
       ino?: number;
@@ -360,6 +362,8 @@ export type WasmSyscall = { rootVersion?: number } & (
       dirty?: boolean;
 
       pin?: VersionPin;
+
+      begun?: string;
 
       handle?: number;
 
@@ -2865,6 +2869,7 @@ export class WasmProcess {
         ...(req.truncate ? { truncate: true } : {}),
         ...(req.created ? { created: true } : {}),
         ...(req.pin ? { pin: req.pin } : {}),
+        ...(req.begun !== undefined ? { begun: req.begun } : {}),
         ...(id !== undefined && !req.orphan ? { id } : {}),
         ...(!req.orphan && this.mountedIdentity(req.handle)),
         ...(!req.orphan && (bound === undefined ? this.boundOf(req.handle) : { bound })),
@@ -3423,6 +3428,7 @@ export class WasmProcess {
           ...(req.orphan ? { orphan: req.orphan } : {}),
           ...(req.dirty ? { dirty: true } : {}),
           ...(req.pin ? { pin: req.pin } : {}),
+          ...(req.begun !== undefined ? { begun: req.begun } : {}),
           ...(id !== undefined ? { id } : {}),
           ...(!req.orphan && this.mountedIdentity(req.handle)),
           ...(!req.orphan && this.boundOf(req.handle)),

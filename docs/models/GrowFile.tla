@@ -59,7 +59,7 @@
      src/fs/opfs.ts OpfsFs.placed 4c346e20
      src/fs/opfs.ts OpfsFs.pwrite f7af7951
      src/fs/opfs.ts OpfsFs.truncate 1b9327b4
-     src/fs/opfs.ts OpfsFs.truncateAt 4ad056dc
+     src/fs/opfs.ts OpfsFs.truncateAt cc559704
 *)
 EXTENDS Naturals, Sequences
 
