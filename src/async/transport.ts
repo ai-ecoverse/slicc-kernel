@@ -3,6 +3,7 @@ import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import { syncError } from '../realm/sync-fs-wire.ts';
 import {
   decodeSabResult,
+  limitOf,
   SAB_CLOCK_I64,
   SAB_CLOCK_OFFSET,
   SAB_HEADER_BYTES,
@@ -469,14 +470,13 @@ export function createAsyncTransport(
     ms: number,
     label: string
   ): Promise<AsyncAnswer> => {
-    const answered = link.call(msg, transfer).then(async (value) => {
+    const answered = link.call({ ...msg, ...limitOf(ms) }, transfer).then(async (value) => {
       const reply = value as AsyncSyscallReply;
       if (!reply || !isAnswer(reply)) throw syncError('EIO', label);
       await mirrors.accept(reply.mirror);
       return reply;
     });
-    answered.catch(() => undefined);
-    return withTimeout(answered, ms, label).catch((err) => {
+    return answered.catch((err) => {
       throw (err as { code?: unknown }).code === 'EIO' ? err : syncError('EIO', label);
     });
   };

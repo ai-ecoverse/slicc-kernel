@@ -2073,7 +2073,7 @@ class MountFs implements KernelFs {
       return this.based(
         [real],
         redirects,
-        () => pread.call(this.base, real, offset, length, undefined, options),
+        () => pread.call(this.base, real, offset, length, version, options),
         ([to], n) => this.pread(to as string, offset, length, version, options, n)
       );
     }

@@ -67,7 +67,7 @@
      src/fs/opfs.ts OpfsFs.createInParent 965ae89d
      src/fs/opfs.ts OpfsFs.locked 7a0d5309
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
-     src/fs/opfs.ts OpfsFs.takeOver a38f10a7
+     src/fs/opfs.ts OpfsFs.takeOver c6378076
 *)
 
 CONSTANTS Makers, Deep, Locks, Agains, Strict, Renames, Left, Claims, FixWait, FixThere, FixSame, FixLeave
