@@ -47,7 +47,7 @@
      src/fs/lasting.ts LastingStorage.answers d99bb16e
      src/fs/lasting.ts LastingStorage.lost 576e482e
      src/fs/lasting.ts LastingStorage.reopen e9c885b8
-     src/fs/lasting.ts LastingStorage.live 67436a88
+     src/fs/lasting.ts LastingStorage.live 59aa8be6
      src/fs/lasting.ts LastingStorage.unmoved 2d7a24a9
      src/fs/lasting.ts LastingStorage.unremoved 0fb590d4
      src/fs/lasting-meta.ts LastingDb.mark bef041c0

@@ -17,6 +17,11 @@ const text = (data) => new TextDecoder().decode(data);
 
 async function tabOn(disk, name, channel = `slicc-kernel-dirs:${name}`) {
   const tab = disk.tab();
+  const { query } = tab.locks;
+  tab.locks.query = async () => {
+    await tab.background;
+    return query();
+  };
   const storage = cutStorage(tab.root, { factory: disk.idb });
   const { storage: lasting, meta } = await lastingRoot(
     { top: storage.top, locks: tab.locks, factory: storage.factory },
@@ -337,6 +342,18 @@ test('while the storage is away, calls wait; after ten seconds they fail with EI
   assert.equal(disk.text('/d/old'), 'later');
   await fs.writeFile('/tree/g', 'new');
   assert.equal((await fs.stat('/tree/g')).uid, 0);
+  tab.end();
+});
+
+test('the ten seconds do not run while the app is in the background, though the kernel is awake', {
+  timeout: 60_000,
+}, async () => {
+  const { fs, storage, tab, disk } = await prepared();
+  storage.cut({ down: 14_000 });
+  const writing = fs.writeFile('/d/old', 'in front');
+  tab.background = new Promise((resolve) => setTimeout(resolve, 13_000));
+  await writing;
+  assert.equal(disk.text('/d/old'), 'in front');
   tab.end();
 });
 

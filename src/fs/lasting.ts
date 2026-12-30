@@ -67,18 +67,23 @@ function there<T>(lookup: Promise<T>): Promise<T | undefined> {
   });
 }
 
-function afterAwake(ms: number, run: () => void): () => void {
-  let left = ms;
-  let last = performance.now();
-  const timer = setInterval(() => {
-    const gap = performance.now() - last;
-    last += gap;
-    left = gap > ASLEEP_MS ? ms : left - gap;
-    if (left > 0) return;
-    clearInterval(timer);
-    run();
-  }, TICK_MS);
-  return () => clearInterval(timer);
+function afterAwake(ms: number, awake: () => Promise<unknown>, run: () => void): () => void {
+  let stopped = false;
+  const count = async () => {
+    for (let left = ms; left > 0; ) {
+      const began = performance.now();
+      await new Promise((resolve) => setTimeout(resolve, TICK_MS));
+      if (stopped) return;
+      await Promise.allSettled([awake()]);
+      const took = performance.now() - began;
+      left = took > ASLEEP_MS ? ms : left - took;
+    }
+    if (!stopped) run();
+  };
+  void count();
+  return () => {
+    stopped = true;
+  };
 }
 
 export function isOpen(db: IDBDatabase): boolean {
@@ -232,7 +237,8 @@ export class LastingStorage {
   live(): Promise<Link> {
     if (this.link) return Promise.resolve(this.link);
     const late = Promise.withResolvers<never>();
-    const stop = afterAwake(BACK_MS, () =>
+    const awake = async () => this.options.locks?.query();
+    const stop = afterAwake(BACK_MS, awake, () =>
       late.reject(fsError('EIO', "the browser's storage has not come back"))
     );
     return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(stop);
