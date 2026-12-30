@@ -786,10 +786,13 @@ function embedderOptions(opts: SpawnWasmOptions): Partial<WasmProcessOptions> {
   };
 }
 
+type EndHooks = Pick<WasmProcessOptions, 'exitNow'> &
+  Required<Pick<WasmProcessOptions, 'exitSignal' | 'replaced'>>;
+
 export function processOptions(
   opts: SpawnWasmOptions,
   header: Int32Array,
-  hooks: Pick<WasmProcessOptions, 'raise' | keyof ThreadHooks | 'exitNow' | 'exitSignal'>,
+  hooks: Pick<WasmProcessOptions, 'raise' | keyof ThreadHooks> & EndHooks,
   created: Created
 ): WasmProcessOptions {
   return {
@@ -860,7 +863,8 @@ export function processOptions(
     unshare: hooks.unshare,
     onSigwait: hooks.onSigwait,
     ...(hooks.exitNow ? { exitNow: hooks.exitNow } : {}),
-    ...(hooks.exitSignal ? { exitSignal: hooks.exitSignal } : {}),
+    exitSignal: hooks.exitSignal,
+    replaced: hooks.replaced,
     ...(opts.program.abi === 'wasi' || opts.program.abi === 'js'
       ? { pendingBits: (first) => pendingIn(header, first) }
       : {}),
@@ -944,18 +948,47 @@ class Exit {
   }
 
   start(
-    worker: WasmWorkerLike,
     saving: ReadonlyArray<Promise<void> | undefined>,
     settle: (status: number) => void,
     code: number
   ): void {
     this.running = true;
-    this.workers.end(worker);
     const saved = saving.map((one) => one?.catch(lost));
     const over = Promise.all([this.process.exit().catch(() => undefined), ...saved]);
     void Promise.race([over, this.cut.promise])
       .then(() => this.workers.gone())
       .then(() => settle(code & 0xff));
+  }
+}
+
+type Listener = (event: MessageEvent) => void;
+
+function listen(worker: WasmWorkerLike, onMessage: Listener, onError: Listener): () => void {
+  worker.addEventListener('message', onMessage);
+  worker.addEventListener('error', onError);
+  return () => {
+    worker.removeEventListener('message', onMessage);
+    worker.removeEventListener('error', onError);
+  };
+}
+
+type Saving = ReadonlyArray<Promise<void> | undefined>;
+
+class Lease {
+  private saving: Saving | undefined;
+  private readonly release: () => Saving;
+
+  constructor(release: () => Saving) {
+    this.release = release;
+  }
+
+  get over(): boolean {
+    return this.saving !== undefined;
+  }
+
+  end(): Saving {
+    this.saving ??= this.release();
+    return this.saving;
   }
 }
 
@@ -1034,6 +1067,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
               exitSignal: (sig: number) => queueMicrotask(() => finish(128 + sig, sig)),
             }
           : { exitSignal: (sig: number) => terminate(128 + sig, sig) }),
+        replaced: () => holding.end() && finish,
       },
       created
     )
@@ -1068,6 +1102,18 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   let endedBy: number | undefined;
   const exit = new Exit(process, workers);
 
+  const holding = new Lease(() => {
+    deafen();
+    for (const tid of [...threads.keys()]) endThread(tid);
+    for (const part of [threadSignals, jsThreads]) part?.close();
+    close();
+    for (const link of [responder, lane]) link?.dispose();
+    revokeSyncFsToken(token);
+    const saving = opts.held?.ended(holds) ?? [];
+    workers.end(worker);
+    return saving;
+  });
+
   const finish = (code: number, sig?: number): void => {
     if (done) return void exit.signal(SIG.KILL);
     if (crash.status && !crash.reported) return;
@@ -1077,16 +1123,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     clocks.freeze();
     dying.clear();
     endedBy = sig ?? process.execTermsig;
-    worker.removeEventListener('message', onMessage);
-    worker.removeEventListener('error', onError);
-    for (const tid of [...threads.keys()]) endThread(tid);
-    threadSignals.close();
-    jsThreads?.close();
-    close();
-    responder.dispose();
-    lane?.dispose();
-    revokeSyncFsToken(token);
-    exit.start(worker, opts.held?.ended(holds) ?? [], settle, code);
+    exit.start(holding.end(), settle, code);
   };
   const exitNow = (code: number): void => {
     queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
@@ -1114,8 +1151,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     event.preventDefault();
     crash.take([CRASHED], workerError(event), finish);
   };
-  worker.addEventListener('message', onMessage);
-  worker.addEventListener('error', onError);
+  const deafen = listen(worker, onMessage, onError);
   const threads = new Map<number, () => void>();
   const endThread = (tid: number): void => {
     const end = threads.get(tid);
@@ -1148,12 +1184,10 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
       if (data?.type === WASM_THREAD_EXIT) endThread(workers.said(tw, tid));
       else handle(data, tw);
     };
-    tw.addEventListener('message', onThreadMessage);
-    tw.addEventListener('error', onError);
+    const deafenThread = listen(tw, onThreadMessage, onError);
     threads.set(tid, () => {
       threadSignals.delete(tid);
-      tw.removeEventListener('message', onThreadMessage);
-      tw.removeEventListener('error', onError);
+      deafenThread();
       calls.close();
       tresponder.dispose();
       workers.end(tw);
@@ -1162,7 +1196,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   };
   worker.postMessage(workerInit(opts, sab, process, lane?.lane), transferOf(opts, lane?.lane));
   const terminate = (code: number, sig: number): void => {
-    if (opts.program.abi !== 'wasi' || done) finish(code, sig);
+    if (opts.program.abi !== 'wasi' || done || holding.over) finish(code, sig);
     else dying.start(code, sig, header, process, () => finish(code, sig));
   };
   const signal = (sig: number, info?: SigInfo, first?: boolean): void => {
@@ -1183,7 +1217,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     onState: (listener) => process.onState(listener),
     memory: () => Atomics.load(header, SAB_I_MEMORY) * 65536,
     ...processViews(process, opts, header),
-    writesBack: () => opts.program.abi === 'wasi' && !done,
+    writesBack: () => opts.program.abi === 'wasi' && !done && !holding.over,
     ...clockViews(clocks),
   };
 }

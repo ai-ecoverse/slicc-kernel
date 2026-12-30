@@ -399,7 +399,8 @@ export function createProcessKernel(deps: ProcessKernelDeps): ProcessKernel {
   const execCaptures = new Map<number, () => void>();
 
   const execWait = (pid: number): number => {
-    const r = transport.call({ op: 'proc-exec', pid }, Infinity, `exec ${pid}`);
+    const captured = execCaptures.has(pid) ? { captured: true as const } : {};
+    const r = transport.call({ op: 'proc-exec', pid, ...captured }, Infinity, `exec ${pid}`);
     if (!r.ok) return -wasiErrno(r.errno);
     deps.afterChild();
     return r.kind === 'json' ? (r.json as [number, number])[1] : 0;

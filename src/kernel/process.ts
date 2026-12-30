@@ -438,7 +438,7 @@ export type WasmSyscall = { rootVersion?: number } & (
   | { op: 'binfmt-list' }
   | ({ op: 'mount' } & MountCall)
   | { op: 'umount'; target: string; flags: number }
-  | { op: 'proc-exec'; pid: number; pending?: number; tid?: number }
+  | { op: 'proc-exec'; pid: number; pending?: number; tid?: number; captured?: true }
   | { op: 'proc-identity' }
   | { op: 'proc-setpgid'; pid: number; pgid: number }
   | { op: 'proc-getpgid'; pid: number }
@@ -906,6 +906,8 @@ export interface WasmProcessOptions {
 
   writesBack?: (pid: number) => boolean;
 
+  replaced?: () => (status: number) => void;
+
   processes?: (viewer: Cred, child?: PlanningChild) => ProcessListing;
   reservePid?: (() => number) | undefined;
 
@@ -1281,6 +1283,7 @@ export class WasmProcess {
       ...(blocked ? { blocked } : {}),
       ...(req.dispositions ? { dispositions: req.dispositions } : {}),
     };
+    if (exec) await this.untilDead(this.fds.storeOthers(passed(stdio, inherit)));
     const pid = await this.children.spawn(
       directory ? { ...spawned, directory } : spawned,
       stdio,
@@ -1305,10 +1308,12 @@ export class WasmProcess {
     this.options.directoryTickets?.close();
     this.execed?.();
     await this.fds.closeAll();
+    const ends = req.captured ? undefined : this.options.replaced?.();
     try {
       const waited = await this.children.wait(req.pid, false);
       const termsig = waited[1] & 0x7f;
       if (termsig) this.execTermsig = termsig;
+      ends?.(termsig ? 128 + termsig : (waited[1] >> 8) & 0xff);
       return waited;
     } finally {
       this.execChild = undefined;
@@ -4668,6 +4673,13 @@ export class WasmProcess {
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);
     await this.options.http?.closeAll();
   }
+}
+
+function passed(stdio: ChildStdio[], inherit: InheritedSlot[] = []): Set<number> {
+  const fds = new Set<number>();
+  for (const slot of stdio) if ('fd' in slot) fds.add(slot.fd);
+  for (const slot of inherit) if ('kernel' in slot) fds.add(slot.kernel);
+  return fds;
 }
 
 function heldReadOnly(
