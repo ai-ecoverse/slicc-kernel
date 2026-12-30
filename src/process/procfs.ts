@@ -29,6 +29,15 @@ const FALLBACK_MEMORY = 4 * KIB * KIB * KIB;
 export const PID_FILES = ['cmdline', 'comm', 'stat', 'statm', 'status'] as const;
 export const SYSTEM_FILES = ['loadavg', 'meminfo', 'stat', 'uptime', 'version'] as const;
 
+export const PRIVATE_FILE_MODE = 0o100400;
+
+export const MESSAGES_PATH = '/proc/sys/kernel/slicc_messages';
+
+export const messagesFile = (listing: ProcessListing): string => listing.messages ?? '';
+
+export const sysMode = (file: ProcSysFile): number =>
+  file === messagesFile ? PRIVATE_FILE_MODE : FILE_MODE;
+
 export type ProcSysFile = string | ((listing: ProcessListing) => string);
 
 export interface ProcSysSource {
@@ -64,6 +73,7 @@ export const SYS_TREE: ProcSysTree = {
   kernel: {
     osrelease: `${OS_RELEASE}\n`,
     ostype: 'Linux\n',
+    slicc_messages: messagesFile,
     slicc_wasm_memories: (listing) =>
       `${listing.wasm?.live ?? 0} ${listing.wasm?.ceiling ?? 0} ${listing.wasm?.source ?? 'none'}\n`,
     slicc_shared_root: (listing) => `${listing.peers ?? 0}\n`,
@@ -125,15 +135,23 @@ export function sysEntry(
   return at;
 }
 
-export function sysText(file: ProcSysFile, listing: () => ProcessListing): string {
-  return typeof file === 'string' ? file : file(listing());
+export function sysText(
+  file: ProcSysFile,
+  listing: (messages?: true) => ProcessListing,
+  denied: () => Error
+): string {
+  if (typeof file === 'string') return file;
+  if (file !== messagesFile) return file(listing());
+  const found = listing(true);
+  if (found.messages === undefined) throw denied();
+  return file(found);
 }
 
 type PidFile = (typeof PID_FILES)[number];
 type SystemFile = (typeof SYSTEM_FILES)[number];
 
 export interface ProcSys extends ProcSysSource {
-  procList?(): ProcessListing;
+  procList?(messages?: true): ProcessListing;
   mountList?(): MountLine[];
 }
 
@@ -518,6 +536,26 @@ function pidSource(procList: () => ProcessListing, error: () => Error) {
   return { infoOf, peerOf, pidContent };
 }
 
+function contentOps(content: () => string, error: (errno?: number) => Error): object {
+  return {
+    open: (stream: ProcStream) => {
+      stream.sliccProc = encodeName(content());
+    },
+    read: (stream: ProcStream, buffer: Uint8Array, offset: number, length: number, at: number) => {
+      const data = stream.sliccProc ?? new Uint8Array(0);
+      const chunk = data.subarray(at, at + length);
+      buffer.set(chunk, offset);
+      return chunk.length;
+    },
+    llseek: (stream: ProcStream, offset: number, whence: number) => {
+      const end = stream.sliccProc?.length ?? 0;
+      const at = (whence === 1 ? stream.position : whence === 2 ? end : 0) + offset;
+      if (at < 0) throw error(EINVAL);
+      return at;
+    },
+  };
+}
+
 export function useProcfs(
   Fs: ProcFs,
   sys: ProcSys,
@@ -553,31 +591,16 @@ export function useProcfs(
     };
     return node;
   };
-  const file = (parent: ProcNode, name: string, content: () => string): ProcNode => {
-    const node = fresh(parent, name, FILE_MODE);
-    node.stream_ops = {
-      open: (stream: ProcStream) => {
-        stream.sliccProc = encodeName(content());
-      },
-      read: (
-        stream: ProcStream,
-        buffer: Uint8Array,
-        offset: number,
-        length: number,
-        at: number
-      ) => {
-        const data = stream.sliccProc ?? new Uint8Array(0);
-        const chunk = data.subarray(at, at + length);
-        buffer.set(chunk, offset);
-        return chunk.length;
-      },
-      llseek: (stream: ProcStream, offset: number, whence: number) => {
-        const end = stream.sliccProc?.length ?? 0;
-        const at = (whence === 1 ? stream.position : whence === 2 ? end : 0) + offset;
-        if (at < 0) throw error(EINVAL);
-        return at;
-      },
-    };
+  const file = (
+    parent: ProcNode,
+    name: string,
+    content: () => string,
+    mode = FILE_MODE
+  ): ProcNode => {
+    const node = fresh(parent, name, mode);
+    if (mode === PRIVATE_FILE_MODE)
+      node.node_ops.getattr = (of) => ({ ...attr(of), uid: 0, gid: 0 });
+    node.stream_ops = contentOps(content, error);
     return node;
   };
   const { infoOf, peerOf, pidContent } = pidSource(procList, error);
@@ -587,7 +610,7 @@ export function useProcfs(
       const next = sysChild(tree, child, sys);
       if (next === undefined) throw error();
       return isSysFile(next)
-        ? file(at, child, () => sysText(next, procList))
+        ? file(at, child, () => sysText(next, procList, () => error(EACCES)), sysMode(next))
         : sysDir(at, child, next);
     };
     dir.node_ops.readdir = () => ['.', '..', ...sysNames(tree, sys)];

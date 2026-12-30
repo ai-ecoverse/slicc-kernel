@@ -48,7 +48,8 @@ const HEAP_MAX = 2147483648;
 function procTree(call: (req: WasmSyscall) => unknown, pid: number): ProcTree {
   return new ProcTree(
     {
-      procList: () => call({ op: 'proc-list' }) as ProcessListing,
+      procList: (messages) =>
+        call({ op: 'proc-list', ...(messages && { messages }) }) as ProcessListing,
       mountList: () => call({ op: 'mount-list' }) as MountLine[],
       binfmtList: () => call({ op: 'binfmt-list' }) as BinfmtLine[],
     },

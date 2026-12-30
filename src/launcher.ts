@@ -160,6 +160,7 @@ import {
 } from './kernel/host.ts';
 import { type JobMember, JobTable } from './kernel/jobs.ts';
 import { type KernelLocks, kernelLocks } from './kernel/lock-service.ts';
+import { KernelMessages } from './kernel/messages.ts';
 import {
   DnsStub,
   dnsForward,
@@ -1490,6 +1491,7 @@ export class Launcher {
   readonly identities = { asked: 0, timedOut: 0 };
   private readonly nodes: VfsNodes;
   private readonly unlinked: UnlinkedKeeper;
+  private readonly messages = new KernelMessages();
   private readonly held = new HeldSet(
     (path) => this.released(path),
     (from, to) => {
@@ -1583,6 +1585,7 @@ export class Launcher {
       open: (type, spec) => this.driver(type, spec),
       busy: (target) => this.inUse(target),
       writing: (path) => this.writing(path),
+      unheard: this.messages.unheard,
       changed: (...paths) => {
         if (paths.some((path) => this.pnpmChain.has(path))) this.pnpmStale();
         this.watchers.changed(...paths);
@@ -1701,7 +1704,6 @@ export class Launcher {
     }
     [this.userPrograms, this.nproc] = this.programsByUser(options);
     this.users = this.userDb();
-    const { sudoClock } = options;
     this.sudoer = new Sudo({
       fs: this.fs,
       users: this.users,
@@ -1713,7 +1715,7 @@ export class Launcher {
       planFs: (reads) => this.sudoFs(reads),
       approve: options.approve,
       timeoutMs: options.sudoTimeoutMs,
-      now: sudoClock ? () => sudoClock.now() : undefined,
+      now: options.sudoClock?.now.bind(options.sudoClock),
     });
     this.cron = this.cronService(options.cron);
     this.watchCatalogs();
@@ -4087,12 +4089,17 @@ export class Launcher {
 
   private shownWithin(
     folders: Folders | undefined
-  ): Pick<SpawnWasmOptions, 'mount' | 'umount' | 'mounts' | 'statfs' | 'renames' | 'binfmts'> {
-    if (!folders) return {};
+  ): Pick<
+    SpawnWasmOptions,
+    'mount' | 'umount' | 'mounts' | 'statfs' | 'renames' | 'binfmts' | 'messages' | 'messagesShown'
+  > {
+    const { messages } = this;
+    if (!folders) return { messages, messagesShown: true };
     const refuse = async () => {
       throw fsError('EPERM', 'this connection may not mount or unmount file systems');
     };
     return {
+      messages,
       mount: refuse,
       umount: refuse,
       mounts: (viewer) => this.mountsFor(viewer, folders),
