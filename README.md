@@ -281,6 +281,42 @@ On WebKit this leaves a copy of the file too. There, let a worker write it: `cre
 
 Every kernel tab on the root finishes the writes in flight to that path (a file, or a whole tree) and holds it: reads, writes and new opens there wait. Once every tab has answered, the request commits and your callback runs. When it settles, the descriptors that were open on the path answer `ESTALE` from then on instead of reaching the new bytes, and the path is free again. If the request fails instead, the tabs let go and their descriptors carry on as if nothing had happened. A tab holds a path it hasn't committed for at most two seconds. A committed path stays held until your callback settles or your page closes, which counts as a replace; a program that waits on it for more than two seconds gets `EBUSY`, never the old file. Pass the `metadata` name you gave `createKernel`, if any, or else the same `root` you gave it, when that isn't the OPFS top level (the kernel's tabs then use a name derived from that directory), an `AbortSignal` as `signal`, and `timeoutMs` (2000 by default). It rejects without calling you with a `DOMException`: `NoModificationAllowedError` when a tab refuses or runs a kernel too old to answer, `TimeoutError` when a tab doesn't answer in time, `AbortError` when the signal aborts. A tab that closes meanwhile isn't waited for, and a kernel tab that starts meanwhile, even while no other tab is open, makes its opens of the path wait until your callback has settled (or answer `EBUSY` after two seconds), so its programs never see your write in progress. That kernel still boots as usual. A page that writes without asking still races the kernel's descriptors.
 
+### When WebKit cuts a page off its storage
+
+In browsers built on WebKit (Safari, the SLICC app), a page's storage lives in a process of its own, and iOS sometimes ends it while the page runs. The kernel can't go on then: its files fail with errors, and a `MessagePort` made before, such as a client's, is dead without a word. Programs that still run can do harm, because WebKit may tell them that a rename is done when it isn't, or show them an empty file. So stop the kernel first, wait until the storage answers, then reload the page:
+
+```js
+const root = await navigator.storage.getDirectory();
+await root.getDirectoryHandle('alive', { create: true });
+const LOST = ['UnknownError', 'InvalidStateError'];
+
+async function check() {
+  const error = await root.getDirectoryHandle('alive').then(() => null, (error) => error);
+  if (!LOST.includes(error?.name)) return;
+  kernel.terminate();
+  for (;;) {
+    try {
+      const fresh = await navigator.storage.getDirectory();
+      await fresh.getDirectoryHandle('alive', { create: true });
+      return location.reload();
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+}
+
+function watch() {
+  const opening = indexedDB.open('alive');
+  opening.onsuccess = () => {
+    opening.result.onclose = () => check().then(watch);
+  };
+}
+watch();
+document.addEventListener('visibilitychange', () => document.hidden || check());
+```
+
+The `close` event of a database comes a moment after the loss. The check on `visibilitychange` is for a page that was in the background, where iOS stops scripts. Keep `root` from the start of the page: only a handle from before the loss tells you of it, first with `UnknownError`, later also with `InvalidStateError`. An app should also stop after a second loss in a short time and ask the person, so that it doesn't reload for ever.
+
 ### Holding the files programs write (Chrome)
 
 `createKernel({ holdFiles: true })` makes the kernel keep an OPFS access handle open on each file a program has open for writing, from its first writable open to its last close, so the program's writes reach the file it opened. If the handle can't be taken when the file is opened, for instance because a page has a writable open on it at that moment, that descriptor writes by name as without the option, and the next open of the file tries again. While the handle is open, Chrome refuses every page, service worker and other tab a direct `createWritable`, `removeEntry` or `move` of that file, or of a directory it is in, with `NoModificationAllowedError`, at once, and the file stays as it was. A page that replaces, removes or moves files in the kernel's tree therefore has to call `requestRelease` first. The hold ends when the program closes the file, and shortly after its tab closes. The kernel's own `mv`, `rm`, copies and writes keep working, from any tab.
