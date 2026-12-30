@@ -281,6 +281,42 @@ On WebKit this leaves a copy of the file too. There, let a worker write it: `cre
 
 Every kernel tab on the root finishes the writes in flight to that path (a file, or a whole tree) and holds it: reads, writes and new opens there wait. Once every tab has answered, the request commits and your callback runs. When it settles, the descriptors that were open on the path answer `ESTALE` from then on instead of reaching the new bytes, and the path is free again. If the request fails instead, the tabs let go and their descriptors carry on as if nothing had happened. A tab holds a path it hasn't committed for at most two seconds. A committed path stays held until your callback settles or your page closes, which counts as a replace; a program that waits on it for more than two seconds gets `EBUSY`, never the old file. Pass the `metadata` name you gave `createKernel`, if any, or else the same `root` you gave it, when that isn't the OPFS top level (the kernel's tabs then use a name derived from that directory), an `AbortSignal` as `signal`, and `timeoutMs` (2000 by default). It rejects without calling you with a `DOMException`: `NoModificationAllowedError` when a tab refuses or runs a kernel too old to answer, `TimeoutError` when a tab doesn't answer in time, `AbortError` when the signal aborts. A tab that closes meanwhile isn't waited for, and a kernel tab that starts meanwhile, even while no other tab is open, makes its opens of the path wait until your callback has settled (or answer `EBUSY` after two seconds), so its programs never see your write in progress. That kernel still boots as usual. A page that writes without asking still races the kernel's descriptors.
 
+### When WebKit cuts a page off its storage
+
+In browsers built on WebKit (Safari, the SLICC app), a page's storage lives in a process of its own, and iOS sometimes ends it while the page runs. The kernel can't go on then: its files fail with errors, and a `MessagePort` made before, such as a client's, is dead without a word. A program that still runs may go on from a wrong answer: WebKit can say that a file was saved or removed when it wasn't, or show a file as empty. So stop the kernel first, wait until the storage answers, then reload the page:
+
+```js
+const root = await navigator.storage.getDirectory();
+await root.getDirectoryHandle('alive', { create: true });
+const LOST = ['UnknownError', 'InvalidStateError'];
+
+async function check() {
+  const error = await root.getDirectoryHandle('alive').then(() => null, (error) => error);
+  if (!LOST.includes(error?.name)) return;
+  kernel.terminate();
+  for (;;) {
+    try {
+      const fresh = await navigator.storage.getDirectory();
+      await fresh.getDirectoryHandle('alive', { create: true });
+      return location.reload();
+    } catch {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+}
+
+function watch() {
+  const opening = indexedDB.open('alive');
+  opening.onsuccess = () => {
+    opening.result.onclose = () => check().then(watch);
+  };
+}
+watch();
+document.addEventListener('visibilitychange', () => document.hidden || check());
+```
+
+The `close` event of a database comes a moment after the loss. The check on `visibilitychange` is for a page that was in the background, where iOS stops scripts. Keep `root` from the start of the page: only a handle from before the loss tells you of it, first with `UnknownError`, later also with `InvalidStateError`. An app should also stop after a second loss in a short time and ask the person, so that it doesn't reload for ever.
+
 ### Holding the files programs write (Chrome)
 
 `createKernel({ holdFiles: true })` makes the kernel keep an OPFS access handle open on each file a program has open for writing, from its first writable open to its last close, so the program's writes reach the file it opened. If the handle can't be taken when the file is opened, for instance because a page has a writable open on it at that moment, that descriptor writes by name as without the option, and the next open of the file tries again. While the handle is open, Chrome refuses every page, service worker and other tab a direct `createWritable`, `removeEntry` or `move` of that file, or of a directory it is in, with `NoModificationAllowedError`, at once, and the file stays as it was. A page that replaces, removes or moves files in the kernel's tree therefore has to call `requestRelease` first. The hold ends when the program closes the file, and shortly after its tab closes. The kernel's own `mv`, `rm`, copies and writes keep working, from any tab.
@@ -499,6 +535,7 @@ With the `dmi` option, `/sys/class/dmi/id` links to `/sys/devices/virtual/dmi/id
 - **Secrets stay out of processes.** Sealed values travel as placeholders that the page fills at the edge.
 - **Your files are in OPFS** (or on the mount you chose), where the OPFS API sees them. An interrupted directory rename is finished or rolled back at the next boot. If a program has put something at the new name meanwhile, that stays and the directory goes back to its old name. While the rename still needs one of its two names, making that name again fails with `EBUSY`. After a rename that failed because the disk is full, you don't have to wait for the next boot: once there is room again, the kernel finishes it when a program looks at one of the two names, with a few seconds between two tries. A big folder can take longer than that program waits, which is a second: until the files are there, it may still see them where they were. A directory that was to replace an empty one can be in neither place until then, and no program can reach its files. Until then the new directory has the owner and mode of the old one, or, when there is hardly any room for metadata, is closed to everyone but its owner, and to its owner too if it holds files of anyone else. That is also so after a rename that failed because the disk is full. Files that are then still under the old name too are closed to others until the next boot removes them. In Node and in a Durable Object, a directory moves to a free name in one step, so it stays where it was if that rename fails because the disk is full. A single file whose rename fails because the disk is full stays where it is. If it was to replace another file, it may have done so already, and then it keeps its own owner and mode. If a tab is closed while a program in it replaces a file, the name has the old file or the new one, with its own owner and mode, as soon as a program in another tab looks at it. Until then only those who may read both files can read it. Changing the mode, owner or name of a file that is being replaced waits for that, and fails with `EBUSY` after half a second.
 - **Linux semantics:** errno values, signals, `fork`, `waitpid`, renames, links and times follow Linux.
+- **Many large programs at once:** `rustc`, `cargo`, `zig`, Python and Perl may each grow to 4 GiB, and a browser has room for only so many of them on a page, about a dozen in Safari. When it refuses the next one, the kernel asks for a smaller limit, down to 1 GiB, and then waits until one of the others ends. The start fails with `EAGAIN` if none ends for 30 seconds, or if only the programs that are waiting for it are left.
 - **Resource limits** belong to each process and pass to its children across `fork`, spawn and `exec`. The kernel applies `RLIMIT_NOFILE`, 4096 by default, and for Wasm programs `RLIMIT_CPU`; it keeps and reports the other limits without applying them.
 - **Compatibility.** The public entries and their types change only additively, and every [homescoop](https://github.com/ai-ecoverse/homescoop) package keeps running. A package that needs a newer kernel says so in `engines["slicc-kernel"]`.
 

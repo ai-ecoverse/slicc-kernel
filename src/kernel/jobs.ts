@@ -76,6 +76,13 @@ export class JobTable {
     if (execer) execer.execed = true;
   }
 
+  above(pid: number | undefined): Set<number> {
+    const found = new Set<number>();
+    for (let at = pid; at !== undefined && !found.has(at); at = this.members.get(at)?.ppid)
+      found.add(at);
+    return found;
+  }
+
   shown(pid: number): number {
     let member = this.members.get(pid);
     for (let up = member; up; up = this.members.get(up.execParent ?? -1)) member = up;

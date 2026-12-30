@@ -203,6 +203,7 @@ export interface WasmProcessErrorMsg {
   type: typeof WASM_PROCESS_ERROR;
   message: string;
   code?: number;
+  unused?: Uint8Array;
 }
 
 export interface WasmThread {

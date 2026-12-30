@@ -101,6 +101,71 @@ export class WasmMemories {
   }
 }
 
+const BIG_IDLE_MS = 30_000;
+const BACK_MS = 50;
+
+export class BigMemories {
+  private readonly live = new Set<number>();
+  private readonly waiters = new Map<() => void, ReadonlySet<number>>();
+  private readonly idleMs: number;
+  ends = 0;
+
+  constructor(idleMs = BIG_IDLE_MS) {
+    this.idleMs = idleMs;
+  }
+
+  starting(pid: number): void {
+    this.live.add(pid);
+  }
+
+  began(pid: number, ended: Promise<unknown>): void {
+    void ended.finally(() =>
+      setTimeout(() => {
+        this.ends++;
+        this.left(pid);
+      }, BACK_MS)
+    );
+  }
+
+  left(pid: number): void {
+    this.live.delete(pid);
+    for (const wake of this.waiters.keys()) wake();
+  }
+
+  async freed(above: ReadonlySet<number>, since: number): Promise<boolean> {
+    let wake = (): void => {};
+    let late = false;
+    const woken = () => wake();
+    const timer = setTimeout(() => {
+      late = true;
+      wake();
+    }, this.idleMs);
+    this.waiters.set(woken, above);
+    try {
+      while (this.ends === since) {
+        if (late || this.hopeless(woken, above)) return false;
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+      return true;
+    } finally {
+      clearTimeout(timer);
+      this.waiters.delete(woken);
+    }
+  }
+
+  private hopeless(waiter: () => void, above: ReadonlySet<number>): boolean {
+    const live = [...this.live];
+    if (live.every((pid) => above.has(pid))) return true;
+    const waiting = [...this.waiters];
+    return (
+      waiting.at(-1)?.[0] === waiter &&
+      live.every((pid) => waiting.some(([, held]) => held.has(pid)))
+    );
+  }
+}
+
 export function defaultCeiling(): number | undefined {
   const node = (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
     ?.node;

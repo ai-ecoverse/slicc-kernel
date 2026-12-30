@@ -315,20 +315,18 @@ export function linkImports(
   return imports;
 }
 
-export const FALLBACK_MAXIMUM_PAGES = 32768;
+export const LEAST_MAXIMUM_PAGES = 16384;
 
-function newImportedMemory(spec: ImportedMemory): WebAssembly.Memory {
-  const maximum = spec.maximum ?? 65536;
-  try {
-    return new WebAssembly.Memory({ initial: spec.initial, maximum, shared: spec.shared });
-  } catch (err) {
-    if (!(err instanceof RangeError) || maximum <= FALLBACK_MAXIMUM_PAGES) throw err;
-    if (spec.initial > FALLBACK_MAXIMUM_PAGES) throw err;
-    return new WebAssembly.Memory({
-      initial: spec.initial,
-      maximum: FALLBACK_MAXIMUM_PAGES,
-      shared: spec.shared,
-    });
+function newImportedMemory({ initial, shared, ...spec }: ImportedMemory): WebAssembly.Memory {
+  for (let maximum = spec.maximum ?? 65536; ; maximum = Math.ceil(maximum / 2)) {
+    try {
+      return new WebAssembly.Memory({ initial, maximum, shared });
+    } catch (err) {
+      if (!(err instanceof RangeError)) throw err;
+      const half = maximum / 2;
+      if (half < LEAST_MAXIMUM_PAGES || half < initial)
+        throw new RangeError(`Cannot allocate Wasm memory (${err.message})`);
+    }
   }
 }
 
@@ -940,6 +938,14 @@ function restoreSignals(signals: WasiSignals, state: WasiSignalState | undefined
   signals.startedIgnoring = state.startedIgnoring ?? 0;
 }
 
+function sharedMemory(init: WasmProcessInitMsg, port: SabPostLike): WebAssembly.Memory | undefined {
+  const { fork } = init;
+  const memory = createImportedMemory(init.program.memory, fork?.wasi ? fork.memory : undefined);
+  if (memory && fork) fork.memory = new Uint8Array(0);
+  if (memory) port.postMessage({ type: WASM_PROCESS_READY });
+  return memory;
+}
+
 export async function runWasiProcess(
   init: WasmProcessInitMsg,
   port: SabPostLike,
@@ -963,10 +969,6 @@ export async function runWasiProcess(
     published,
     rootWalk,
   } = kernelOf(init, port, signals, sizeOf(main), given.transport);
-  const id = identify(transport, init);
-
-  const stats = init.env.SLICC_WASI_STATS === '1' ? new WasiStats() : undefined;
-  const call = stats ? timedCalls(stats, kernelCall) : kernelCall;
   const { module } = init.program;
   const refused = unsupportedImport(
     module,
@@ -979,7 +981,11 @@ export async function runWasiProcess(
     return 126;
   }
   const fork = init.fork?.wasi;
-  const memory = createImportedMemory(init.program.memory, fork ? init.fork?.memory : undefined);
+  const memory = sharedMemory(init, port);
+  const id = identify(transport, init);
+
+  const stats = init.env.SLICC_WASI_STATS === '1' ? new WasiStats() : undefined;
+  const call = stats ? timedCalls(stats, kernelCall) : kernelCall;
   const cap = given.threadCap ?? threadCap(init.env);
   const threads = mainThreads(port, module, memory, cap, signals);
   const host = new WasiHost({
