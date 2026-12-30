@@ -109,7 +109,7 @@
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
      src/fs/opfs.ts OpfsFs.takeOver a38f10a7
      src/fs/opfs.ts OpfsFs.land 4003058d
-     src/fs/opfs.ts OpfsFs.moveTo fb48476f
+     src/fs/opfs.ts OpfsFs.moveTo d3586a72
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
