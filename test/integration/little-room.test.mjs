@@ -41,6 +41,16 @@ for (const { name, options, skip } of HOSTS) {
     assert.match(messages, /\] kernel: no room for the memory of another program/);
   });
 
+  row(
+    'two programs that each start another don’t wait for each other: one gets EAGAIN',
+    async () => {
+      const pair = 'python3 /s/pair.py a b & python3 /s/pair.py b a & wait';
+      const patient = { ...options, wasmMemories: { idleMs: 300_000 } };
+      const { lines } = await inRoom(3, patient, ['bash', '-c', pair]);
+      assert.deepEqual(lines.sort(), ['0', 'Resource temporarily unavailable']);
+    }
+  );
+
   row('a forked child waits for room too, and gets its parent’s memory', async () => {
     const env = { PYTHON_FORK: 'true' };
     const { lines } = await inRoom(3, options, ['python3', '-W', 'ignore', '/s/forks.py'], env);
