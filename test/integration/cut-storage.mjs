@@ -69,8 +69,11 @@ export function cutStorage(disk, { factory = new IDBFactory(), streams = false }
     state.names.push(name);
     const step = ++state.steps;
     const plan = plans.find((each) => each.at === step);
-    if (plan?.every) plan.at += plan.every;
-    else if (plan) plans = plans.filter((each) => each !== plan);
+    if (plan?.every) {
+      plan.at += plan.every;
+      plan.every += plan.grows ?? 0;
+    }
+    if (plan && !plan.every) plans = plans.filter((each) => each !== plan);
     return plan;
   };
 

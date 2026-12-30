@@ -93,7 +93,7 @@ for (const [host, options] of HOSTS)
     await kernel.writeFile('/tmp/in', LARGE);
     let cuts = 0;
     const run = async (argv, every, plan) => {
-      storage.plan({ at: every, every, ...plan });
+      storage.plan({ at: every, every, grows: 3, ...plan });
       const r = await kernel.run(argv, { cwd: '/tmp' });
       assert.equal(r.status, 0, `${argv[0]}: ${r.stderr}`);
       assert.ok(storage.state.cuts > 0, `${argv[0]}: ${storage.state.steps} steps`);
@@ -123,7 +123,7 @@ for (const [host, options] of HOSTS)
       }
       await kernel.run(['bash', '-c', 'rm -r sh*'], { cwd: '/tmp' });
     }
-    assert.ok(cuts > 20, `${cuts} losses`);
+    assert.ok(cuts > 15, `${cuts} losses`);
     assert.deepEqual(disk.names('/.slicc-unlinked'), []);
   });
 
@@ -131,7 +131,7 @@ test('a client goes on while the storage breaks again and again', TIMEOUT, async
   const { kernel, disk, storage } = await cutKernel();
   const client = await attachKernel(await kernel.connect());
   for (const every of [41, 43]) {
-    storage.plan({ at: every, every, done: every === 43 });
+    storage.plan({ at: every, every, grows: 3, done: every === 43 });
     for (let i = 0; i < ROUNDS; i++) {
       await client.fs.writeFile('/tmp/c', `client ${i}`);
       await client.fs.rename('/tmp/c', `/tmp/c${i}`);

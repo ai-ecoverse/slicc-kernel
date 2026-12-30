@@ -116,7 +116,8 @@ async function cut() {
 const orders = new BroadcastChannel('webkit-cut');
 let timer;
 orders.onmessage = ({ data }) => {
+  if (data.every === undefined) return;
   clearInterval(timer);
-  if (data.every) timer = setInterval(cut, data.every);
+  if (data.every > 0) timer = setInterval(cut, data.every);
   orders.postMessage({ cuts });
 };
