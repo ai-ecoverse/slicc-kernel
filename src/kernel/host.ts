@@ -91,6 +91,7 @@ import {
   WASM_PROCESS_EXIT,
   WASM_PROCESS_INIT,
   WASM_PROCESS_READY,
+  WASM_SETTLE,
   WASM_THREAD_EXIT,
   WASM_THREAD_INIT,
   WASM_THREAD_SPAWN,
@@ -308,6 +309,8 @@ interface WorkerSays {
   code?: unknown;
   message?: unknown;
   thread?: WasmThread;
+  id?: unknown;
+  asked?: unknown;
 }
 
 class Dying {
@@ -716,9 +719,7 @@ function holdingToken(
     made: process.made,
     directoryPath: (fd, id, signal) => process.directoryPath(fd, id, signal),
     ...(opts.dac ? { dac: opts.dac, pid: opts.pid, created: caller.created } : {}),
-    ...(opts.dac?.enforcing && opts.unsettled
-      ? { settle: opts.unsettled.settle.bind(opts.unsettled) }
-      : {}),
+    settles: opts.dac?.enforcing === true && opts.unsettled !== undefined,
     ...(opts.links !== undefined ? { links: opts.links } : {}),
     ...(opts.fresh ? { fresh: (path: string) => opts.fresh?.(path, caller.umask()) } : {}),
     ...(opts.source ? { source: opts.source } : {}),
@@ -764,6 +765,15 @@ function holdingToken(
     revoked: (path) => holds.isRevoked(path),
     renamed: (from, to) => holds.renamed(from, to),
   });
+}
+
+type Hears = (data: WorkerSays | undefined, from?: WasmWorkerLike) => void;
+
+function settling({ unsettled }: SpawnWasmOptions, handle: Hears): Hears {
+  return (data, from) => {
+    if (data?.type !== WASM_SETTLE) return handle(data, from);
+    void unsettled?.settle(String(data.id), data.asked === true).catch(() => undefined);
+  };
 }
 
 function ended(token: string, { unsettled }: SpawnWasmOptions): void {
@@ -1089,7 +1099,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
   const exitNow = (code: number): void => {
     queueMicrotask(() => finish(...dying.status(workers.said(worker, code))));
   };
-  const handle = (data: WorkerSays | undefined, from = worker): void => {
+  const handle = settling(opts, (data, from = worker): void => {
     if (data?.type === WASM_PROCESS_READY) {
       started(true);
     } else if (outOfMemory(opts, data)) {
@@ -1106,7 +1116,7 @@ export function spawnWasmProcess(opts: SpawnWasmOptions): WasmProcessHandle {
     } else if (data?.type === JS_THREAD_SPAWN && jsThreads) {
       jsThreads.spawn(data as unknown as JsThreadSpawnMsg);
     }
-  };
+  });
   const onMessage = (event: MessageEvent): void => handle(event.data as WorkerSays | undefined);
   const onError = (event: MessageEvent): void => {
     event.preventDefault();

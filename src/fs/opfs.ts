@@ -430,6 +430,16 @@ function newRecord(path: string, entry: MetaEntry | undefined): Partial<MetaEntr
 
 const occupiedAt = (_path: string, entry: MetaEntry | undefined) => occupied(entry);
 
+function numbering(owner: NewOwner | undefined, record: typeof newRecord): typeof newRecord {
+  const numbered = owner?.numbered;
+  if (!numbered) return record;
+  return (path, entry) => {
+    const row = record(path, entry);
+    numbered(row.ino ?? inodeOf(path));
+    return row;
+  };
+}
+
 const landed = (entry: MetaEntry | undefined): boolean =>
   entry !== undefined &&
   !entry.vacated &&
@@ -1688,12 +1698,8 @@ export class OpfsFs implements KernelFs {
     const fields = kind ? { ...owned, ...unique, [kind]: true as const } : owned;
     if (fields === undefined) return true;
     const adopts = record === occupiedAt;
-    return this.stampRow(
-      path,
-      fields,
-      directory || adopts ? record : this.ownNumber(record),
-      leave
-    );
+    const own = directory || adopts ? record : this.ownNumber(record);
+    return this.stampRow(path, fields, numbering(owner, own), leave);
   }
 
   private ownNumber(record: typeof newRecord): typeof newRecord {
@@ -3723,6 +3729,7 @@ export class OpfsFs implements KernelFs {
         const stamp = directoryStamp();
         const fields = await this.newFields(path, owner, true);
         if (ino !== undefined && fields) {
+          owner?.numbered?.(ino);
           const parent = parentOf(path);
           await this.stampMade(path, async (leave) => {
             let left = false;
@@ -3743,7 +3750,9 @@ export class OpfsFs implements KernelFs {
           return () => this.notifyDirectories([parent, path]);
         }
         if (fields)
-          await this.stampMade(path, (leave) => this.stampRow(path, fields, newRecord, leave));
+          await this.stampMade(path, (leave) =>
+            this.stampRow(path, fields, numbering(owner, newRecord), leave)
+          );
         return () => this.touchCreated(stamp, path, { ...stamp, ino });
       }
     );

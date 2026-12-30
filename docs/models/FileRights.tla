@@ -92,7 +92,7 @@
      src/fs/opfs.ts OpfsFs.moveRecord 092378cc
      src/fs/opfs.ts OpfsFs.stillOwn 245a1eff
      src/fs/opfs.ts OpfsFs.moveBeside e303c90d
-     src/fs/opfs.ts OpfsFs.stampNew 3f6e611d
+     src/fs/opfs.ts OpfsFs.stampNew 651092fb
      src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30

@@ -149,6 +149,7 @@ export interface NewOwner extends Owner, Reaching {
   plainCreate?: true;
   fresh?: true;
   unasked?: Unasked;
+  numbered?: (ino: number) => void;
 }
 
 export function outdated(path: string): Error & { code: string; outdated: true } {

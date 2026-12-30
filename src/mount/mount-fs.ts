@@ -1,6 +1,7 @@
 import { fresh } from '../bytes.ts';
 import { ancestryOf, OWN_BITS, permits, permOf, W_OK, X_OK } from '../fs/access.ts';
 import { copyByBytes } from '../fs/copy.ts';
+import { reachSame } from '../fs/dac.ts';
 import { decodeText, nameError, namesItself, toOutsideName } from '../fs/name-bytes.ts';
 import { chain } from '../fs/owners.ts';
 import { SpelledMap } from '../fs/path-map.ts';
@@ -2298,11 +2299,17 @@ class MountFs implements KernelFs {
     const { unasked, ...rest } = owner;
     const { unsettled } = this.table;
     const opens = this.at(path) || !this.base.peered?.() ? undefined : rest.mode;
-    const open =
-      opens === undefined ? {} : { opens, open: (at: string) => this.chmod(at, opens, true) };
-    unsettled.add(path, unasked, open);
+    let made: number | undefined;
+    const numbered = (ino: number) => {
+      made = ino;
+    };
+    const open = async (at: string) => {
+      if (opens === undefined || made === undefined) return;
+      await this.chmod(at, opens, true, { [reach]: reachSame(made) });
+    };
+    unsettled.add(path, unasked, opens === undefined ? {} : { opens, open });
     try {
-      await make(opens === undefined ? rest : { ...rest, mode: opens & OWN_BITS });
+      await make(opens === undefined ? rest : { ...rest, mode: opens & OWN_BITS, numbered });
     } catch (err) {
       await unsettled.settle(unasked.id, true);
       throw err;

@@ -230,17 +230,9 @@ function madeBy(entry: SyncFsTokenEntry, mode: number): NewOwner {
   return ownerFor(entry, mode) ?? { uid: 0, gid: 0, mode: mode & ~(umask?.() ?? 0o022) };
 }
 
-async function settleOp(
-  { settle }: SyncFsTokenEntry,
-  { settles, now }: SyncFsRequest
-): Promise<SyncFsResult> {
-  if (settles) await settle?.(settles, now === true).catch(() => undefined);
-  return done;
-}
-
 function askedLater(entry: SyncFsTokenEntry, { settles, token }: SyncFsRequest, owner: NewOwner) {
   const shared = ((owner.mode ?? 0) & 0o077) !== 0;
-  return settles && entry.settle && shared
+  return settles && entry.settles && shared
     ? { ...owner, unasked: { id: settles, by: token } }
     : owner;
 }
@@ -1465,7 +1457,6 @@ export async function dispatchSyncFs(
     original && viewer && original.cred ? { ...original, cred: () => viewer } : original;
   if (!entry) return { ok: false, errno: 'EACCES', message: 'sync-fs: unknown or revoked token' };
   if (req.op === 'tops') return topsOp(entry, req.token);
-  if (req.op === 'settle') return settleOp(entry, req);
   if (req.detached !== undefined && !validDetached(req))
     return { ok: false, errno: 'EINVAL', message: 'invalid detached access request' };
   if (!validHandle(entry, req)) return { ok: false, errno: 'EBADF', message: req.path };

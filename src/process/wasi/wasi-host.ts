@@ -343,7 +343,7 @@ export class WasiHost {
   private readonly umasks: UmaskCache;
   private making: { at: number; of: number | string } | undefined;
   private readonly turn = new Turn();
-  asksModes = false;
+  settle: ((id: string, asked: boolean) => void) | undefined;
   private readonly started = performance.now();
   private cache: Record<string, WasiFunction> | undefined;
 
@@ -1050,11 +1050,11 @@ export class WasiHost {
     return !(mode & this.umasks.get());
   }
 
-  private unasked<T>(path: string, make: (id: string | undefined) => T): T {
-    const { fs } = this.o;
-    if (!this.asksModes || !fs.owners || !fs.settle) return make(undefined);
+  private unasked<T>(make: (id: string | undefined) => T): T {
+    const { settle } = this;
+    if (!settle || !this.o.fs.owners) return make(undefined);
     const id = `${Math.random()}:${this.turn.imported}`;
-    this.turn.makes((asked) => fs.settle?.(path, id, asked));
+    this.turn.makes((asked) => settle(id, asked));
     return make(id);
   }
 
@@ -1804,7 +1804,7 @@ export class WasiHost {
               fds.settles = undefined;
             }
           };
-          const fd = oflags & OFLAGS.CREAT ? this.unasked(path, make) : make(undefined);
+          const fd = oflags & OFLAGS.CREAT ? this.unasked(make) : make(undefined);
           mem.view().setUint32(out, fd, true);
           if (fds.created) this.created(path, 0o666, fd);
           else this.turn.madeNothing();
@@ -1844,7 +1844,7 @@ export class WasiHost {
         const [path, , raw] = named(dirfd, p, l, 'EEXIST');
         this.entryAlias(path, raw, 'EEXIST');
         if (o.fs.exists(path)) throw new WasiError('EEXIST');
-        this.unasked(path, (id) => o.fs.mkdir(path, undefined, id));
+        this.unasked((id) => o.fs.mkdir(path, undefined, id));
         this.created(path, 0o777, `${dirfd}:${this.readPath(dirfd, p, l)}`);
       },
       path_remove_directory: (dirfd: number, p: number, l: number) => {

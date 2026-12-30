@@ -392,14 +392,11 @@ function copyFlags(exclusive: boolean, keepsMode?: boolean) {
 
 function making(
   run: (req: FsRequest, path: string) => SyncFsResult
-): Pick<SyncFsPosixBridge, 'mkdir' | 'settle'> & Required<Pick<SyncFsPosixBridge, 'create'>> {
+): Pick<SyncFsPosixBridge, 'mkdir'> & Required<Pick<SyncFsPosixBridge, 'create'>> {
   return {
     mkdir: (path, mode, settles) => {
       const given = { ...(mode !== undefined ? { mode } : {}), ...(settles ? { settles } : {}) };
       run({ op: 'mkdir', path, exclusive: true, ...given }, path);
-    },
-    settle: (path, settles, asked) => {
-      run({ op: 'settle', path, settles, now: asked }, path);
     },
     create: (path, mode, opening, exclusive = true, settles) => {
       const flags = {

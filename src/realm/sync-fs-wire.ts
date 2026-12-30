@@ -35,7 +35,6 @@ export const SYNC_FS_OPS = [
   'access',
   'renames',
   'tops',
-  'settle',
 ] as const;
 
 export type AccessKind = 'open' | 'access' | 'eaccess' | 'follow' | 'move';
@@ -269,7 +268,6 @@ export interface SyncFsPosixBridge {
   readdir(path: string): string[];
   exists(path: string): boolean;
   mkdir(path: string, mode?: number, settles?: string): void;
-  settle?(path: string, id: string, asked: boolean): void;
   rm(path: string): void;
   rename(from: string, to: string): number | undefined | void;
   link(from: string, to: string, follow?: boolean): void;

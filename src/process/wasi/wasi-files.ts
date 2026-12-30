@@ -880,21 +880,6 @@ const remember =
     return made;
   };
 
-function making(
-  bridge: SyncFsPosixBridge,
-  relabeling: <T>(path: string, op: () => T) => T,
-  mutating: <T>(op: () => T, ...paths: string[]) => T,
-  entry: (p: string) => string[]
-): Pick<SyncFsPosixBridge, 'mkdir' | 'settle'> {
-  const { settle } = bridge;
-  return {
-    mkdir: (p, ...how) => mutating(() => bridge.mkdir(p, ...how), ...entry(p)),
-    ...(settle && {
-      settle: (p, ...how) => relabeling(p, () => settle.call(bridge, p, ...how)),
-    }),
-  };
-}
-
 function copying(
   bridge: SyncFsPosixBridge,
   mutating: <T>(op: () => T, ...paths: string[]) => T,
@@ -1134,7 +1119,7 @@ export function cachingBridge(
     },
     writeFile: (p, bytes, open) =>
       rewriting(p, () => bridge.writeFile(p, bytes, open), ...entry(p).slice(1)),
-    ...making(bridge, relabeling, mutating, entry),
+    mkdir: (p, ...how) => mutating(() => bridge.mkdir(p, ...how), ...entry(p)),
     rm: (p) => mutating(() => bridge.rm(p)),
     rename: (from, to) => mutating(() => bridge.rename(from, to)),
     link: (from, to, follow) => mutating(() => bridge.link(from, to, follow)),

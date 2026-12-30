@@ -59,7 +59,7 @@
      src/fs/opfs.ts OpfsFs.childIdentity b360b55c
      src/fs/opfs.ts OpfsFs.stillClaimed 745f5507
      src/fs/opfs.ts OpfsFs.creating ce116925
-     src/fs/opfs.ts OpfsFs.createDirectory 64c898df
+     src/fs/opfs.ts OpfsFs.createDirectory 35fe65b5
      src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
      src/fs/opfs.ts OpfsFs.mkdir b8625034
      src/fs/opfs.ts OpfsFs.makeFolder a380a88d
