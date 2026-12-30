@@ -18,6 +18,7 @@ const TIMEOUT = { timeout: 60_000 };
 const entry = process.env.SLICC_PROCESS_WORKER
   ? new URL(process.env.SLICC_PROCESS_WORKER)
   : new URL('../../dist/node-process-worker.js', import.meta.url);
+const driverEntry = new URL('../../dist/node-driver-worker.js', import.meta.url);
 const GONE = { name: 'KernelGoneError' };
 const LISTEN = `export default async function main(ctx) {
   await ctx.fs.mkdir('/tmp/ended');
@@ -43,6 +44,60 @@ const told = async (says) => {
   while (!says.some(({ cut }) => cut)) await pause(5);
 };
 
+const hosted = (worker) => ({
+  postMessage: (message, transfer) => worker.postMessage(message, transfer),
+  addEventListener: (type, handler) => worker.on(type, (data) => handler({ data })),
+  removeEventListener: () => undefined,
+  terminate: () => void worker.terminate(),
+});
+
+const DRIVER = `const errno = (code) => Object.assign(new Error(code), { code });
+export default ({ fetch }) => {
+  const files = new Map();
+  let made = 0;
+  const open = new Map();
+  const at = (path) => path.replace(/^[/]+/, '');
+  return {
+    handlers: {
+      async getattr(path) {
+        const name = at(path);
+        if (name === '') return { kind: 'directory', size: 0, mtime: 0, mode: 0o40755 };
+        if (name === 'asked') return { kind: 'file', size: 200, mtime: 0, mode: 0o100644 };
+        if (!files.has(name)) throw errno('ENOENT');
+        return { kind: 'file', size: files.get(name).length, mtime: 0, mode: 0o100644 };
+      },
+      readdir: async () => [...files.keys()].map((name) => ({ name, kind: 'file' })),
+      async open(path, flags) {
+        const name = at(path);
+        if (flags.create && !files.has(name)) files.set(name, new Uint8Array(0));
+        if (flags.truncate) files.set(name, new Uint8Array(0));
+        open.set(++made, name);
+        return made;
+      },
+      async read(fh, offset, size) {
+        if (open.get(fh) !== 'asked') return files.get(open.get(fh)).slice(offset, offset + size);
+        const said = await fetch({ url: 'http://nowhere.invalid/', method: 'GET', headers: [] }).then(
+          ({ status }) => String(status),
+          (err) => err.message
+        );
+        return new TextEncoder().encode('fetch said ' + said).slice(offset, offset + size);
+      },
+      async write(fh, offset, bytes) {
+        const old = files.get(open.get(fh));
+        const next = new Uint8Array(Math.max(old.length, offset + bytes.length));
+        next.set(old);
+        next.set(bytes, offset);
+        files.set(open.get(fh), next);
+      },
+      release: async (fh) => void open.delete(fh),
+      mkdir: async () => { throw errno('ENOTSUP'); },
+      rmdir: async () => { throw errno('ENOTSUP'); },
+      unlink: async (path) => void files.delete(at(path)),
+      rename: async () => { throw errno('ENOTSUP'); },
+    },
+  };
+};`;
+
 async function served(t, { lasts = true, page = {}, grant } = {}) {
   const storage = cutStorage(webkitDisk().tab().root);
   const { port1, port2 } = new MessageChannel();
@@ -59,6 +114,7 @@ async function served(t, { lasts = true, page = {}, grant } = {}) {
           metadata
         ),
     }),
+    createDriverWorker: () => hosted(new Worker(driverEntry)),
     createWorker: () => {
       const worker = new Worker(entry);
       t.after(() => worker.terminate());
@@ -342,6 +398,31 @@ test(
     assert.equal(grants, 2);
     await client.fs.writeFile('/mnt/h/f', 'and written');
     assert.equal(await client.fs.readText('/mnt/h/f'), 'and written');
+  }
+);
+
+test(
+  'a driver from a package goes on after a loss, with all that it holds in memory',
+  TIMEOUT,
+  async (t) => {
+    const { connect, lose, ask } = await served(t);
+    let client = await connect();
+    await client.fs.mkdir('/mnt/d');
+    await client.fs.mkdir('/node_modules/memfs');
+    const manifest = { name: 'memfs', slicc: { filesystems: { memfs: { module: 'driver.mjs' } } } };
+    await client.fs.writeFile('/node_modules/memfs/package.json', JSON.stringify(manifest));
+    await client.fs.writeFile('/node_modules/memfs/driver.mjs', DRIVER);
+    const spec = { type: 'memfs', source: 'none', target: '/mnt/d', options: {} };
+    const mounted = await ask({ op: 'mount', spec });
+    assert.equal(mounted.error, undefined);
+    await client.fs.writeFile('/mnt/d/f', 'kept in the worker');
+    for (const _ of [1, 2]) {
+      lose();
+      client = await within(connect());
+      assert.equal(await within(client.fs.readText('/mnt/d/f')), 'kept in the worker');
+      assert.match(await within(client.fs.readText('/mnt/d/asked')), /^fetch said ./);
+    }
+    assert.equal((await within(ask({ op: 'umount', target: '/mnt/d' }))).error, undefined);
   }
 );
 

@@ -5,6 +5,7 @@ import { CdpHosts } from './cdp/hosts.ts';
 import { CLI_FILE, CLI_MAX, type LeaseCliImage } from './cdp/lease-cli.ts';
 import type { CdpHook } from './cdp/types.ts';
 import type { FileViews } from './client/claimed-files.ts';
+import type { MessagePortLike } from './client/protocol.ts';
 import { refusedTransport } from './client/refusals.ts';
 import { readRegular } from './client/regular-file.ts';
 import { serveClient } from './client/serve-client.ts';
@@ -275,6 +276,7 @@ import {
 } from './mount/hostfs-origins.ts';
 import type { HostfsOrigin, HostfsRecords } from './mount/hostfs-records.ts';
 import { openInProcess } from './mount/in-process.ts';
+import { type LaneSide, laneOf } from './mount/lanes.ts';
 import { type MediaStore, memoryMedia } from './mount/media.ts';
 import {
   type AttachMount,
@@ -5642,23 +5644,18 @@ export class Launcher {
       await this.text(`${root}/package.json`, KERNEL_CALLER);
     const code = new TextDecoder().decode(await this.verified(module, KERNEL_CALLER));
     const worker = this.createDriverWorker();
-    const driver = new MessageChannel();
-    const client = new MessageChannel();
-    const served = serveClient(client.port1, {
+    const { port, client } = this.startDriver(worker, code);
+    const served = serveClient(client, {
       launcher: async () => this,
       scope: 'transport',
     });
-    worker.postMessage({ code, driver: driver.port2, client: client.port2 }, [
-      driver.port2,
-      client.port2,
-    ]);
     return {
-      port: driver.port1,
+      port,
       callsBack: true,
       dispose: () => {
         void worker.terminate();
         served.detach();
-        driver.port1.close();
+        port.close?.();
       },
       onCrash: (listener) =>
         worker.addEventListener('error', (event) => {
@@ -5666,6 +5663,25 @@ export class Launcher {
           listener(new Error(String((event as { message?: unknown }).message)));
         }),
     };
+  }
+
+  private startDriver(
+    worker: WasmWorkerLike,
+    code: string
+  ): { port: MessagePortLike; client: MessagePortLike } {
+    if (this.hostfs.mountPorts) {
+      const side = worker as LaneSide;
+      const ends = { port: laneOf(side, 'driver'), client: laneOf(side, 'client') };
+      worker.postMessage({ code });
+      return ends;
+    }
+    const driver = new MessageChannel();
+    const client = new MessageChannel();
+    worker.postMessage({ code, driver: driver.port2, client: client.port2 }, [
+      driver.port2,
+      client.port2,
+    ]);
+    return { port: driver.port1, client: client.port1 };
   }
 
   private async fsaDriver(spec: MountSpec): Promise<OpenedDriver> {

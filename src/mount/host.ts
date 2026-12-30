@@ -2,6 +2,7 @@ import { attachKernel } from '../client/attach.ts';
 import type { MessagePortLike } from '../client/protocol.ts';
 import type { RealmTransportRequest, RealmTransportResponse } from '../kernel/net/transport.ts';
 import { type FilesystemHandlers, serveFilesystem } from './driver.ts';
+import { type LaneSide, laneOf } from './lanes.ts';
 import { DRIVER_PROTOCOL, type DriverCapabilities } from './protocol.ts';
 
 export interface DriverStart {
@@ -9,6 +10,13 @@ export interface DriverStart {
   driver: MessagePortLike;
   client: MessagePortLike;
 }
+
+export type DriverInit = { code: string } | DriverStart;
+
+export const driverStart = (init: DriverInit, side: LaneSide): DriverStart =>
+  'driver' in init
+    ? init
+    : { ...init, driver: laneOf(side, 'driver'), client: laneOf(side, 'client') };
 
 export interface DriverEnv {
   fetch(
