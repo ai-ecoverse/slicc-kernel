@@ -1,5 +1,44 @@
 ---- MODULE ChangeTable ----
-(* A read by a user asks the metadata store once more after its last byte, if a second tab is open
+(* PARKED DRAFT. Nothing in the kernel uses the table yet.
+
+   What it does. If a second tab runs a kernel on the same root, a read by a user or a connection with a
+   list asks the metadata store once more after its last byte: is this still the file that was checked?
+   The table answers most of these questions without the store. In every other case the read asks as today.
+     src/fs/change-table.ts                    the table
+     test/integration/change-table.test.mjs    its rows, on a fake OPFS in Node
+
+   What was measured, in Chrome 159, with a test program and an earlier form of the entry, without the check
+   word. Neither the kernel nor change-table.ts was measured in a browser.
+   - 9.7 million reads did without the question, none of them wrong. Two wrong orders of the steps, as a
+     control, failed thousands of times.
+   - A look takes about 2 to 5 microseconds, a new entry about 8, up to 26 under load. In a private window a
+     look takes 0.2 to 2 ms, so the table stays off there.
+   - A question to the store takes 0.4 to 0.9 ms. With two tabs the questions add 1.6 s to the 11.7 s of rg
+     over 3,000 files, and 0.5 s to the 4.6 s of a node program with 600 modules. The table can't save more.
+
+   What is missing.
+   - Hooks for reads: OpfsFs.sameWhile. The cache in meta.ts has to note under which table it read a record;
+     without that the first read of a file saves nothing.
+   - Hooks for changes: a mark around each whole operation that creates, moves or removes a file, from before
+     the browser is asked until the record is stored. It must end when an attempt fails, and stay while a
+     record that couldn't be stored is kept in memory. In opfs.ts: creating, removePhysical and its callers,
+     handFile, moved and its callers, copy, copyBytes, duplicate, privateCopied, removeCopied, rollBack,
+     finishArrival, finishFolder. In rename-cleanup.ts: removeChecked. In meta.ts: the writing transactions,
+     where a row changes in what sameFile compares. Writes that change only bytes need no mark.
+   - The greeting in remote.ts has to say that a tab has the table. On WebKit the table has to be off.
+   - The clean-up by a tab that is already open. A tab that ends in the middle of a change, for example on a
+     reload during an install, leaves its mark, and until it is cleared every read asks the store. Only a
+     tab that knows that all work of the ended one is finished may clear it. Today nothing knows that:
+     renames are finished one by one, and creations and removals aren't tracked.
+   - The late record. The lock of an ended tab can be free before all its work has landed. If one of its
+     records is stored after the mark was cleared, the question would see it, but the table wouldn't.
+     Whether that can happen isn't measured, and this model leaves it out.
+
+   When it would pay: for an embedder that runs several kernels on one root, in several tabs, with users or
+   lists, and programs that read many small files. With one kernel that all tabs share over ports, the
+   question is never asked.
+
+   THE MODEL. A read by a user asks the metadata store once more after its last byte, if a second tab is open
    (CheckedFile, readAs). This is a cheaper way to know that nothing has changed: a small file in OPFS that
    every tab keeps open in shared mode. Each tab has an entry there: a number, and a mark that counts the
    changes it is making. A look at the table costs microseconds. The hooks in opfs.ts are still to come.
