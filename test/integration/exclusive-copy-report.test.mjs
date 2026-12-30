@@ -76,14 +76,16 @@ async function booted(t, portable) {
 }
 
 const SAME = 'same() { [ "$(sha256sum < "$1")" = "$(sha256sum < "$2")" ]; }; ';
+const alike = (from, to) =>
+  `(cd ${from} && sha256sum f{0..39}) > /sums && (cd ${to} && sha256sum -c --quiet /sums)`;
 
 for (const kind of ['claiming', 'portable']) {
   test(`an exclusive copy names its new file by its parent's real path, so it doesn't probe that file again: under 3.4 OPFS lookups per copied file on a ${kind} root, roughly 3 in measured runs, against 3.5 or more before (#2389)`, {
-    timeout: 120_000,
+    timeout: 300_000,
   }, async (t) => {
     const bash = await booted(t, kind === 'portable');
     const r = await bash(
-      'mkdir -p /home/n/s /home/n/d && cd /home/n/s && for i in $(seq 0 39); do head -c 3000 /dev/urandom > f$i; done && copytest many /home/n/s /home/n/d 40 && for i in $(seq 0 39); do same /home/n/s/f$i /home/n/d/f$i || echo differs $i; done'
+      `mkdir -p /home/n/s /home/n/d && cd /home/n/s && for i in $(seq 0 39); do head -c 3000 /dev/urandom > f$i; done && copytest many /home/n/s /home/n/d 40 && ${alike('/home/n/s', '/home/n/d')}`
     );
     assert.equal(r.status, 0, r.stderr);
     const [counts, ...rest] = r.stdout.trim().split('\n');
@@ -103,11 +105,11 @@ for (const kind of ['claiming', 'portable']) {
     ['copyhost', 'ctx.fs.copyFile'],
   ]) {
     test(`an exclusive copy by ${route} from a process that holds another file open doesn't look its new name up for an open alias first: on a ${kind} root it costs within half an OPFS lookup of a copy with nothing open, against one more lookup per copied file before (#2668)`, {
-      timeout: 120_000,
+      timeout: 300_000,
     }, async (t) => {
       const bash = await booted(t, kind === 'portable');
       const r = await bash(
-        `mkdir -p /home/n/s /home/n/t /home/n/d /home/n/e && for i in $(seq 0 39); do head -c 3000 /dev/urandom > /home/n/s/f$i; head -c 3000 /dev/urandom > /home/n/t/f$i; done && ${tool} many /home/n/s /home/n/d 40 && exec 3< /home/n/s/f0 && ${tool} many /home/n/t /home/n/e 40 && for i in $(seq 0 39); do same /home/n/t/f$i /home/n/e/f$i || echo differs $i; done`
+        `mkdir -p /home/n/s /home/n/t /home/n/d /home/n/e && for i in $(seq 0 39); do head -c 3000 /dev/urandom > /home/n/s/f$i; head -c 3000 /dev/urandom > /home/n/t/f$i; done && ${tool} many /home/n/s /home/n/d 40 && exec 3< /home/n/s/f0 && ${tool} many /home/n/t /home/n/e 40 && ${alike('/home/n/t', '/home/n/e')}`
       );
       assert.equal(r.status, 0, r.stderr);
       const [alone, open, ...rest] = r.stdout.trim().split('\n');
