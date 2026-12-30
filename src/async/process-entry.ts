@@ -79,18 +79,11 @@ async function importsOf(
   return create as CreateImports;
 }
 
-export class KernelGone extends Error {
-  constructor() {
-    super('the kernel link closed');
-  }
-}
-
 function guarded(transport: AsyncTransport, main?: AsyncTransport): SyncSabTransport {
   let taken: (() => boolean) | undefined;
   const answered = async (answer: Promise<SyncFsResult>): Promise<SyncFsResult> => {
     if (!main || !taken) return answer;
     const watch = main.watch(taken);
-    watch.changed.catch(() => undefined);
     try {
       const first = taken() ? undefined : await Promise.race([answer, watch.changed]);
       if (first === undefined) transport.cancel();
@@ -99,15 +92,7 @@ function guarded(transport: AsyncTransport, main?: AsyncTransport): SyncSabTrans
       watch.forget();
     }
   };
-  const call = async (...args: Parameters<AsyncTransport['call']>) => {
-    if (transport.closed) throw new KernelGone();
-    try {
-      return await answered(transport.call(...args));
-    } catch (err) {
-      if (transport.closed) throw new KernelGone();
-      throw err;
-    }
-  };
+  const call = (...args: Parameters<AsyncTransport['call']>) => answered(transport.call(...args));
   const wakeOn = (take: () => boolean): void => {
     taken = take;
   };
@@ -354,7 +339,13 @@ export async function threadStarted(
   const create = await importsOf(init, deps);
   const module = await deps.module(init.program.image);
   const { kernel, port } = running(transport, threads);
+  let here = true;
+  const leave = () => {
+    if (here) threads.hub.threads--;
+    here = false;
+  };
   threads.hub.threads++;
+  transport.onClose(leave);
   try {
     await runWasiThread(threadInit(init, transport, module, local, main), port, {
       transport: () => kernel,
@@ -362,7 +353,7 @@ export async function threadStarted(
       ...(create ? { imports: create } : {}),
     });
   } finally {
-    threads.hub.threads--;
+    leave();
   }
 }
 

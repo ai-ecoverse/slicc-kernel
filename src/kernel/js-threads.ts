@@ -64,6 +64,7 @@ export interface JsThreadDeps {
   cap: number;
   wakes: Set<Int32Array>;
   createWorker: () => WasmWorkerLike;
+  endWorker: (worker: WasmWorkerLike) => void;
   init: (sab: SharedArrayBuffer, lane: JsLane) => JsProcessInitMsg;
   openLane: (dispatch: Dispatch) => { lane: JsLane; dispose(): void };
   attach: (
@@ -193,7 +194,7 @@ export class JsThreads {
       lane.dispose();
       this.deps.clocks.threadEnded(tid + 1);
       this.admission.ended();
-      worker.terminate();
+      this.deps.endWorker(worker);
       for (const fd of ownedFds(owned)) {
         void this.deps.dispatch({ op: 'fd-close', fd } as SyncSabDispatchRequest);
       }
