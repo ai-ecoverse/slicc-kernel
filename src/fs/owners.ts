@@ -1,6 +1,13 @@
 import type { Cred } from '../kernel/cred.ts';
 import type { MetaEntry } from './meta.ts';
-import { fsError, type KernelFs, type NewOwner, type Owner } from './types.ts';
+import {
+  fsError,
+  type KernelFs,
+  type NewOwner,
+  type Owner,
+  type Reaching,
+  reach,
+} from './types.ts';
 
 export const ROOT_OWNER: Readonly<Owner> = Object.freeze({ uid: 0, gid: 0 });
 
@@ -64,7 +71,7 @@ export async function chownAs(
   fs: KernelFs,
   cred: Readonly<Cred>,
   path: string,
-  change: { uid?: number; gid?: number; follow: boolean }
+  change: { uid?: number; gid?: number; follow: boolean } & Reaching
 ): Promise<void> {
   const { uid, gid, follow } = change;
   const st = follow ? await fs.stat(path) : await fs.lstat(path);
@@ -76,6 +83,7 @@ export async function chownAs(
     ...(uid !== undefined ? { uid } : {}),
     ...(gid !== undefined ? { gid } : {}),
     follow,
+    [reach]: change[reach],
     ...(clear !== undefined && clear !== (st.mode & 0o7777) ? { mode: clear } : {}),
   });
 }

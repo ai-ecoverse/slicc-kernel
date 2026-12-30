@@ -8,6 +8,7 @@ import {
   type MkdirOptions,
   normalizePath,
   type PwriteOptions,
+  type Reaching,
   rangedOps,
 } from './types.ts';
 import { joinName } from './walk.ts';
@@ -462,11 +463,11 @@ export class FsWatchers {
         await removing(path, options);
         await retire?.();
       }),
-      rename: reshaping(async (from: string, to: string) => {
+      rename: reshaping(async (from: string, to: string, options?: Reaching) => {
         const retire = from === to ? undefined : await retiring?.(to, true);
         let done = false;
         try {
-          await fs.rename(from, to);
+          await fs.rename(from, to, options);
           await retire?.();
           done = true;
         } finally {
@@ -487,7 +488,8 @@ export class FsWatchers {
       ...(fs.chown ? { chown: after(fs.chown.bind(fs), (path) => [path], 'change') } : {}),
       utimes: after(fs.utimes.bind(fs), (path) => [path], 'change'),
       lutimes: after(
-        (path: string, atime: Date, mtime: Date) => lutimesOf(fs, path, atime, mtime),
+        (path: string, atime: Date, mtime: Date, options?: Reaching) =>
+          lutimesOf(fs, path, atime, mtime, options),
         (path) => [path],
         'change'
       ),

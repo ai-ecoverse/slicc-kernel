@@ -17,6 +17,7 @@ export interface DriverCapabilities {
   ranges?: boolean;
   growth?: boolean;
   sessions?: boolean;
+  cutsInSession?: boolean;
   listingStats?: boolean;
   caseInsensitive?: boolean;
   normalization?: 'none' | 'nfc' | 'nfd-insensitive';

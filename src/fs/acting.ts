@@ -1,4 +1,4 @@
-import { fsError } from './types.ts';
+import { fsError, isOutdated } from './types.ts';
 import type { PathMarks } from './unlinked.ts';
 
 export interface Targets {
@@ -9,7 +9,7 @@ export interface Targets {
 
 export type Claims = Pick<
   PathMarks,
-  'claimed' | 'generation' | 'changedSince' | 'moved' | 'landed' | 'touch'
+  'claimed' | 'generation' | 'changedSince' | 'moved' | 'landed' | 'touch' | 'shared'
 >;
 
 const TRIES = 8;
@@ -18,8 +18,7 @@ const MOVED = Symbol('moved');
 
 const codeOf = (err: unknown): unknown => (err as { code?: unknown } | null)?.code;
 
-const lost = (err: unknown): boolean =>
-  codeOf(err) === 'ELOOP' || (err as { outdated?: unknown } | null)?.outdated === true;
+const lost = (err: unknown): boolean => codeOf(err) === 'ELOOP' || isOutdated(err);
 
 let warned = false;
 

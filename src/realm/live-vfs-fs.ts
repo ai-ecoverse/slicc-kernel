@@ -1405,7 +1405,10 @@ function takeHold(h: LiveHelpers, stream: LiveFsStream, created: boolean): void 
   }
   if (handle === undefined) return;
   const stat = attempt?.current ? bridge.openedStat?.(handle) : undefined;
-  if (stat) attachCurrent(h, stream, bridge, handle, stat, attempt?.truncate === true);
+  if (attempt && stat) {
+    attachCurrent(h, stream, bridge, handle, stat, attempt.truncate);
+    attempt.cut = undefined;
+  }
   stream.sliccHold = { handle, refs: 1 };
   const live = stream.node.live;
   (live.handles ??= new Map()).set(handle, want);
@@ -1457,6 +1460,55 @@ function releaseHold(h: LiveHelpers, stream: LiveFsStream): void {
   if (s.handle === undefined) h.handled.delete(node);
   const quiet = h.Fs.sliccQuietClose ? HOLD_QUIET : 0;
   h.call(() => h.bridgeOf(node).hold?.('/', false, true, hold.handle, quiet));
+}
+
+function emptiedToOpen(h: LiveHelpers, node: LiveFsNode): boolean {
+  const attempt = opening.get(h.Fs);
+  if (!attempt?.truncate || !node.live || node.live.orphan) return false;
+  const later = cutsOpened(h, node, attempt);
+  if (!later && !(node.live.openCount && h.bridgeOf(node).truncate)) return false;
+  checkResize(h.Fs, node, 0, null, h.statOf);
+  if (later) attempt.cut = node;
+  else emptied(h, node);
+  return true;
+}
+
+function cutsOpened(h: LiveHelpers, node: LiveFsNode, { want }: { want: number }): boolean {
+  if ((want & HOLD_WRITE) === 0 || !h.Fs.isFile(node.mode)) return false;
+  const bridge = h.bridgeOf(node);
+  return !!bridge.hold && !!bridge.truncate && h.statOf(node).ranged === true;
+}
+
+function cutAtOpen(h: LiveHelpers, stream: LiveFsStream, close: () => void): void {
+  const attempt = opening.get(h.Fs);
+  if (!attempt?.cut || attempt.cut !== stream.node) return;
+  attempt.cut = undefined;
+  try {
+    emptied(h, stream.node);
+  } catch (err) {
+    try {
+      close();
+    } catch {}
+    if (stream.fd !== undefined) h.Fs.closeStream?.(stream.fd);
+    throw err;
+  }
+}
+
+function emptied(h: LiveHelpers, node: LiveFsNode): void {
+  const { live } = node;
+  h.flushNode(node);
+  h.call(() =>
+    fileOperand(
+      node,
+      HOLD_WRITE,
+      () => liveNodePath(node),
+      (io, at) => io.truncate!(at, 0)
+    )
+  );
+  live.ranged?.reset(0);
+  live.stat = live.data = undefined;
+  live.loaded = false;
+  live.len = 0;
 }
 
 function dropOpen(s: LiveNodeState): boolean {
@@ -1537,6 +1589,7 @@ function createStreamOps(h: LiveHelpers): LiveStreamOps {
         throw err;
       }
       held(stream, 1);
+      cutAtOpen(h, stream, () => this.close(stream));
     },
 
     dup(stream) {
@@ -1655,6 +1708,7 @@ const opening = new WeakMap<
       truncate: boolean;
       nofollow: boolean;
       mode: number;
+      cut?: LiveFsNode | undefined;
     }
   | undefined
 >();
@@ -1811,25 +1865,7 @@ export function createLiveVfsPlugin(Fs: LiveFsApi): LiveVfsPlugin {
   if (doTruncate) {
     Fs.doTruncate = (stream, node, size) => {
       if (stream && stream.flags & O_PATH) throw new Fs.ErrnoError(wasiErrno('EBADF'));
-      if (
-        !stream &&
-        size === 0 &&
-        node.live?.openCount &&
-        !node.live.orphan &&
-        opening.get(Fs)?.truncate
-      ) {
-        const bridge = h.bridgeOf(node);
-        if (bridge.truncate) {
-          checkResize(Fs, node, size, null, h.statOf);
-          h.flushNode(node);
-          h.call(() => bridge.truncate!(liveNodePath(node), size));
-          node.live.ranged?.reset(size);
-          node.live.stat = node.live.data = undefined;
-          node.live.loaded = false;
-          node.live.len = 0;
-          return;
-        }
-      }
+      if (!stream && size === 0 && emptiedToOpen(h, node)) return;
       if (!node.live || !Fs.isFile(node.mode) || !h.bridgeOf(node).owners)
         return doTruncate(stream, node, size);
       if (size < 0) throw new Fs.ErrnoError(wasiErrno('EINVAL'));

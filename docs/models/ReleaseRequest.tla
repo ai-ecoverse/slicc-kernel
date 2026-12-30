@@ -79,8 +79,8 @@
      src/kernel/process.ts WasmProcess.openNamed c849329e
      src/kernel/process.ts WasmProcess.openChecked 87108c11
      src/kernel/process.ts WasmProcess.openPlain d3c6fb38
-     src/kernel/process.ts WasmProcess.openAt e32d5aab
-     src/kernel/process.ts WasmProcess.openOrCreate 3d95375b
+     src/kernel/process.ts WasmProcess.openAt a9722fca
+     src/kernel/process.ts WasmProcess.openOrCreate 25fc1772
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
 *)
 EXTENDS Naturals, FiniteSets

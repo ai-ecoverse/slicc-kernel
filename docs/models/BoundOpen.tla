@@ -45,8 +45,8 @@
      src/fs/opfs.ts OpfsFs.boundAt 4ea613d2
      src/fs/opfs.ts OpfsFs.staled c0fa7a21
      src/fs/opfs.ts OpfsFs.boundWrite 8082770a
-     src/fs/opfs.ts OpfsFs.pwrite 34d7bd66
-     src/fs/opfs.ts OpfsFs.writeFile 98e622ac
+     src/fs/opfs.ts OpfsFs.pwrite f7af7951
+     src/fs/opfs.ts OpfsFs.writeFile 1170c23e
      src/fs/opfs.ts OpfsFs.copyBytes 2160642f
      src/fs/opfs.ts OpfsFs.restamp b86666b0
      src/fs/file-bindings.ts FileBindings.refOf d2ba913d
@@ -54,7 +54,7 @@
      src/realm/sync-fs-dispatch.ts registerHold 496e790d
      src/realm/sync-fs-dispatch.ts openedRef 1e29898b
      src/realm/sync-fs-dispatch.ts keptOr 0a1ce7a5
-     src/kernel/vfs-file.ts VfsNodes.open fd4fc6ea
+     src/kernel/vfs-file.ts VfsNodes.open cf0e26db
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
      src/kernel/vfs-file.ts holdingObject 6abf22a1
 *)

@@ -51,7 +51,7 @@
    src/fs/opfs.ts OpfsFs.moveTo eaf4ea13
    src/fs/opfs.ts OpfsFs.admitted 9e5e5af9
    src/fs/opfs.ts OpfsFs.peerOp 9589d3ac
-   src/fs/opfs.ts OpfsFs.inPeers 42d8fa45
+   src/fs/opfs.ts OpfsFs.inPeers d18200d0
    src/fs/opfs.ts OpfsFs.heardRename 1e97a008
    src/fs/opfs.ts OpfsFs.listing 911c8b3b
    src/fs/opfs.ts OpfsFs.located 77fde2ee

@@ -1,9 +1,16 @@
+import { R_OK, W_OK } from '../fs/access.ts';
 import { acting, type Claims, looking, type Targets } from '../fs/acting.ts';
 import {
   type Guard,
   inParent,
   listable,
   mkdirParents,
+  reachContent,
+  reachGone,
+  reachListing,
+  reachLook,
+  reachMoved,
+  reachNew,
   readable,
   renamable,
   searchable,
@@ -11,7 +18,7 @@ import {
   writable,
 } from '../fs/dac.ts';
 import type { Folders } from '../fs/folders.ts';
-import { fsError, type KernelFs, type NewOwner } from '../fs/types.ts';
+import { fsError, type KernelFs, type NewOwner, reach } from '../fs/types.ts';
 
 export interface FileViews {
   looks: KernelFs;
@@ -47,22 +54,23 @@ const LOOKS: Readonly<Record<string, Check>> = {
   exists: (g, at) => searchable(g, 'exists', at(0), true),
 };
 
-function look(fs: KernelFs, method: string, path: string): Promise<unknown> {
+function look(g: Guard, fs: KernelFs, method: string, path: string): Promise<unknown> {
+  const options = { [reach]: reachLook(g) };
   switch (method) {
     case 'readFile':
-      return fs.readFileBuffer(path);
+      return fs.readFileBuffer(path, { [reach]: reachContent(g, R_OK) });
     case 'stat':
-      return fs.stat(path);
+      return fs.stat(path, options);
     case 'lstat':
-      return fs.lstat(path);
+      return fs.lstat(path, options);
     case 'readdir':
-      return fs.readdir(path);
+      return fs.readdir(path, { [reach]: reachListing(g) });
     case 'readlink':
-      return fs.readlink(path);
+      return fs.readlink(path, options);
     case 'realpath':
-      return fs.lstat(path).then(() => path);
+      return fs.lstat(path, options).then(() => path);
     default:
-      return fs.exists(path);
+      return fs.exists(path, options);
   }
 }
 
@@ -101,15 +109,24 @@ async function act(
   switch (method) {
     case 'writeFile': {
       const owner = file && { ...file, ...(absent && { fresh: absent }) };
-      return fs.writeFile(path, args[1] as Uint8Array | string, owner);
+      const may = absent ? reachNew(g) : reachContent(g, W_OK);
+      return fs.writeFile(path, args[1] as Uint8Array | string, owner, { [reach]: may });
     }
     case 'rename':
-      return fs.rename(path, names[1] as string);
+      return fs.rename(path, names[1] as string, { [reach]: reachMoved(g, path) });
     case 'rm':
       await treeRemovable(g, 'rm', path);
-      return fs.rm(path, { recursive: true, force: args[1] === true });
+      return fs.rm(path, {
+        recursive: true,
+        force: args[1] === true,
+        [reach]: reachGone(g),
+      });
     default:
-      return fs.symlink(String(args[0]), path, file && { uid: file.uid, gid: file.gid });
+      return fs.symlink(
+        String(args[0]),
+        path,
+        file && { uid: file.uid, gid: file.gid, [reach]: reachNew(g) }
+      );
   }
 }
 
@@ -138,7 +155,7 @@ export async function claimedCall(
       const { path, content = path } = await seen(g, at);
       return { path: content, files: [content] };
     };
-    const found = looking(claims, [at(0)], check, ({ path }) => look(looks, method, path));
+    const found = looking(claims, [at(0)], check, ({ path }) => look(g, looks, method, path));
     return method === 'exists' ? found.catch(() => false) : found;
   }
   const check = async () => {

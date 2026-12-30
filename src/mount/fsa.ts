@@ -24,6 +24,7 @@ export const FSA_CAPABILITIES: DriverCapabilities = {
   listingStats: true,
   ranges: true,
   sessions: true,
+  cutsInSession: true,
 };
 
 const CHECKS_LINKS = 161;
@@ -52,6 +53,8 @@ export type SessionFs = KernelFs &
 
 interface Opened {
   path: string;
+  writes: boolean;
+  empties: boolean;
   session?: Promise<WriteSession>;
 }
 
@@ -251,6 +254,10 @@ export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handle
     if (!found) throw fsError('EBADF', `handle ${fh}`);
     return found;
   };
+  const sessionOf = (h: Opened, alive: () => void): Promise<WriteSession> => {
+    h.session ??= fs.reporting(alive, () => fs.writeSession(h.path, h.empties));
+    return h.session;
+  };
   async function existing(path: string): Promise<FsStat | undefined> {
     try {
       return await fs.stat(path);
@@ -310,6 +317,7 @@ export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handle
       return entries;
     },
     async open(path: string, flags: OpenFlags) {
+      let empties = false;
       if (flags.create && flags.exclusive) {
         if (!fs.createExclusive) throw fsError('ENOTSUP', path);
         await fs.createExclusive(path);
@@ -318,20 +326,20 @@ export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handle
         if (st && flags.exclusive) throw fsError('EEXIST', path);
         if (st?.isDirectory && flags.write) throw fsError('EISDIR', path);
         if (!st && !flags.create) throw fsError('ENOENT', path);
-        if (!st || flags.truncate) await fs.writeFile(path, new Uint8Array(0));
+        if (!st) await fs.writeFile(path, new Uint8Array(0));
+        empties = st !== undefined && flags.truncate;
       }
-      handles.set(++nextFh, { path });
+      handles.set(++nextFh, { path, writes: flags.write, empties });
       return nextFh;
     },
     read: async (fh, offset, size) => fs.pread(handle(fh).path, offset, size),
     async write(fh, offset, bytes, alive = quiet) {
       const h = handle(fh);
-      h.session ??= fs.reporting(alive, () => fs.writeSession(h.path, false));
-      await (await h.session).write(offset, bytes);
+      await (await sessionOf(h, alive)).write(offset, bytes);
     },
     async release(fh, alive = quiet) {
       const h = handle(fh);
-      const { session } = h;
+      const session = h.empties ? sessionOf(h, alive) : h.session;
       handles.delete(fh);
       if (session !== undefined) await fs.reporting(alive, async () => (await session).close());
     },
@@ -364,11 +372,11 @@ export function kernelFsHandlers(fs: SessionFs, renames?: PickedRenames): Handle
     readlink: (path) => fs.readlink(path),
     async setattr(path, change, alive = quiet) {
       if (change.size !== undefined) {
-        const open = [...handles.values()].find(
-          (h) => h.path === path && h.session !== undefined
-        )?.session;
-        if (open !== undefined) await (await open).truncate(change.size);
-        else {
+        const open = [...handles.values()].find((h) => h.path === path && h.writes);
+        if (open !== undefined) {
+          open.empties ||= open.session === undefined && change.size === 0;
+          await (await sessionOf(open, alive)).truncate(change.size);
+        } else {
           const { size } = change;
           await fs.reporting(alive, () =>
             fs.patiently(
