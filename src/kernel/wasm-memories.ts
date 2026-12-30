@@ -101,6 +101,61 @@ export class WasmMemories {
   }
 }
 
+const BIG_IDLE_MS = 30_000;
+const BACK_MS = 50;
+
+export class BigMemories {
+  private readonly live = new Set<number>();
+  private readonly waiters = new Set<() => void>();
+  private readonly idleMs: number;
+  ends = 0;
+
+  constructor(idleMs = BIG_IDLE_MS) {
+    this.idleMs = idleMs;
+  }
+
+  starting(pid: number): void {
+    this.live.add(pid);
+  }
+
+  began(pid: number, ended: Promise<unknown>): void {
+    void ended.finally(() =>
+      setTimeout(() => {
+        this.ends++;
+        this.left(pid);
+      }, BACK_MS)
+    );
+  }
+
+  left(pid: number): void {
+    this.live.delete(pid);
+    for (const wake of this.waiters) wake();
+  }
+
+  async freed(above: ReadonlySet<number>, since: number): Promise<boolean> {
+    let wake = (): void => {};
+    let late = false;
+    const woken = () => wake();
+    const timer = setTimeout(() => {
+      late = true;
+      wake();
+    }, this.idleMs);
+    this.waiters.add(woken);
+    try {
+      while (this.ends === since) {
+        if (late || [...this.live].every((pid) => above.has(pid))) return false;
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+      return true;
+    } finally {
+      clearTimeout(timer);
+      this.waiters.delete(woken);
+    }
+  }
+}
+
 export function defaultCeiling(): number | undefined {
   const node = (globalThis as { process?: { versions?: { node?: string } } }).process?.versions
     ?.node;

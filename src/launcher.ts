@@ -239,7 +239,7 @@ import {
   VfsNodes,
   vfsFile,
 } from './kernel/vfs-file.ts';
-import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
+import { BigMemories, defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { namedWithin, visibleTo, type WatchSource } from './kernel/watch-ops.ts';
 import { type ServedFilesystem, serveFilesystem } from './mount/driver.ts';
 import {
@@ -1276,8 +1276,20 @@ function withScriptEnv(target: Target, command: Command | undefined): Target {
   };
 }
 
-function memoriesOf(given: LauncherOptions['wasmMemories']): WasmMemories {
-  return new WasmMemories(given?.ceiling ?? defaultCeiling(), given?.idleMs);
+function decisionOn({ decided, quietOom, program }: StartRequest): Promise<boolean> {
+  if (!decided) return Promise.resolve(true);
+  if (!quietOom || reserves(program)) return decided;
+  const late = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), DECIDE_MS));
+  return Promise.race([decided, late]);
+}
+
+function reserves(program: Program): boolean {
+  return program.abi !== 'js' && program.memory?.shared === true;
+}
+
+function memoriesOf(given: LauncherOptions['wasmMemories']): [WasmMemories, BigMemories] {
+  const { ceiling = defaultCeiling(), idleMs } = given ?? {};
+  return [new WasmMemories(ceiling, idleMs), new BigMemories(idleMs)];
 }
 
 function forkInCwd(state: ForkState, cwd: string): ForkState {
@@ -1429,6 +1441,7 @@ export class Launcher {
   );
   private readonly fifos = new FifoTable();
   private readonly memories: WasmMemories;
+  private readonly bigMemories: BigMemories;
 
   private readonly sems = new SemTable();
   private readonly settling = new SettlingChildren((pid) => this.jobs.pgidOf(pid));
@@ -1556,7 +1569,7 @@ export class Launcher {
 
   constructor(options: LauncherOptions) {
     this.usersMode = usersMode(options.users);
-    this.memories = memoriesOf(options.wasmMemories);
+    [this.memories, this.bigMemories] = memoriesOf(options.wasmMemories);
     this.rootFs = options.fs;
     this.locks = kernelLocks(options.fs.rootName, this.flushingPeers(options.fs));
     this.leaseImage = options.leaseImage;
@@ -4221,6 +4234,7 @@ export class Launcher {
     ppid?: number
   ): Promise<WasmProcessHandle> {
     const wasm = program.abi !== 'js';
+    const big = reserves(program);
     for (;;) {
       await this.memories.admit().catch(async (err) => {
         await fds.closeAll();
@@ -4232,7 +4246,7 @@ export class Launcher {
         void Promise.resolve(handle.ready).then(() => this.memories.started());
         return handle;
       };
-      if (!wasm || !this.memories.near()) {
+      if (!wasm || !(big || this.memories.near())) {
         try {
           return counted(await start(fds));
         } catch (err) {
@@ -4243,6 +4257,7 @@ export class Launcher {
         }
       }
       const forked = fds.fork();
+      const since = this.bigMemories.ends;
       const handle = await Promise.resolve()
         .then(() => start(forked, true))
         .then(counted)
@@ -4252,19 +4267,30 @@ export class Launcher {
           throw err;
         })
         .finally(release);
+      if (big) this.bigMemories.starting(handle.pid);
       const fit = await (handle.ready ?? true);
       if (fit) {
         this.traceAdmitted(handle.pid, true);
+        if (big) this.bigMemories.began(handle.pid, handle.exited);
         await fds.closeAll();
         return handle;
       }
       await handle.exited;
       this.traceAdmitted(handle.pid, false);
-      await this.memories.refused().catch(async (err) => {
+      this.bigMemories.left(handle.pid);
+      await (big ? this.roomFor(ppid, since) : this.memories.refused()).catch(async (err) => {
         await fds.closeAll();
         throw err;
       });
     }
+  }
+
+  private async roomFor(ppid: number | undefined, since: number): Promise<void> {
+    if (await this.bigMemories.freed(this.jobs.above(ppid), since)) return;
+    this.messages.told(
+      'no room for the memory of another program: too many programs with a large memory at once'
+    );
+    throw new SpawnError('EAGAIN');
   }
 
   private mayStart(req: StartRequest): void {
@@ -4329,7 +4355,7 @@ export class Launcher {
     const folders = withheld?.folders;
     const files = this.filesFor(stack, withheld);
     const terminal = req.fds.stdioTerminal();
-    const decided = req.decided ?? Promise.resolve(true);
+    const decided = decisionOn(req);
     const count = (byParent: boolean) => {
       this.identities.asked++;
       if (!byParent) this.identities.timedOut++;
@@ -4385,7 +4411,7 @@ export class Launcher {
       admission: this.memories,
       onError: req.report,
       onOom: () => {
-        this.memories.learn();
+        if (!reserves(req.program)) this.memories.learn();
         return req.quietOom === true;
       },
       spawner: this.spawner(pid, req.report, context),
@@ -5297,7 +5323,7 @@ export class Launcher {
           cwdSlot: slot,
           fds,
           ppid,
-          fork: forkInCwd(state, cwd),
+          fork: forkInCwd(quietOom ? { ...state, memory: state.memory.slice() } : state, cwd),
           ignored: this.ignoredBy(ppid, true),
           dispositions: this.processes.get(ppid)?.dispositions?.(),
           blocked: this.blockedBy(ppid),

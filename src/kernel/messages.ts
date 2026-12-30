@@ -64,6 +64,10 @@ export class KernelMessages {
     if (TOLD.has(code)) this.keep(String(message));
   };
 
+  told(line: string): void {
+    this.keep(line);
+  }
+
   private refused(name: string, pid: number, { op, path }: Asked, failed: Failed): void {
     const { errno } = failed;
     const message = reasons.get(failed) ?? failed.message;

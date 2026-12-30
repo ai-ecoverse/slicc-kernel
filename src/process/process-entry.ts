@@ -44,6 +44,12 @@ const loadJs: JsLoader = () => import('./js/js-runtime.ts');
 
 const NOT_RUNNABLE = 126;
 
+function described(err: Error): string {
+  const stack = rawStack(err);
+  if (stack === undefined) return err.message;
+  return stack.includes(err.message) ? stack : `${err.name}: ${err.message}\n${stack}`;
+}
+
 function started(
   init: ProcessInitMsg,
   port: SabPostLike,
@@ -73,7 +79,7 @@ export function processEntry(
   const failed = (err: unknown, code?: number): void =>
     port.postMessage({
       type: WASM_PROCESS_ERROR,
-      message: err instanceof Error ? (rawStack(err) ?? err.message) : String(err),
+      message: err instanceof Error ? described(err) : String(err),
       ...(code === undefined ? {} : { code }),
     } satisfies WasmProcessErrorMsg);
   if (leavesCopies()) useRawWait();
