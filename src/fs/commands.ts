@@ -190,6 +190,19 @@ function boundThrough(fs: KernelFs, named: KernelFs): KernelFs {
   };
 }
 
+function linkReads(
+  fs: KernelFs,
+  linked: (at: string) => Promise<FsStat | undefined>
+): Pick<KernelFs, 'readlink' | 'realpath'> {
+  return {
+    readlink: (path, options) =>
+      fs.readlink(path, options).catch(async (err) => {
+        throw missing(err) && (await linked(path)) ? fsError('EINVAL', path) : err;
+      }),
+    ...(fs.realpath && { realpath: fs.realpath.bind(fs) }),
+  };
+}
+
 export function withCommandDirs(
   fs: KernelFs,
   names: () => Promise<ReadonlySet<string>>,
@@ -350,8 +363,7 @@ export function withCommandDirs(
     rename: (from, to, options) => fs.rename(from, to, options),
     ...(fs.mayMatchDirectory ? { mayMatchDirectory: fs.mayMatchDirectory.bind(fs) } : {}),
     symlink: (target, path, owner) => fs.symlink(target, path, owner),
-    readlink: (path, options) => fs.readlink(path, options),
-    ...(fs.realpath ? { realpath: fs.realpath.bind(fs) } : {}),
+    ...linkReads(fs, linked),
     ...(fs.chown ? { chown: fs.chown.bind(fs) } : {}),
     ...exclusiveEntries(fs, virtual),
     ...(fs.copyFile ? { copyFile: fs.copyFile.bind(fs) } : {}),

@@ -12,7 +12,16 @@ import { descriptorPath } from '../fd-path.ts';
 import { MESSAGES_PATH, memorySource } from '../procfs.ts';
 import { normalize } from '../wasi/wasi-files.ts';
 import { inBinfmtMisc, inProc, ProcTree } from '../wasi/wasi-procfs.ts';
-import { type DevStep, devAsync, devExists, devSync, inDev } from './js-dev.ts';
+import {
+  type DevStep,
+  devAsync,
+  devExists,
+  devReaddir,
+  devReadlink,
+  devStat,
+  devSync,
+  inDev,
+} from './js-dev.ts';
 import { index, readingInto } from './js-io.ts';
 import { devOf, JsCallError } from './js-kernel.ts';
 
@@ -65,6 +74,47 @@ export function* procStep<T>(abs: string, pid: number, run: (tree: ProcTree) => 
   } catch (err) {
     throw callError(err, abs);
   }
+}
+
+const OWN = /^\/proc\/(self|[1-9]\d*)(?:\/fd(?:\/(0|[1-9]\d*))?)?$/;
+
+function devFd(abs: string, pid: number): string | undefined {
+  const [, who, fd] = OWN.exec(abs) ?? [];
+  if (who === undefined || (who !== 'self' && Number(who) !== pid)) return undefined;
+  if (fd !== undefined) return `/dev/fd/${fd}`;
+  return abs.endsWith('/fd') ? '/dev/fd' : undefined;
+}
+
+const FD_READS: Readonly<Record<string, (dev: string) => DevStep<unknown>>> = {
+  stat: (dev) => devStat(dev, true),
+  lstat: (dev) => devStat(dev, dev === '/dev/fd'),
+  exists: devExists,
+  readdir: devReaddir,
+  readlink: devReadlink,
+};
+
+function* fdStep(name: string, dev: string, abs: string): DevStep<unknown> {
+  if (name === 'readlink' && dev === '/dev/fd') throw new JsCallError('EINVAL', abs);
+  try {
+    if (name === 'readdir' && dev !== '/dev/fd') yield* devStat(dev, true);
+    return yield* (FD_READS[name] as (dev: string) => DevStep<unknown>)(dev);
+  } catch (err) {
+    throw err instanceof JsCallError ? callError(err, abs) : err;
+  }
+}
+
+function* treeExists(abs: string, pid: number): DevStep<boolean> {
+  if (inSys(abs)) return yield* sysStep(abs, (tree) => tree.exists(abs));
+  const dev = devFd(abs, pid);
+  return dev === undefined
+    ? yield* procStep(abs, pid, (tree) => tree.exists(abs))
+    : yield* devExists(dev);
+}
+
+function* procNames(abs: string, pid: number): DevStep<string[]> {
+  const names = yield* procStep(abs, pid, (tree) => tree.readdir(abs));
+  const [, who] = OWN.exec(abs) ?? [];
+  return who === 'self' || Number(who) === pid ? [...names, 'fd'].sort() : names;
 }
 
 const MAGIC_DIRS = /^\/proc\/(?:self|[1-9]\d*)\/(?:cwd|root)$/;
@@ -353,16 +403,11 @@ function* existsVia(abs: string, pid: number): DevStep<boolean> {
   } catch {
     return false;
   }
-  return inSys(target)
-    ? yield* sysStep(target, (tree) => tree.exists(target))
-    : yield* procStep(target, pid, (tree) => tree.exists(target));
+  return yield* treeExists(target, pid);
 }
 
 function* refusedThere(target: string, pid: number, err: unknown): DevStep<never> {
-  const there = inSys(target)
-    ? yield* sysStep(target, (tree) => tree.exists(target))
-    : yield* procStep(target, pid, (tree) => tree.exists(target));
-  if (there) readOnly(target);
+  if (yield* treeExists(target, pid)) readOnly(target);
   throw err;
 }
 
@@ -432,7 +477,13 @@ export function withProc<F extends Record<string, unknown>>(
     readFile: (tree, abs) => tree.read(abs),
   };
   for (const [name, read] of Object.entries(reads)) {
-    const answer = (abs: string) =>
+    const answer = (abs: string) => {
+      const dev = devFd(abs, paths.pid);
+      if (dev !== undefined)
+        return name === 'readFile' ? pass.readFile?.(dev) : run(fdStep(name, dev, abs));
+      return name === 'readdir' && inProc(abs) ? run(procNames(abs, paths.pid)) : plain(abs);
+    };
+    const plain = (abs: string) =>
       name === 'readlink' && /^\/proc\/(?:self|[1-9]\d*)\/root$/.test(abs)
         ? run(shownRoot(abs, paths.pid))
         : name === 'stat' && MAGIC_DIRS.test(abs)
@@ -456,8 +507,12 @@ export function withProc<F extends Record<string, unknown>>(
     return listed instanceof Promise ? listed.then(add) : add(listed as string[]);
   };
   for (const name of WRITES) {
+    const alias = (abs: string | undefined) =>
+      name === 'writeFile' && abs !== undefined ? devFd(abs, paths.pid) : undefined;
     out[name] = (path: string, ...rest: unknown[]) => {
       const abs = at(path);
+      const dev = alias(abs);
+      if (dev !== undefined) return pass[name]?.(dev, ...rest);
       const attempt = () => pass[name]?.(path, ...rest);
       if (name === 'mkdir' && recursive(rest[0])) {
         if (abs) return run(madeIn(abs, paths.pid));
@@ -471,8 +526,12 @@ export function withProc<F extends Record<string, unknown>>(
         path,
         !named,
         attempt,
-        (target, err) =>
-          run(named ? refusedIn(target, paths.pid, err) : refusedThere(target, paths.pid, err)),
+        (target, err) => {
+          const to = alias(target);
+          if (to !== undefined) return pass[name]?.(to, ...rest);
+          const refused = named ? refusedIn : refusedThere;
+          return run(refused(target, paths.pid, err));
+        },
         name === 'writeFile'
       );
     };
