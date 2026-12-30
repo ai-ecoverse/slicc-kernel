@@ -4836,8 +4836,9 @@ export class Launcher {
   private ownCalls(
     pid: number,
     withheld: Withheld | undefined
-  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab'> {
+  ): Pick<SpawnWasmOptions, 'sudo' | 'visudo' | 'crontab' | 'unsettled'> {
     return {
+      unsettled: this.mounts.unsettled,
       sudo: (call, signal, stdin, report) => this.sudo(pid, call, signal, stdin, report, withheld),
       visudo: (call) => this.visudo(pid, call, withheld?.folders),
       crontab: (call) => this.crontab(pid, call, withheld),
@@ -5406,6 +5407,7 @@ export class Launcher {
 
   private wireDac(dac: Dac): void {
     dac.tagOf = (pid) => this.tagOf(pid);
+    dac.settled = (path) => this.mounts.unsettled.settled(path);
     dac.fenced = (pid, path) =>
       ((this.tags.has(pid) || this.withheldFrom.has(pid)) && cronPath(path)) ||
       (this.withheldFrom.get(pid)?.folders !== undefined && laterPath(path));

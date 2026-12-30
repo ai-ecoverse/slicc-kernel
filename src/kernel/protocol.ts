@@ -13,6 +13,7 @@ export const WASM_PROCESS_READY = 'wasm-process-ready';
 export const WASM_THREAD_SPAWN = 'wasm-thread-spawn';
 export const WASM_THREAD_INIT = 'wasm-thread-init';
 export const WASM_THREAD_EXIT = 'wasm-thread-exit';
+export const WASM_SETTLE = 'wasm-settle';
 export const WASM_MAX_THREADS = 256;
 export const WASM_DEFAULT_THREADS = 64;
 export const JS_THREAD_SPAWN = 'js-thread-spawn';
