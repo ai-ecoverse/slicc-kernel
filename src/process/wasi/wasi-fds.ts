@@ -24,6 +24,7 @@ import {
   directoryBasis,
   HOLD_CREATED,
   HOLD_CURRENT,
+  HOLD_QUIET,
   HOLD_READ,
   HOLD_RELOOKUP,
   HOLD_WRITE,
@@ -743,12 +744,27 @@ export class WasiFds {
     } catch {}
   }
 
+  private quiet = false;
+
+  private quietly(op: () => void): void {
+    this.quiet = true;
+    try {
+      op();
+    } finally {
+      this.quiet = false;
+    }
+  }
+
+  closeQuietly(fd: number): void {
+    this.quietly(() => this.close(fd));
+  }
+
   close(fd: number): void {
     const e = this.get(fd);
     this.table.delete(fd);
     this.cloexec.delete(fd);
     try {
-      this.kernel.sys.close(fd);
+      this.kernel.sys.close(fd, this.quiet);
     } finally {
       this.release(e);
       this.dropLocks(e);
@@ -771,7 +787,7 @@ export class WasiFds {
       this.table.set(to, e);
       if (this.cloexec.delete(from)) this.cloexec.add(to);
     }
-    if (old) this.release(old);
+    if (old) this.quietly(() => this.release(old));
     this.dropLocks(old);
     this.bump(from, to);
   }
@@ -844,7 +860,7 @@ export class WasiFds {
   }
 
   private letGo(buffer: FileBuffer): void {
-    this.fs.hold?.(buffer.path, false, true, buffer.handle);
+    this.fs.hold?.(buffer.path, false, true, buffer.handle, this.quiet ? HOLD_QUIET : 0);
   }
 
   kind(fd: number, e: Extract<WasiEntry, { type: 'kernel' }>): KernelFdKind {

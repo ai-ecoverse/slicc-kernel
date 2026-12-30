@@ -981,10 +981,12 @@ function cachedRoutes(
 function openStats(
   bridge: SyncFsPosixBridge,
   invalidate: () => void
-): Pick<SyncFsPosixBridge, 'openStat'> {
+): Pick<SyncFsPosixBridge, 'openStat' | 'sync'> {
   const open = bridge.openStat;
-  if (!open) return {};
+  const synced = bridge.sync && { sync: bridge.sync.bind(bridge) };
+  if (!open) return { ...synced };
   return {
+    ...synced,
     openStat: (path, follow, want) => {
       invalidate();
       return open.call(bridge, path, follow, want);

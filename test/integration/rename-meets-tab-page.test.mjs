@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 import { launch } from './chrome.mjs';
 import { booted } from './kernel.mjs';
-import { peerTab } from './rename-tabs.mjs';
+import { peerTab, sh } from './rename-tabs.mjs';
 
 const chrome = await launch();
 after(() => chrome.close());
@@ -18,13 +18,11 @@ for (const [what, worker] of [
   }, async (t) => {
     const { page } = await booted(chrome, t, worker ? { worker } : {});
     const other = await peerTab(page, worker ? { worker } : {});
-    const made = await page.evaluate(() => window.kernel.run(['mkdir', '-p', '/root/meets']));
-    if (made.status !== 0)
-      await page.evaluate(() => window.kernel.writeFile('/root/meets/.keep', ''));
+    assert.equal((await sh(page, 'mkdir -p /root/meets')).status, 0);
     const work = (tab, name) =>
       tab.evaluate(
         async (own, rounds) => {
-          const { fs } = window.kernel;
+          const { fs } = await window.attachKernel(await window.kernel.connect());
           const errors = {};
           for (let i = 0; i < rounds; i++) {
             const source = `/root/meets/${own}${i}`;
@@ -45,7 +43,7 @@ for (const [what, worker] of [
     assert.deepEqual(await Promise.all([work(page, 'a'), work(other, 'b')]), [{}, {}]);
     const left = await page.evaluate(() => window.opfs.list('root/meets'));
     assert.deepEqual(
-      left.filter((name) => !name.startsWith('shared') && name !== '.keep'),
+      left.filter((name) => !name.startsWith('shared')),
       []
     );
   });
