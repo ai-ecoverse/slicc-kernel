@@ -10,6 +10,7 @@ const ALL = [
   'connect-readonly',
   'connect-folders',
   'connect-folders-checked',
+  'connect-folders-renames',
   'mount-noother',
   'users-remove',
   'user-quota',

@@ -10,6 +10,8 @@ const CONNECT = {
 } as const;
 
 const FOLDERS_CHECKED = 'connect-folders-checked';
+const FOLDERS_RENAMES = 'connect-folders-renames';
+const WITH_CHECKS: readonly string[] = [FOLDERS_CHECKED, FOLDERS_RENAMES];
 const USER_QUOTA = 'user-quota';
 const USER_NPROC = 'user-nproc';
 const USERS_HOME = 'users-home';
@@ -19,6 +21,7 @@ const WITH_OWNERS: readonly string[] = [USER_QUOTA, USER_NPROC, USERS_HOME];
 export const KERNEL_CAPABILITIES: readonly string[] = Object.freeze([
   ...Object.values(CONNECT),
   FOLDERS_CHECKED,
+  FOLDERS_RENAMES,
   'mount-noother',
   'users-remove',
   USER_QUOTA,
@@ -41,8 +44,8 @@ export function usersSupport(supports: Supports, mode: unknown, keepsOpen = true
   return (name) =>
     supports(name) &&
     (mode !== 'off' || !WITH_OWNERS.includes(name)) &&
-    (name !== FOLDERS_CHECKED || keepsOpen) &&
-    ((name !== CONNECT.folders && name !== FOLDERS_CHECKED) || mode === 'enforce');
+    (!WITH_CHECKS.includes(name) || keepsOpen) &&
+    ((name !== CONNECT.folders && !WITH_CHECKS.includes(name)) || mode === 'enforce');
 }
 
 function needs(supports: Supports, name: string): void {

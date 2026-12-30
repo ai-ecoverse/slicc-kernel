@@ -74,6 +74,7 @@ for (const [how, options, names] of [
     await slow;
     await kernel.writeFile('/tmp/gone', '');
     await until(() => flags('told-'));
+    await until(() => names.every((name) => launcher.mounts.writing(`${KB}/${name}`)?.lost));
     assert.equal(await state(), 'failed');
     answer.open();
     await until(async () => (await state()) === 'ok');

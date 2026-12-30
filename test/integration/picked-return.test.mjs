@@ -37,7 +37,12 @@ async function picked(t) {
   const file = Object.getPrototypeOf(await disk.handle.getFileHandle('f'));
   const { createWritable, getFile } = file;
   const held = {};
-  const waits = (step, name) => (held[step]?.name === name ? held[step].closed : undefined);
+  const waits = (step, name) => {
+    if (held[step]?.name !== name) return undefined;
+    const { closed, once } = held[step];
+    if (once) delete held[step];
+    return closed;
+  };
   file.getFile = async function () {
     await waits('read', this.name);
     return getFile.call(this);
@@ -68,9 +73,9 @@ async function picked(t) {
     state,
     read: (name) => l.fs.readFile(`${KB}/${name}`).then(String, (err) => err.code),
     saved: (name) => outcome(l.mounts.saved(`${KB}/${name}`)),
-    hold(step, name) {
+    hold(step, name, once = false) {
       const { closed, open } = gate();
-      held[step] = { name, closed };
+      held[step] = { name, closed, once };
       return () => {
         delete held[step];
         open();
@@ -212,6 +217,101 @@ test('a picked folder that was unmounted while it was failed does not come back,
   assert.equal(await read('other'), 'other');
 });
 
+for (const [how, folderOf, target] of [
+  ['the same folder', (disk) => disk.handle, KB],
+  ['the same folder at another place', (disk) => disk.handle, '/mnt/other'],
+  ['a folder inside it', (disk) => disk.handle.getDirectoryHandle('sub'), KB],
+])
+  test(`${how}, mounted by hand while a save from before still runs, waits for it, so a newer file stays (#3157)`, async (t) => {
+    const { l, disk, write, saved, hold, pass } = await picked(t);
+    await l.fs.mkdir('/mnt/other');
+    await l.fs.mkdir(`${KB}/sub`);
+    await l.fs.writeFile(`${KB}/sub/f`, 'first');
+    const name = how.includes('inside') ? 'sub/f' : 'f';
+    const text = () => (name === 'f' ? disk.tree().f : disk.tree().sub.f);
+    const end = hold('save', 'f', true);
+    await write(name, 0, 'late!');
+    const saving = saved(name);
+    await pass(SILENT);
+    assert.equal(await saving, 'EIO');
+    await l.umount(KB);
+    await l.mount({ type: 'fsa', source: 'none', target });
+    await l.insert(target, await folderOf(disk));
+    const at = `${target}/f`;
+    let done;
+    const saves = l.fs
+      .pwrite(at, 0, new TextEncoder().encode('newer'))
+      .then(() => l.mounts.saved(at))
+      .then(() => {
+        done = text();
+      });
+    await pass(5);
+    assert.deepEqual([done, text()], [undefined, 'first']);
+    end();
+    await saves;
+    await pass(5);
+    assert.deepEqual([done, text()], ['newer', 'newer']);
+  });
+
+test('a folder mounted by hand while a save from before never ends fails after 30 seconds, and nothing it was asked meanwhile happens later (#3157)', async (t) => {
+  const { l, disk, state, write, saved, hold, pass } = await picked(t);
+  const end = hold('save', 'f', true);
+  await write('f', 0, 'late!');
+  void saved('f');
+  await pass(SILENT);
+  await l.umount(KB);
+  await l.mount({ type: 'fsa', source: 'none', target: KB });
+  await l.insert(KB, disk.handle);
+  const removed = outcome(l.fs.rm(`${KB}/other`));
+  await pass(SILENT);
+  assert.equal(await removed, 'EIO');
+  assert.equal(state(), 'failed, with an error');
+  end();
+  await pass(1);
+  assert.equal(state(), 'ok');
+  assert.deepEqual(disk.tree(), { f: 'late!', other: 'other' });
+});
+
+test('a folder that the browser cannot compare waits as if it were the same (#3157)', async (t) => {
+  const { l, read, write, saved, hold, pass } = await picked(t);
+  const end = hold('save', 'f', true);
+  await write('f', 0, 'late!');
+  void saved('f');
+  await pass(SILENT);
+  await l.umount(KB);
+  const next = diskFolder();
+  await next.handle.getFileHandle('f', { create: true });
+  next.handle.resolve = async () => {
+    throw new DOMException('gone', 'NotFoundError');
+  };
+  await l.mount({ type: 'fsa', source: 'none', target: KB });
+  await l.insert(KB, next.handle);
+  let text;
+  void read('f').then((it) => {
+    text = it;
+  });
+  await pass(5);
+  assert.equal(text, undefined);
+  end();
+  await pass(1);
+  assert.equal(text, '');
+});
+
+test('another folder does not wait for a save from before (#3157)', async (t) => {
+  const { l, disk, write, saved, hold, pass } = await picked(t);
+  hold('save', 'f', true);
+  await write('f', 0, 'late!');
+  void saved('f');
+  await pass(SILENT);
+  await l.umount(KB);
+  const next = diskFolder();
+  await l.mount({ type: 'fsa', source: 'none', target: KB });
+  await l.insert(KB, next.handle);
+  await l.fs.writeFile(`${KB}/f`, 'mine');
+  assert.equal(next.tree().f, 'mine');
+  assert.equal(disk.tree().f, 'first');
+});
+
 test('a folder inserted while the drive is failed is there when the drive comes back (#3144)', async (t) => {
   const { l, state, read, silentRead, pass } = await picked(t);
   const answer = await silentRead();
@@ -237,4 +337,30 @@ test('a write that failed with the folder leaves no error for the next program, 
   assert.equal(await outcome(write('f', 0, 'again')), 'ok');
   assert.equal(await saved('f'), 'ok');
   assert.equal(disk.tree().f, 'again');
+});
+
+test('a second mount of a folder waits only if the first one has failed (#3157)', async (t) => {
+  const { l, disk, write, saved, hold, pass, state } = await picked(t);
+  for (const name of ['second', 'third']) {
+    await l.fs.mkdir(`/mnt/${name}`);
+    await l.mount({ type: 'fsa', source: 'none', target: `/mnt/${name}` });
+  }
+  const end = hold('save', 'f', true);
+  await write('f', 0, 'late!');
+  void saved('f');
+  await l.insert('/mnt/second', disk.handle);
+  assert.equal(await l.fs.readFile('/mnt/second/other'), 'other');
+  await pass(SILENT);
+  assert.equal(state(), 'failed, with an error');
+  await l.insert('/mnt/third', disk.handle);
+  let text;
+  void l.fs.readFile('/mnt/third/f').then((it) => {
+    text = it;
+  });
+  await pass(5);
+  assert.equal(text, undefined);
+  end();
+  await pass(1);
+  assert.equal(text, 'late!');
+  assert.equal(state(), 'ok');
 });

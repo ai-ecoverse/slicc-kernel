@@ -10,7 +10,7 @@ import { linkHost } from './hostfs-link-host.mjs';
 import { namedRoot, namedStore } from './named-root.mjs';
 import { crossed, twoTabs } from './opened-file.mjs';
 
-const NAME = 'connect-folders-checked';
+const NAMES = ['connect-folders-checked', 'connect-folders-renames'];
 
 const withoutMove = (dir) =>
   new Proxy(dir, {
@@ -41,12 +41,17 @@ test('a kernel says that it checks the opened file only where an open file keeps
       const at = root();
       const kernel = await createNodeKernel({ root: at, users, onDenial: () => {} });
       t.after(() => kernel.terminate());
-      assert.equal(kernel.supports(NAME), keeps && users === 'enforce', `${what}, users ${users}`);
+      for (const name of NAMES)
+        assert.equal(
+          kernel.supports(name),
+          keeps && users === 'enforce',
+          `${what}, users ${users}`
+        );
       const left = [];
       for await (const name of at.keys()) if (name.startsWith('.slicc-room')) left.push(name);
       assert.deepEqual(left, [], what);
       kernel.terminate();
-      assert.equal(kernel.supports(NAME), false);
+      for (const name of NAMES) assert.equal(kernel.supports(name), false);
     }
 });
 

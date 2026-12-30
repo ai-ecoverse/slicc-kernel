@@ -68,7 +68,7 @@
      src/fs/opfs.ts OpfsFs.ownNumber 1278d418
      src/fs/opfs.ts OpfsFs.moveBeside e303c90d
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
-     src/fs/opfs.ts OpfsFs.moveTo fb48476f
+     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
      src/fs/opfs.ts OpfsFs.mayReach a170b6fe
      src/fs/opfs.ts OpfsFs.sameWhile 87f84bb0
      src/fs/opfs.ts OpfsFs.copyFile e2250478
