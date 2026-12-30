@@ -1,10 +1,14 @@
 import type { ChangeView } from './changes.ts';
 import { DetachedWrites } from './detached-writes.ts';
 import { Pages, RUN, WRITEBACK } from './pages.ts';
+import { certain, isStale, isUnsure, nextStamp, replacedSince } from './replaced.ts';
+
+const LOOKS = 4;
 
 type WatchStat = {
   size: number;
   version?: string | undefined;
+  stamp?: string | undefined;
   ino?: number | undefined;
   mtimeMs?: number | undefined;
   nlink?: number | undefined;
@@ -85,15 +89,52 @@ export class RangedFile {
   private version: string | undefined;
   private readonly watch: RangedWatch | undefined;
   private seen = 0;
+  private stamp: string | undefined;
+  private base: string | undefined;
+  private begun = false;
+  replaced = 0;
   path: string;
 
-  constructor(io: RangedIo, path: string, size: number, version?: string, watch?: RangedWatch) {
+  constructor(
+    io: RangedIo,
+    path: string,
+    size: number,
+    version?: string,
+    watch?: RangedWatch,
+    stamp?: string
+  ) {
     this.io = io;
     this.path = path;
     this.version = version;
     this.pages = new Pages(size);
     this.watch = watch;
     if (watch) this.seen = watch.seen ?? watch.view.now();
+    this.base = stamp;
+    if (watch) this.stamp = stamp;
+  }
+
+  follows(before: RangedFile): this {
+    const now = this.base;
+    this.base = before.base;
+    this.begun = before.begun;
+    this.replaced = before.replaced;
+    this.sees(now);
+    return this;
+  }
+
+  get opened(): string | undefined {
+    return this.base;
+  }
+
+  private sees(stamp: string | undefined): void {
+    if (replacedSince(this.base, stamp)) this.replaced++;
+    this.base = nextStamp(this.base, stamp, this.begun);
+    this.stamp = this.base;
+  }
+
+  private mine(): void {
+    this.version = undefined;
+    this.stamp = undefined;
   }
 
   private fresh(): void {
@@ -104,18 +145,20 @@ export class RangedFile {
     if (changed) this.reread();
   }
 
-  reread(): void {
+  reread(): boolean {
     const watch = this.watch;
-    if (!watch || this.pinned || this.changed) return;
+    if (!watch || this.pinned || this.changed) return true;
     let st: ReturnType<RangedWatch['stat']>;
     try {
       st = watch.stat(this.path);
     } catch {
-      return;
+      return true;
     }
-    if (watch.ino !== undefined && st.ino !== watch.ino) return;
+    if (watch.ino !== undefined && st.ino !== watch.ino) return false;
     this.version = st.version;
+    this.sees(st.stamp);
     this.pages.refresh(st.size);
+    return true;
   }
 
   get changed(): boolean {
@@ -124,7 +167,7 @@ export class RangedFile {
 
   wrote(at: number, length: number): void {
     this.pages.landed(at, length);
-    this.version = undefined;
+    this.mine();
     this.fresh();
   }
 
@@ -142,9 +185,31 @@ export class RangedFile {
     return p ? Math.max(this.pages.length, p.at + p.length) : this.pages.length;
   }
 
-  private fetch(runs: Array<[number, number]>): void {
+  private fetch(missing: () => Array<[number, number]>): void {
+    for (let looks = 1; ; looks++) {
+      const { stamp } = this;
+      try {
+        const runs = missing();
+        this.fetchRuns(runs);
+        if (stamp !== undefined && isUnsure(stamp)) this.confirm(stamp, runs.length > 0);
+        return;
+      } catch (err) {
+        if (!isStale(err) || stamp === undefined) throw err;
+        if (looks >= LOOKS || this.pinned || this.changed) this.stamp = undefined;
+        else if (!this.reread()) throw err;
+      }
+    }
+  }
+
+  private confirm(stamp: string, asked: boolean): void {
+    if (!asked) this.io.pread(this.path, 0, 0, stamp);
+    this.stamp = certain(stamp);
+    this.base = this.stamp;
+  }
+
+  private fetchRuns(runs: Array<[number, number]>): void {
     for (const [start, n] of runs) {
-      const bytes = this.io.pread(this.path, start, n, this.version);
+      const bytes = this.io.pread(this.path, start, n, this.version ?? this.stamp);
       this.pages.fill(start, bytes);
       if (bytes.length < n) {
         this.pages.ended(start + bytes.length);
@@ -156,14 +221,16 @@ export class RangedFile {
   read(at: number, length: number): Uint8Array {
     this.flushPending();
     this.fresh();
-    this.fetch(this.pages.missing(at, length));
+    this.fetch(() => this.pages.missing(at, length));
+    this.begun = true;
     return this.pages.read(at, length);
   }
 
   readInto(at: number, out: Uint8Array): number {
     this.flushPending();
     this.fresh();
-    this.fetch(this.pages.missing(at, out.length));
+    this.fetch(() => this.pages.missing(at, out.length));
+    this.begun = true;
     return this.pages.readInto(at, out);
   }
 
@@ -189,7 +256,7 @@ export class RangedFile {
       this.pending = { at, bytes: bytes.slice(), length: bytes.length };
       return;
     }
-    this.fetch(partial);
+    this.fetch(() => this.pages.partial(at, bytes.length));
     this.pages.write(at, bytes);
     if (!this.pinned && this.pages.dirtyBytes >= WRITEBACK) this.flush();
   }
@@ -199,7 +266,7 @@ export class RangedFile {
     if (!p) return;
     this.io.pwrite(this.path, p.at, p.bytes.subarray(0, p.length), false);
     this.pages.landed(p.at, p.length);
-    this.version = undefined;
+    this.mine();
     this.pending = undefined;
   }
 
@@ -207,7 +274,7 @@ export class RangedFile {
     this.flushPending();
     if (!this.pinned) {
       this.io.truncate(this.path, size, grow);
-      this.version = undefined;
+      this.mine();
     }
     if (!grow || size > this.pages.length) this.pages.truncate(size, !this.pinned);
   }
@@ -227,7 +294,7 @@ export class RangedFile {
     } finally {
       this.pages.restore(plan, done);
     }
-    this.version = undefined;
+    this.mine();
     this.pages.flushed();
   }
 
@@ -240,7 +307,7 @@ export class RangedFile {
 
   prefetch(): void {
     this.fresh();
-    this.fetch(this.pages.missing(0, this.pages.length));
+    this.fetch(() => this.pages.missing(0, this.pages.length));
   }
 
   reset(size: number): void {
@@ -257,7 +324,10 @@ export class AsyncRangedFile {
   private writing: Promise<void> = Promise.resolve();
   path: string;
 
-  constructor(io: AsyncRangedIo, path: string, size: number, version?: string) {
+  stamp: string | undefined;
+
+  constructor(io: AsyncRangedIo, path: string, size: number, version?: string, stamp?: string) {
+    this.stamp = stamp;
     this.io = io;
     this.path = path;
     this.version = version;
@@ -266,6 +336,11 @@ export class AsyncRangedFile {
 
   size(): number {
     return this.detached?.size() ?? this.pages.length;
+  }
+
+  private mine(): void {
+    this.version = undefined;
+    this.stamp = undefined;
   }
 
   detach(): void {
@@ -278,13 +353,16 @@ export class AsyncRangedFile {
   private async fetch(runs: Array<[number, number]>): Promise<void> {
     for (const [start, n] of runs) {
       if (!this.io) break;
-      const bytes = await this.io.pread(this.path, start, n, this.version);
+      const bytes = await this.io.pread(this.path, start, n, this.version ?? this.stamp);
       this.pages.fill(start, bytes);
       if (bytes.length < n) {
         this.pages.ended(start + bytes.length);
-        return;
+        break;
       }
     }
+    if (this.stamp === undefined || !isUnsure(this.stamp)) return;
+    if (runs.length === 0) await this.io?.pread(this.path, 0, 0, this.stamp);
+    this.stamp = certain(this.stamp);
   }
 
   async read(at: number, length: number): Promise<Uint8Array> {
@@ -304,7 +382,7 @@ export class AsyncRangedFile {
     const applied = !this.pinned;
     if (applied) {
       await this.io?.truncate(this.path, size, grow ? { grow } : undefined);
-      this.version = undefined;
+      this.mine();
     }
     if (grow && size <= this.size()) return;
     if (this.detached) this.detached.truncate(size);
@@ -313,7 +391,7 @@ export class AsyncRangedFile {
 
   wrote(at: number, length: number): void {
     this.pages.landed(at, length);
-    this.version = undefined;
+    this.mine();
   }
 
   flush(): Promise<void> {
@@ -338,7 +416,7 @@ export class AsyncRangedFile {
     } finally {
       this.pages.restore(plan, done);
     }
-    this.version = undefined;
+    this.mine();
     this.pages.flushed();
   }
 
