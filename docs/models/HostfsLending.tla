@@ -56,11 +56,11 @@
      src/mount/hostfs.ts Lending.inTurn c5c96952
      src/mount/hostfs.ts Lending.write 43480c10
      src/mount/hostfs.ts Lending.lend 9e8a35d4
-     src/mount/hostfs.ts Lending.lendOnce 18612e2d
-     src/mount/hostfs.ts Lending.settle 923cd83d
+     src/mount/hostfs.ts Lending.lendOnce 2b8ddab2
+     src/mount/hostfs.ts Lending.settle f2d3a86c
      src/mount/hostfs.ts Lending.rename e772d8d0
      src/mount/hostfs.ts Lending.chmod f17ecf60
-     src/mount/hostfs.ts Lending.shown 5111f094
+     src/mount/hostfs.ts Lending.shown ae264813
      src/mount/hostfs.ts openAs 8d07e799
 *)
 EXTENDS Naturals

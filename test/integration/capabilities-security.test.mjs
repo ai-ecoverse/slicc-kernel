@@ -9,6 +9,7 @@ const ALL = [
   'connect-spawn-false',
   'connect-readonly',
   'connect-folders',
+  'connect-folders-checked',
   'mount-noother',
   'users-remove',
   'user-quota',

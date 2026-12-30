@@ -804,9 +804,14 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
       seen?: { gen?: number; nofollow?: boolean; ino?: number }
     ) => {
       if (handle !== undefined && snapshots.delete(handle)) return undefined;
-      if (!held) return fs.hold?.(p, held, open, handle);
+      if (!held) return fs.hold?.(p, held, open, handle, want);
       return via(p, snapshot, () => freshHold(fs, toProc, snapshot, { p, open, want, seen }));
     },
+    ...(fs.sync && {
+      sync: (p: string, handle?: number) => {
+        if (handle === undefined || !snapshots.has(handle)) fs.sync?.(p, handle);
+      },
+    }),
     kept: (handle: number) => snapshots.has(handle) || fs.kept?.(handle) === true,
     generatedSnapshot: (handle: number) => snapshots.has(handle),
     physicalTop: tops,

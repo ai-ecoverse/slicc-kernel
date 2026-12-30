@@ -48,6 +48,7 @@ import {
   type Guard,
   need,
   operationGuard,
+  reachProgram,
   readable,
   TTY_MODE,
   writable,
@@ -68,6 +69,7 @@ import { longParent, overPath } from './fs/limits.ts';
 import { META_DB } from './fs/meta.ts';
 import {
   decodeName,
+  decodeText,
   nameError,
   namesItself,
   sameBytesArgs,
@@ -93,9 +95,10 @@ import type {
   OwnerChange,
   PeerKeeps,
   Peers,
+  Reach,
   UsersMode,
 } from './fs/types.ts';
-import { crossedLink, fsError, normalizePath, writeNew } from './fs/types.ts';
+import { crossedLink, fsError, isOutdated, normalizePath, reach, writeNew } from './fs/types.ts';
 import {
   DIRECTORY_NAMESPACE,
   type KeptFile,
@@ -239,7 +242,7 @@ import { defaultCeiling, WasmMemories } from './kernel/wasm-memories.ts';
 import { namedWithin, visibleTo, type WatchSource } from './kernel/watch-ops.ts';
 import { type ServedFilesystem, serveFilesystem } from './mount/driver.ts';
 import {
-  FSA_CAPABILITIES,
+  fsaCapabilities,
   granted,
   type Medium,
   type MediumHandle,
@@ -861,6 +864,8 @@ const NODE_MODULES = /\/node_modules(?:\/|$)/;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const MAX_INTERPRETERS = 4;
 const LOAD_TRIES = 8;
+const HEAD_TRIES = 3;
+const HEAD_WAIT_MS = 5;
 const NOT_FOUND = 127;
 const NOT_EXECUTABLE = 126;
 const DECIDE_MS = 100;
@@ -1473,7 +1478,8 @@ export class Launcher {
   private readonly pathMarks = new PathMarks(
     (path) => this.mounts.locate(path)?.mount.target ?? '/',
     (target) => this.mounts.stuck(target),
-    () => this.usersMode === 'enforce'
+    () => this.usersMode === 'enforce',
+    () => this.locks.shared?.() === true
   );
   private readonly deciding = new Map<number, Set<(byParent: boolean) => void>>();
   readonly identities = { asked: 0, timedOut: 0 };
@@ -1484,7 +1490,8 @@ export class Launcher {
     (from, to) => {
       if (this.mounts.locate(to) === undefined) this.rootFs.rehold?.(from, to);
     },
-    (holds, id, path, on) => this.handleWriting(holds, id, path, on)
+    (holds, id, path, on) => this.handleWriting(holds, id, path, on),
+    (path) => this.saved(path)
   );
 
   private readonly writeHolds = new WeakMap<object, Map<number, Promise<HeldWrite | undefined>>>();
@@ -1569,8 +1576,8 @@ export class Launcher {
     });
     this.mounts = new MountTable({
       open: (type, spec) => this.driver(type, spec),
-      busy: (target) =>
-        [...this.openFiles].some((nodes) => nodes.holds(target)) || heldUnder(this.held, target),
+      busy: (target) => this.inUse(target),
+      writing: (path) => this.writing(path),
       changed: (...paths) => {
         if (paths.some((path) => this.pnpmChain.has(path))) this.pnpmStale();
         this.watchers.changed(...paths);
@@ -2140,7 +2147,8 @@ export class Launcher {
     scope = '',
     reads?: SudoReads,
     parentHops = 0,
-    own?: string
+    own?: string,
+    may?: Reach
   ): Promise<Target | undefined> {
     if (!file.includes('/') || COMMAND.test(file)) {
       const command = await this.commandAt(file, scope, reads);
@@ -2148,7 +2156,7 @@ export class Launcher {
     }
     const path = this.fs.resolvePath(cwd, file);
     const glue = await this.followCommand(path, scope, reads, parentHops);
-    const target = await this.resolveAt(glue, { file, path, argv0, cwd, scope, reads, own });
+    const target = await this.resolveAt(glue, { file, path, argv0, cwd, scope, reads, own, may });
     return target && (COMMAND.test(glue) ? target : { ...target, file: glue });
   }
 
@@ -2162,6 +2170,7 @@ export class Launcher {
       scope,
       reads,
       own: real,
+      may,
     }: {
       file: string;
       path: string;
@@ -2170,6 +2179,7 @@ export class Launcher {
       scope: string;
       reads: SudoReads | undefined;
       own: string | undefined;
+      may: Reach | undefined;
     }
   ): Promise<Target | undefined> {
     const name = baseName(real ?? file);
@@ -2186,7 +2196,7 @@ export class Launcher {
     }
     const own = await this.ownOrRefused(glue, name, scope, reads);
     if (own) return own.script ? undefined : { ...targetOf(own, reads), ...asked };
-    const head = await this.head(glue, reads);
+    const head = await this.head(glue, reads, may);
     if (!head) return undefined;
     if (isWasm(head)) {
       const owner = await this.wasmOwner(glue, name.replace(/\.wasm$/, ''), scope, reads);
@@ -2366,12 +2376,19 @@ export class Launcher {
     return owners.find((c) => c.name === name) ?? owners[0];
   }
 
-  private async head(path: string, reads?: SudoReads): Promise<Uint8Array | undefined> {
+  private async head(
+    path: string,
+    reads?: SudoReads,
+    may?: Reach
+  ): Promise<Uint8Array | undefined> {
     if (reads) return reads.head(path);
-    try {
-      return (await this.base.readFileBuffer(path)).subarray(0, SHEBANG_MAX);
-    } catch {
-      return undefined;
+    for (let tries = 1; ; tries++) {
+      try {
+        return (await this.base.readFileBuffer(path, { [reach]: may })).subarray(0, SHEBANG_MAX);
+      } catch (err) {
+        if (!isOutdated(err) || tries >= HEAD_TRIES) return undefined;
+        await new Promise((resolve) => setTimeout(resolve, tries * HEAD_WAIT_MS));
+      }
     }
   }
 
@@ -2559,14 +2576,13 @@ export class Launcher {
     { interp, called: name }: InterpreterLine,
     { file, parentHops }: ExecFile,
     cwd: string,
-    scope: string,
-    reads: SudoReads | undefined
+    { scope, reads, may }: { scope: string; reads?: SudoReads | undefined; may?: Reach | undefined }
   ): Promise<{ found: Target | undefined; called: string }> {
     const own = interp.includes('/')
       ? await reads?.behindOpenLink(askedPath(cwd, interp))
       : undefined;
     const called = own ?? name;
-    const found = await this.resolve(file, called, cwd, scope, reads, parentHops, own);
+    const found = await this.resolve(file, called, cwd, scope, reads, parentHops, own, may);
     return { found, called };
   }
 
@@ -2577,6 +2593,7 @@ export class Launcher {
     who: {
       scope: string;
       reader?: Readonly<Cred> | undefined;
+      may?: Reach | undefined;
       argv0?: string | undefined;
       reads?: SudoReads | undefined;
       pid?: number | undefined;
@@ -2593,7 +2610,7 @@ export class Launcher {
     const script = command?.script ?? this.fs.resolvePath(cwd, file);
     const byPath = command && file.includes('/') && !COMMAND.test(file);
     const named = byPath ? { [script]: this.fs.resolvePath(cwd, file) } : {};
-    const head = await this.head(script, who.reads);
+    const head = await this.head(script, who.reads, who.may);
     if (!head) return undefined;
     const words = await this.interpreterWords(head, script, { ...who, argv: [...argv, file] });
     if (!words) return undefined;
@@ -2615,7 +2632,7 @@ export class Launcher {
     );
     if (!entry) return undefined;
     const { file: walked, parentHops } = entry;
-    const { found, called } = await this.interpreterTarget(line, entry, cwd, scope, who.reads);
+    const { found, called } = await this.interpreterTarget(line, entry, cwd, who);
     if (!found) {
       const next = await this.scriptCommand(walked, cwd, scope, who.reads, parentHops);
       if (!next && !walked.includes('/')) return undefined;
@@ -2668,6 +2685,7 @@ export class Launcher {
       catalogOnly,
       relative,
       reader,
+      may,
       reads,
       pid,
       parentHops,
@@ -2684,6 +2702,7 @@ export class Launcher {
       catalogOnly?: boolean;
       relative?: (() => void) | undefined;
       reader?: Readonly<Cred>;
+      may?: Reach | undefined;
       reads?: SudoReads | undefined;
     }
   ): Promise<Plan> {
@@ -2694,7 +2713,8 @@ export class Launcher {
       file !== CLI_FILE
     )
       throw fsError('EACCES', 'only the installed lease CLI can execute');
-    const found = await this.resolve(file, argv[0] ?? file, cwd, scope, reads, parentHops);
+    const called = argv[0] ?? file;
+    const found = await this.resolve(file, called, cwd, scope, reads, parentHops, undefined, may);
     const named = typeof argv0 === 'string' && found && !found.fixed;
     const direct = named ? { ...found, argv0 } : found;
     if (this.leaseImage && (!direct || direct.wasm !== CLI_FILE || direct.shim || direct.copy))
@@ -2713,7 +2733,7 @@ export class Launcher {
     const examined = command || file === '' ? {} : { examined: this.fs.resolvePath(cwd, file) };
     const given = typeof argv0 === 'string' ? { argv0 } : {};
     if (!command && !file.startsWith('/')) relative?.();
-    const who = { scope, reader, reads, pid, rootWalk, relative, folders, env, ...given };
+    const who = { scope, reader, may, reads, pid, rootWalk, relative, folders, env, ...given };
     const script = await this.interpreted(file, argv, cwd, who, command);
     if (reads && script) await this.stampChain(reads, script, cwd);
     return { planned: script && { ...script, script: true }, ...examined };
@@ -2856,13 +2876,10 @@ export class Launcher {
       if (LOST_ROUTE.has(codeOf(err))) throw new ChangedError();
       throw err;
     };
-    const { file, parentHops } = await this.execFile(
-      req.file,
-      req.cwd,
-      this.execGuard(cred, ppid, undefined, folders),
-      ppid,
-      rootWalk
-    ).catch(grant?.files ? lost : undefined);
+    const g = this.execGuard(cred, ppid, undefined, folders);
+    const { file, parentHops } = await this.execFile(req.file, req.cwd, g, ppid, rootWalk).catch(
+      grant?.files ? lost : undefined
+    );
     const reads = prepared ?? (await this.spawnReads({ grant, cred, ppid, scope }, req.env));
     if (grant?.asked && reads) {
       const destination = await this.sudoer
@@ -2879,6 +2896,7 @@ export class Launcher {
       catalogOnly,
       relative,
       reader: cred,
+      may: reachProgram(g),
       reads,
       pid: ppid,
       folders,
@@ -3909,12 +3927,13 @@ export class Launcher {
     const planned = chosen(asked, env);
     const { folders } = req.parent?.withheld ?? req.withheld ?? {};
     if (req.pinned) await this.checkRoutes(req.pinned);
+    const g = this.execGuard(req.cred, req.ppid ?? 0, req.tags?.[0], folders);
     const caller = {
       pid: req.ppid ?? 0,
       uid: req.cred.euid,
       tag: req.tags?.[0],
       pinned: req.pinned,
-      view: folders && this.seen(folders).fs,
+      view: this.loadsAs(reachProgram(g), folders),
     };
     if (planned.rights) await this.mayLoad(planned.target, planned.rights, req, folders);
     if (this.integrity) await this.checkedSources(planned, caller, this.integrity);
@@ -3932,6 +3951,18 @@ export class Launcher {
     const ready =
       req.pinned && planned.script ? this.scriptArgs(planned, req.pinned, req.fds) : planned;
     return { planned: ready, env, program: image, exeId };
+  }
+
+  private loadsAs(may: Reach | undefined, folders: Folders | undefined): KernelFs | undefined {
+    const view = folders && this.seen(folders).fs;
+    if (!may) return view;
+    const fs = view ?? this.base;
+    const bytes = (path: string) => fs.readFileBuffer(path, { [reach]: may });
+    return Object.assign(Object.create(fs) as KernelFs, {
+      readFileBuffer: bytes,
+      readFile: async (path: string) => decodeText(await bytes(path)),
+      stat: (path: string) => fs.stat(path, { [reach]: may }),
+    });
   }
 
   private async mayLoad(
@@ -3977,11 +4008,14 @@ export class Launcher {
   ): Promise<T> {
     let planned = given;
     for (let tries = 1; ; tries++) {
-      const loaded = await load(planned);
+      const loaded = await load(planned).catch((err: unknown) => {
+        if (!isOutdated(err)) throw err;
+        return undefined;
+      });
       const { gen, paths } = planned.rights ?? { gen: 0, paths: [] };
       const changed = (path: string) =>
         BIN_ENTRY.test(path) ? this.pathMarks.moved(path, gen) : this.pathMarks.replaced(path, gen);
-      if (!paths.some(changed)) return loaded;
+      if (loaded !== undefined && !paths.some(changed)) return loaded;
       if (!replan || tries >= LOAD_TRIES) throw fsError('ENOENT', planned.target.argv0);
       for (const path of paths) await this.pathMarks.landed(path);
       const next = await replan();
@@ -4324,7 +4358,7 @@ export class Launcher {
         this.settling.syscall(pid, call.op);
       },
       settling: () => this.settling.isSettling(pid),
-      durable: this.durable,
+      ...this.storing,
       entering: (cred) =>
         this.userPrograms.enter(user, programUids(req, cred)) ??
         this.nproc.switching(counted, cred.euid),
@@ -5419,8 +5453,28 @@ export class Launcher {
       [...this.held].some((holds) => holds.holding(at)) ||
       [...this.openFiles].some((open) => open.holdsAt(at));
     if (!holding) void this.rootFs.announceHolds?.([], [at], false);
-    const open = [...this.openFiles].some((nodes) => nodes.writes(at)) || heldUnder(this.held, at);
-    if (!open) void this.mounts.commit(at).catch(() => undefined);
+    if (!this.writing(at)) void this.mounts.commit(at).catch(() => undefined);
+  }
+
+  private written(at: string): boolean {
+    return [...this.openFiles].some((nodes) => nodes.writes(at)) || heldUnder(this.held, at);
+  }
+
+  private writing(at: string): boolean {
+    return this.written(at) || this.held.writes(at);
+  }
+
+  private saved(path: string): Promise<void> | undefined {
+    const at = normalizePath(path);
+    return this.written(at) ? undefined : this.synced(at);
+  }
+
+  private get storing() {
+    return { durable: this.durable, synced: (path: string) => this.synced(normalizePath(path)) };
+  }
+
+  private synced(path: string): Promise<void> | undefined {
+    return this.mounts.locate(path) === undefined ? undefined : this.mounts.saved(path);
   }
 
   private signalMasksOf(
@@ -5600,7 +5654,7 @@ export class Launcher {
       },
       { renames: this.media.renames, changed: () => served.invalidate(true) }
     );
-    const served = serveFilesystem(port2, medium.handlers, FSA_CAPABILITIES);
+    const served = serveFilesystem(port2, medium.handlers, fsaCapabilities());
     const id = source.slice('fsa:'.length);
     const slot: Removable = { id, medium, served };
     this.removable.set(target, slot);
@@ -6432,6 +6486,8 @@ export class Launcher {
 
   private openNodes(fs: VfsFileFs, entries?: Map<string, Promise<unknown>>): VfsNodes {
     const nodes = new VfsNodes(fs, (path) => this.released(path), entries);
+    nodes.saving = (path) => this.saved(path);
+    nodes.syncing = (path) => this.synced(path);
     nodes.opened = (node) => this.nodeOpened(node);
     nodes.writing = (node, on) => this.nodeWriting(node, on);
     nodes.crowded = (path) => this.peerHeldPaths.has(path);
@@ -6727,6 +6783,7 @@ export class Launcher {
       const gen = this.pathMarks.generation();
       const found = await this.plan(file, sameBytesArgs(argv), cwd, scope, {
         reader: credOf(account),
+        may: reachProgram(guard),
         pid: reserved.pid,
         parentHops,
         rootWalk,

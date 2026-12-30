@@ -71,15 +71,15 @@
    Code (compared with this model; `npm run models -- --stamp GrowRead` after comparing again):
      src/fs/opfs.ts accessed 203db6b3
      src/fs/opfs.ts cutBack cc8a2b66
-     src/fs/opfs.ts positioned 2669c0c0
-     src/fs/opfs.ts OpfsFs.positionedAt 70c2bfd3
+     src/fs/opfs.ts positioned ab133b10
+     src/fs/opfs.ts OpfsFs.positionedAt e51c26c6
      src/fs/opfs.ts OpfsFs.lengthening e798ed4b
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
-     src/fs/opfs.ts OpfsFs.readFileBuffer 93c3fd92
+     src/fs/opfs.ts OpfsFs.readFileBuffer 8f5e3e07
      src/fs/opfs.ts OpfsFs.readVersioned f061b379
-     src/fs/opfs.ts OpfsFs.pread b5746a40
-     src/fs/opfs.ts OpfsFs.copyFile 1dac2f40
-     src/fs/opfs.ts OpfsFs.copyInto 350f92cd
+     src/fs/opfs.ts OpfsFs.pread d4c02277
+     src/fs/opfs.ts OpfsFs.copyFile e2250478
+     src/fs/opfs.ts OpfsFs.copyInto e045affc
      src/fs/held-files.ts HeldFiles.use a15c72c6
 *)
 EXTENDS Naturals, Sequences

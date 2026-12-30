@@ -29,6 +29,8 @@ import {
   type NewOwner,
   normalizePath,
   type Perm,
+  type Reach,
+  reach,
 } from './types.ts';
 import { joinName, parentOf, realDir, realTarget } from './walk.ts';
 
@@ -166,6 +168,80 @@ export function deny(g: Guard, op: string, path: string, errno = 'EACCES'): void
   const tag = g.tag === undefined ? {} : { tag: g.tag };
   g.dac.denied({ pid: g.pid, uid: g.cred.euid, op, path, errno, ...tag });
 }
+
+type Needs = (cred: Readonly<Cred>, perms: readonly Perm[], path: string) => boolean;
+
+function reaching(g: Guard | undefined, needs: Needs): Reach | undefined {
+  if (!g?.dac.enforcing || g.cred.euid === 0) return undefined;
+  const { cred, start = '/' } = g;
+  return (perms, path) => {
+    const held = path === start || path.startsWith(`${start}/`) ? chain(start).length - 1 : 0;
+    const open = (perm: Perm, i: number) =>
+      perm.link === undefined && (i < held || permits(cred, perm, X_OK));
+    return perms.slice(0, -1).every(open) && needs(cred, perms, path);
+  };
+}
+
+const lastOf = (perms: readonly Perm[]) => perms.at(-1) as Perm;
+
+const changesIn = (cred: Readonly<Cred>, perms: readonly Perm[]) =>
+  permits(cred, perms.at(-2) ?? lastOf(perms), W_OK | X_OK);
+
+const mine = (cred: Readonly<Cred>, perms: readonly Perm[]) =>
+  sticky(cred, perms.at(-2) ?? lastOf(perms), lastOf(perms));
+
+export const reachContent = (g: Guard | undefined, want: number): Reach | undefined =>
+  reaching(
+    g,
+    (cred, perms) => lastOf(perms).link === undefined && permits(cred, lastOf(perms), want, false)
+  );
+
+export const reachProgram = (g: Guard | undefined): Reach | undefined =>
+  reaching(
+    g,
+    (cred, perms) =>
+      lastOf(perms).link === undefined &&
+      (permits(cred, lastOf(perms), X_OK, false) || permits(cred, lastOf(perms), R_OK, false))
+  );
+
+export const reachListing = (g: Guard | undefined): Reach | undefined =>
+  reaching(
+    g,
+    (cred, perms) =>
+      lastOf(perms).link === undefined && permits(cred, lastOf(perms), R_OK | X_OK, true)
+  );
+
+export const reachLook = (g: Guard | undefined): Reach | undefined => reaching(g, () => true);
+
+export const reachSame =
+  (ino: number): Reach =>
+  (perms) =>
+    lastOf(perms).ino === ino || lastOf(perms).was === ino;
+
+export const reachNew = (g: Guard | undefined): Reach | undefined => reaching(g, changesIn);
+
+const owned = (cred: Readonly<Cred>, perms: readonly Perm[]) => lastOf(perms).uid === cred.euid;
+
+const writes = (cred: Readonly<Cred>, perms: readonly Perm[]) =>
+  lastOf(perms).link === undefined && permits(cred, lastOf(perms), W_OK, false);
+
+export const reachMine = (g: Guard | undefined): Reach | undefined => reaching(g, owned);
+
+export const reachWritten = (g: Guard | undefined): Reach | undefined =>
+  reaching(g, (cred, perms) => owned(cred, perms) || writes(cred, perms));
+
+export const reachTimes = (g: Guard | undefined, now: boolean): Reach | undefined =>
+  reaching(g, (cred, perms) => owned(cred, perms) || (now && writes(cred, perms)));
+
+export const reachGone = (g: Guard | undefined): Reach | undefined =>
+  reaching(g, (cred, perms) => changesIn(cred, perms) && mine(cred, perms));
+
+export const reachMoved = (g: Guard | undefined, from: string): Reach | undefined =>
+  reaching(
+    g,
+    (cred, perms, path) =>
+      changesIn(cred, perms) && ((path !== from && !lastOf(perms).there) || mine(cred, perms))
+  );
 
 const FENCE_HOPS = 40;
 
@@ -448,7 +524,8 @@ async function creationTarget(
   if (!writable) deny(g, exclusiveOp ?? 'mkdir', path);
   const ref = parent[directoryRef];
   if (!ref) throw fsError(ref === null ? 'ENOENT' : 'ENOTSUP', path);
-  return { path: entryIn(dir, path), createIn: { parent: ref, checkedAs } };
+  const createIn = { parent: ref, checkedAs, [reach]: reachNew(g) };
+  return { path: entryIn(dir, path), createIn };
 }
 
 export async function exclusiveEntryTarget(

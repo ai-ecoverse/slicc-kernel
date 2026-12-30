@@ -97,9 +97,11 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
     stat: (path, options) =>
       options?.bound
         ? fs.stat(path, options)
-        : fs.stat(path).catch(fallback(path, (b, at) => statOf(at, b))),
-    lstat: (path) => fs.lstat(path).catch(fallback(path, (b, at) => statOf(at, b))),
-    exists: async (path) => (await fs.exists(path)) || (files.has(path) && (await absent(path))),
+        : fs.stat(path, options).catch(fallback(path, (b, at) => statOf(at, b))),
+    lstat: (path, options) =>
+      fs.lstat(path, options).catch(fallback(path, (b, at) => statOf(at, b))),
+    exists: async (path, options) =>
+      (await fs.exists(path, options)) || (files.has(path) && (await absent(path))),
     ...(fs.createExclusive
       ? {
           createExclusive: async (
@@ -119,7 +121,7 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
     writeFile: async (path, content, owner, options) => {
       if (options?.bound) return fs.writeFile(path, content, owner, options);
       if (owner?.existing && files.has(path)) await materialize(path);
-      return fs.writeFile(path, content, owner);
+      return fs.writeFile(path, content, owner, options);
     },
     ...(fs.append
       ? {
@@ -132,7 +134,7 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
     readFileBuffer: (path, options) =>
       options?.bound
         ? fs.readFileBuffer(path, options)
-        : fs.readFileBuffer(path).catch(fallback(path, (b) => b)),
+        : fs.readFileBuffer(path, options).catch(fallback(path, (b) => b)),
     ...(ranged
       ? {
           pread: (
@@ -145,7 +147,7 @@ export function withEtcFiles(fs: KernelFs, files: ReadonlyMap<string, () => stri
             options?.bound
               ? ranged.pread(path, offset, length, version, options)
               : ranged
-                  .pread(path, offset, length, version)
+                  .pread(path, offset, length, version, options)
                   .catch(fallback(path, (b) => b.slice(offset, offset + length))),
           pwrite: async (
             path: string,

@@ -91,8 +91,8 @@
      src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
      src/fs/opfs.ts OpfsFs.moveRecord 092378cc
      src/fs/opfs.ts OpfsFs.stillOwn 245a1eff
-     src/fs/opfs.ts OpfsFs.moveBeside 626503db
-     src/fs/opfs.ts OpfsFs.stampNew 52af16be
+     src/fs/opfs.ts OpfsFs.moveBeside e303c90d
+     src/fs/opfs.ts OpfsFs.stampNew 3f6e611d
      src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30
@@ -112,9 +112,9 @@
      src/fs/opfs.ts OpfsFs.steady fcef3c25
      src/fs/remote.ts RemoteWatch.ifGone eb89413c
      src/fs/opfs.ts OpfsFs.reconcile 5e93ba71
-     src/fs/opfs.ts OpfsFs.chmod 4f8a53ee
+     src/fs/opfs.ts OpfsFs.chmod dedda8b7
      src/fs/opfs.ts OpfsFs.chmodIdentified 199864b8
-     src/fs/opfs.ts OpfsFs.chown c681695b
+     src/fs/opfs.ts OpfsFs.chown 78309cd8
 *)
 EXTENDS Naturals
 
