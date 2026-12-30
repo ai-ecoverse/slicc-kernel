@@ -67,7 +67,7 @@
      src/async/jspi.ts breathe 24573fcb
      src/process/process-signals.ts SignalGate.interrupt 90e108c3
      src/process/process-signals.ts SignalGate.report e8eaf78e
-     src/process/process-signals.ts SignalGate.deliver 1b3dd1be
+     src/process/process-signals.ts SignalGate.deliver f8b0aaa8
      src/process/process-signals.ts SignalGate.constructor b0c481ac
      src/process/process-signals.ts SignalGate.release 1a69de18
      src/kernel/process.ts WasmProcess.dispose ce4e4207

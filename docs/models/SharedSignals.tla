@@ -67,7 +67,7 @@
      src/process/process-signals.ts SignalGate.share 5b164709
      src/process/process-signals.ts SignalGate.opens 357cc446
      src/process/process-signals.ts SignalGate.interrupt 90e108c3
-     src/process/process-signals.ts SignalGate.deliver 1b3dd1be
+     src/process/process-signals.ts SignalGate.deliver f8b0aaa8
      src/process/wasi/wasi-sigmask.ts WasiSigmask.set 95fa775c
      src/process/wasi/wasi-sigmask.ts WasiSigmask.adopt c54f09ec
      src/process/wasi/wasi-sigmask.ts WasiSigmask.take 35b42c53

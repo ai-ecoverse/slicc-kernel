@@ -58,7 +58,7 @@
 
    Code (compared with this model; `npm run models -- --stamp ExecSignals` after comparing
    again):
-     src/process/process-signals.ts SignalGate.transport b6fd066d
+     src/process/process-signals.ts SignalGate.transport 1c781b4a
      src/process/process-signals.ts SignalGate.replaced c5ab739e
      src/process/process-signals.ts SignalGate.handing a9dc0eda
      src/kernel/process.ts WasmProcess.spawn 5a0a8db3
