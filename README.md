@@ -263,12 +263,12 @@ If the power goes in the middle of a write there, a new file of up to 64 KiB can
 
 WebKit keeps a page's storage in a process of its own. If that process ends while the page lives on, for instance because an iPhone needs its memory, the kernel opens its files and its metadata again and goes on ([#3111](https://github.com/ai-ecoverse/slicc-kernel/issues/3111)):
 
-- Programs wait until the storage is back. After ten seconds their calls fail with `EIO`, and work again once it is back. Time that the app spends in the background, or the page asleep, doesn't count.
+- Programs wait until the storage is back. If that takes longer than 20 seconds, the kernel ends, see below. Time that the app spends in the background, or the page asleep, doesn't count.
 - What `close` or `fsync` has reported as stored is stored.
 - A call that was under way is finished. It fails with `EIO` if another tab was at work on the same names and the kernel can't tell what happened.
 - A save on an OPFS folder that is mounted with `fsa` fails with `EIO` if it was cut, and the file can then be empty. Save it again.
 - WebKit itself can end the page if several files are being opened for reading at that moment. That happened in 4 of 14 tries with eight at a time, and in none of 15 with one. The kernel can't prevent it: the page has to be loaded again.
-- If the browser has emptied the storage, the kernel ends. Every call on it is rejected with `slicc-kernel ended: …`, and the page can make a new one without a reload.
+- If the storage isn't back after 20 seconds, or the browser has emptied it, the kernel ends. Every call on it is rejected with `slicc-kernel ended: …`, and the page can make a new one without a reload.
 
 Attached clients, dialled sockets, CDP sessions, facades, hostfs folders, drivers from packages and JS programs with threads still hang after such a loss, because WebKit cuts their `MessagePort`s without telling anyone ([#3121](https://github.com/ai-ecoverse/slicc-kernel/issues/3121)). If your page's CSP has a `connect-src`, allow `blob:` in it: a JS program that starts at that moment needs it to load its module again.
 

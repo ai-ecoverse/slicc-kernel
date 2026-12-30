@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import 'fake-indexeddb/auto';
+import { LastingStorage } from '../../src/fs/lasting.ts';
 import { lastingRoot } from '../../src/fs/lasting-meta.ts';
 import { openMeta } from '../../src/fs/meta.ts';
 import { OpfsFs } from '../../src/fs/opfs.ts';
 import { IN_PLACE_BYTES } from '../../src/fs/write-aside.ts';
+import { WakingLimits } from '../../src/waking-limit.ts';
 import { cutStorage } from './cut-storage.mjs';
 import { sharedLocks } from './rename-keeps-rights.mjs';
+import { clock } from './waking-clock.mjs';
 import { webkitDisk } from './webkit-opfs.mjs';
 
 const HIDDEN = '/.slicc-unlinked';
@@ -310,6 +313,121 @@ test('with a second tab, a save whose own file is as new as its move is done onc
   }
 });
 
+const SILENT = [
+  'reads a file',
+  'lists a folder',
+  'replaces the content',
+  'writes a new large file',
+  'renames a file',
+  'removes a tree',
+  'changes the mode',
+];
+
+async function silently(what, prepare) {
+  const { fs, storage, disk, name, tab } = await prepared();
+  await prepare(storage, tab);
+  const began = performance.now();
+  await CALLS[what](fs);
+  const took = performance.now() - began;
+  const { silent, cuts, names } = storage.state;
+  await settled();
+  storage.plan();
+  tab.end();
+  return { silent, cuts, names, took, after: await seen(disk, name) };
+}
+
+test('the browser never answers the call that was under way when the storage broke, and the call still does the whole work once', {
+  timeout: 120_000,
+}, async () => {
+  for (const what of SILENT) {
+    const plain = await once(CALLS[what], []);
+    for (const done of [false, true])
+      for (let at = 1; at <= plain.steps; at++) {
+        if (/^sync|^size$|^put$|^delete$/.test(plain.names[at - 1])) continue;
+        const run = await silently(what, (storage) => storage.plan({ at, done, silent: true }));
+        const where = `${what}, step ${at} (${plain.names[at - 1]}), done: ${done}`;
+        assert.deepEqual([run.silent, run.cuts], [1, 1], where);
+        assert.deepEqual(run.after, plain.after, where);
+        assert.ok(run.took < 5000, `${where}: ${run.took} ms`);
+      }
+  }
+});
+
+test('one browser call after the loss never answers, whichever it is, and the call still does the whole work once', {
+  timeout: 120_000,
+}, async () => {
+  const awake = setInterval(() => {}, 1000);
+  const each = async (what) => {
+    const plain = await once(CALLS[what], []);
+    const at = Math.max(plain.names.indexOf('move'), plain.names.indexOf('removeEntry'), 0) + 1;
+    const one = async (after) => {
+      const run = await silently(what, (storage) =>
+        storage.plan({ at, done: false }, { at: at + after, silent: 'only' })
+      );
+      const where = `${what}, ${after} after step ${at} (${run.names[at + after - 1]})`;
+      assert.equal(run.cuts, 1, where);
+      assert.deepEqual(run.after, plain.after, where);
+      assert.ok(run.took < 30_000, `${where}: ${run.took} ms`);
+      return run.silent;
+    };
+    const silent = await Promise.all(Array.from({ length: 24 }, (_, i) => one(i + 1)));
+    assert.ok(silent.filter((n) => n === 1).length > 3, `${what}: ${silent}`);
+  };
+  await Promise.all(SILENT.map(each)).finally(() => clearInterval(awake));
+});
+
+test('an empty file is read as empty, also if the browser never answers the question that proves it', {
+  timeout: 60_000,
+}, async () => {
+  const tab = webkitDisk().tab();
+  const storage = cutStorage(tab.root);
+  const lasting = await LastingStorage.start({ top: storage.top, locks: tab.locks });
+  const file = await lasting.root().getFileHandle('f', { create: true });
+  storage.cut();
+  await lasting.sure();
+  await file.getFile();
+  storage.plan();
+  assert.equal((await file.getFile()).size, 0);
+  const at = storage.state.names.lastIndexOf('resolve') + 1;
+  assert.ok(at > 0);
+  storage.plan({ at, silent: 'only' });
+  assert.equal((await file.getFile()).size, 0);
+  assert.equal(storage.state.silent, 1);
+});
+
+test('opening the storage again does not wait for one browser call that never answers', {
+  timeout: 60_000,
+}, async () => {
+  const plain = await once(CALLS['renames a file'], []);
+  const at = plain.names.indexOf('move') + 1;
+  const query = async (tab) => {
+    const { query } = tab.locks;
+    let asked = 0;
+    tab.locks.query = () => (++asked === 1 ? new Promise(() => {}) : query());
+  };
+  const runs = [
+    (storage) => {
+      storage.plan({ at, done: true });
+      storage.state.mute = { top: 1 };
+    },
+    (storage) => {
+      storage.plan({ at, done: true });
+      storage.state.mute = { open: 1 };
+    },
+    (storage, tab) => {
+      storage.plan({ at, done: true });
+      return query(tab);
+    },
+  ];
+  for (const { took, cuts, after } of await Promise.all(
+    runs.map((prepare) => silently('renames a file', prepare))
+  )) {
+    assert.equal(cuts, 1);
+    assert.deepEqual(after, plain.after);
+    assert.ok(took < 12_000, `${took} ms`);
+  }
+});
+
 test('a file that WebKit moved into a folder goes back to its old name, whenever the storage breaks', {
   timeout: 120_000,
 }, async () => {
@@ -417,7 +535,7 @@ test('a program that is told ENOSPC because of the loss gets its bytes stored in
   tab.end();
 });
 
-test('while the storage is away, calls wait; after ten seconds they fail with EIO, and work again later', {
+test('while the storage is away, calls wait, also for more than ten seconds, and are done when it is back', {
   timeout: 60_000,
 }, async () => {
   const { fs, storage, tab, disk } = await prepared();
@@ -425,42 +543,133 @@ test('while the storage is away, calls wait; after ten seconds they fail with EI
   await fs.rm('/tree/g');
   storage.cut({ down: 12_000 });
   const began = Date.now();
-  await Promise.all([
-    assert.rejects(fs.writeFile('/d/old', 'late'), { code: 'EIO', message: /has not come back/ }),
-    assert.rejects(fs.chmod('/d/other', 0o600), { code: 'EIO' }),
-  ]);
-  assert.ok(Date.now() - began >= 10_000);
-  assert.equal(disk.text('/d/old'), OLD);
-  await fs.writeFile('/d/old', 'later');
-  assert.equal(disk.text('/d/old'), 'later');
+  await Promise.all([fs.writeFile('/d/old', 'late'), fs.chmod('/d/other', 0o600)]);
+  assert.ok(Date.now() - began >= 11_000);
+  assert.equal(disk.text('/d/old'), 'late');
+  assert.equal((await fs.stat('/d/other')).mode & 0o777, 0o600);
   await fs.writeFile('/tree/g', 'new');
   assert.equal((await fs.stat('/tree/g')).uid, 0);
   tab.end();
 });
 
-test('the ten seconds do not run while the app is in the background, though the kernel is awake', {
-  timeout: 60_000,
-}, async () => {
-  const { fs, storage, tab, disk } = await prepared();
-  storage.cut({ down: 14_000 });
-  const writing = fs.writeFile('/d/old', 'in front');
-  tab.background = new Promise((resolve) => setTimeout(resolve, 13_000));
-  await writing;
-  assert.equal(disk.text('/d/old'), 'in front');
-  tab.end();
+test('a call goes on however often the storage breaks under it', { timeout: 120_000 }, async () => {
+  const each = async (what) => {
+    const plain = await once(CALLS[what], []);
+    const runs = Array.from({ length: 20 }, async (_, i) => {
+      const cuts = Array.from({ length: 6 }, (_, n) => ({
+        at: 1 + i + n * (i + 4),
+        done: n % 2 === 0,
+      }));
+      const run = await once(CALLS[what], cuts);
+      assert.ifError(run.error && new Error(`${what}, every ${i + 4}`, { cause: run.error }));
+      assert.deepEqual(run.after, plain.after, `${what}, every ${i + 4}`);
+      return run.cuts;
+    });
+    const cuts = await Promise.all(runs);
+    assert.ok(cuts.filter((n) => n > 3).length > 2, `${what}: ${cuts}`);
+  };
+  for (const what of [
+    'reads a file',
+    'replaces the content',
+    'writes a new large file',
+    'writes inside a file',
+    'renames a file',
+    'removes a tree',
+    'changes the mode',
+  ])
+    await each(what);
 });
 
-test('the ten seconds start anew when the browser had put the page to sleep', {
-  timeout: 60_000,
+test('the storage breaks again while it is opened again, and the call under way then is never answered', {
+  timeout: 120_000,
 }, async () => {
-  const { fs, storage, tab, disk } = await prepared();
-  storage.cut({ down: 11_000 });
-  const writing = fs.writeFile('/d/old', 'awake');
-  await settled();
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 11_500);
-  await writing;
-  assert.equal(disk.text('/d/old'), 'awake');
-  tab.end();
+  const plain = await once(CALLS['renames a file'], []);
+  const at = plain.names.indexOf('move') + 1;
+  const runs = Array.from({ length: 16 }, async (_, i) => {
+    const run = await silently('renames a file', (storage) =>
+      storage.plan(
+        { at, done: true },
+        ...[1, 2, 3].map((n) => ({ at: at + n * (i + 1), silent: true }))
+      )
+    );
+    assert.deepEqual(run.after, plain.after, `every ${i + 1} steps`);
+    return run.cuts;
+  });
+  const cuts = await Promise.all(runs);
+  assert.ok(cuts.filter((n) => n > 2).length > 5, `${cuts}`);
+});
+
+async function awayStorage(locks, shown) {
+  const { root, locks: real } = webkitDisk().tab();
+  const back = Promise.withResolvers();
+  const state = { away: false, ends: [] };
+  const lasting = await LastingStorage.start({
+    top: async () => {
+      if (state.away) await back.promise;
+      return root;
+    },
+    locks: {
+      request: real.request.bind(real),
+      query: async () => {
+        if (state.away && locks === 'silent') await back.promise;
+        return real.query();
+      },
+    },
+    shown: () => shown,
+  });
+  state.away = true;
+  lasting.lost(lasting.now());
+  const say = (what) => (it) => state.ends.push(`${what}: ${it?.message ?? 'back'}`);
+  void lasting.live().then(say('call'), say('call'));
+  void lasting.gone.then(say('kernel'));
+  const returns = () => {
+    state.away = false;
+    back.resolve();
+  };
+  return { lasting, state, returns };
+}
+
+for (const [how, locks, shown] of [
+  ['with the page in front, though the browser no longer answers about its locks', 'silent', true],
+  ['with a page that has not said whether it is in front', 'answers', undefined],
+])
+  test(`if the storage stays away for twenty seconds, the kernel ends, ${how}`, async (t) => {
+    const pass = clock(t);
+    const { lasting, state } = await awayStorage(locks, shown);
+    await pass(5);
+    await pass(300, 300);
+    await pass(18);
+    assert.deepEqual(state.ends, []);
+    await pass(5);
+    const why = "the browser's storage has not come back";
+    assert.deepEqual(state.ends.sort(), [`call: ${why}`, `kernel: ${why}`]);
+    await assert.rejects(lasting.live(), { code: 'EIO' });
+  });
+
+test('a kernel whose storage stays away in the background does not end, however long that is', async (t) => {
+  const pass = clock(t);
+  const { state, returns } = await awayStorage('silent', false);
+  await pass(900);
+  assert.deepEqual(state.ends, []);
+  returns();
+  await pass(10);
+  assert.deepEqual(state.ends, ['call: back']);
+});
+
+test('the limit of a read starts anew when the storage is back', async (t) => {
+  const pass = clock(t);
+  const limits = new WakingLimits();
+  let late = false;
+  limits.limited(25_000, () => {
+    late = true;
+  });
+  const { returns } = await awayStorage('answers', true);
+  await pass(15);
+  returns();
+  await pass(24);
+  assert.equal(late, false);
+  await pass(5);
+  assert.equal(late, true);
 });
 
 test('a kernel ends if a page deletes its metadata, and does not hold the page up', async () => {

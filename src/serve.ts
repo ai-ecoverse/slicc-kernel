@@ -313,6 +313,7 @@ export interface ServeDeps {
   syncAccess?: boolean;
   leavesCopies?: boolean;
   lasting?: LastingHost;
+  shown?: (shown: boolean) => void;
   createWorker: () => WasmWorkerLike;
   createDriverWorker?: () => WasmWorkerLike;
   pin?: (scripts: WorkerScripts | undefined) => void;
@@ -1076,6 +1077,8 @@ export function serveKernel(port: KernelPort, deps: ServeDeps): void {
     const clipboardReply = (event.data as { clipboardReply?: ClipboardReply }).clipboardReply;
     if (clipboardReply) return clipboard.answer(clipboardReply);
     if (pageReplied(event.data, requests, devices)) return;
+    const { shown } = event.data as { shown?: boolean };
+    if (shown !== undefined) return deps.shown?.(shown);
     const integrityReply = (event.data as { integrityReply?: IntegrityReply }).integrityReply;
     if (integrityReply) return integrity.answer(integrityReply);
     const grant = (event.data as { hostfsGrant?: GrantReply }).hostfsGrant;

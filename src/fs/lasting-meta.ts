@@ -75,7 +75,8 @@ class LastingDb {
 
   private marked(link: Link): Promise<Mark | undefined> {
     const db = link.db as IDBDatabase;
-    return asked(db.transaction(META_STORE).objectStore(META_STORE).get(this.key));
+    const row = asked(db.transaction(META_STORE).objectStore(META_STORE).get(this.key));
+    return this.storage.hear(link, row, () => Promise.reject(new Error('the metadata is stuck')));
   }
 
   async begin(): Promise<void> {
@@ -132,22 +133,39 @@ class LastingDb {
       objectStore: (name: string) => guarded(real.objectStore(name), link.db as IDBDatabase),
       abort: () => real.abort(),
     };
+    let over = false;
     const settle = (error?: Error | null) => {
       if (n !== undefined) this.unsure.delete(n);
       if (error === undefined) return shown.oncomplete?.();
       shown.error = error;
       shown.onabort?.();
     };
-    real.oncomplete = () => settle();
-    real.onabort = () => {
-      if (isOpen(link.db as IDBDatabase)) return settle(real.error);
-      this.storage.lost(link);
+    const ends = (how: () => void) => () => {
+      if (over) return;
+      over = true;
+      heard();
+      how();
+    };
+    const cut = () => {
       const done = n === undefined ? Promise.resolve(false) : this.committed(n);
       done.then(
         (there) => settle(there ? undefined : this.storage.cut()),
         (err: unknown) => settle(new StorageCut(Promise.reject(err)))
       );
     };
+    const dropped = ends(() => {
+      try {
+        real.abort();
+      } catch {}
+      cut();
+    });
+    const heard = this.storage.expect(link, dropped, () => this.marked(link));
+    real.oncomplete = ends(() => settle());
+    real.onabort = ends(() => {
+      if (isOpen(link.db as IDBDatabase)) return settle(real.error);
+      this.storage.lost(link);
+      cut();
+    });
     return shown as unknown as IDBTransaction;
   }
 
@@ -185,6 +203,7 @@ export interface LastingDeps {
   top: LastingOptions['top'];
   locks: LockManagerLike | undefined;
   factory: IDBFactory;
+  shown?: LastingOptions['shown'];
 }
 
 function aloneOn(locks: LockManagerLike | undefined, channel: string): () => Promise<boolean> {
@@ -196,15 +215,15 @@ function aloneOn(locks: LockManagerLike | undefined, channel: string): () => Pro
 }
 
 export async function lastingRoot(
-  { top, locks, factory }: LastingDeps,
+  { top, locks, factory, shown }: LastingDeps,
   name: string | false,
   channel = dirsChannel(name || '')
 ): Promise<Lasting> {
   const alone = name === false ? async () => true : aloneOn(locks, channel);
   if (name === false)
-    return { storage: await LastingStorage.start({ top, locks, alone }), meta: undefined };
+    return { storage: await LastingStorage.start({ top, locks, alone, shown }), meta: undefined };
   const open = () => openMetaDb(name, factory);
-  const storage = await LastingStorage.start({ top, locks, alone, open });
+  const storage = await LastingStorage.start({ top, locks, alone, open, shown });
   const db = new LastingDb(storage, name);
   await db.begin();
   const meta = repeated(new IndexedDbMeta(db as unknown as IDBDatabase));

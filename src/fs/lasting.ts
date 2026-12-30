@@ -1,13 +1,16 @@
-import { WakingLimits } from '../waking-limit.ts';
+import { later, restartLimits, WakingLimits } from '../waking-limit.ts';
 import { checkLanding, fileAt, type Spot } from './landing.ts';
 import type { LockManagerLike } from './remote.ts';
 import { fsError } from './types.ts';
 import { UNLINKED_DIR } from './unlinked.ts';
 
-export const BACK_MS = 10_000;
 const TRY_MS = 50;
 const TRY_MAX_MS = 1000;
-const AGAIN = 2;
+const PATIENCE_MS = 8000;
+const ASK_FOR_MS = 5000;
+export const GONE_MS = 20_000;
+const SILENT_MS = 10_000;
+const WATCHED_MS = 60_000;
 const PROVED = Symbol('proved');
 const FILE_CLOCK_MS = 1000;
 
@@ -42,7 +45,24 @@ export interface LastingOptions {
   open?: (() => Promise<IDBDatabase>) | undefined;
   locks?: LockManagerLike | undefined;
   alone?: (() => Promise<boolean>) | undefined;
+  shown?: (() => boolean | undefined) | undefined;
 }
+
+interface Waiting {
+  readonly since: number;
+  readonly drop: (err: Error) => void;
+  readonly ask: () => Promise<unknown>;
+}
+
+class Unanswered extends Error {}
+
+async function gathered<T>(each: AsyncIterable<T>): Promise<T[]> {
+  const all: T[] = [];
+  for await (const one of each) all.push(one);
+  return all;
+}
+
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const CERTAIN = new Set([
   'NotFoundError',
@@ -110,14 +130,6 @@ async function spotAt(root: FileSystemDirectoryHandle, path: string): Promise<Sp
   return { dir, name: path.slice(at + 1) };
 }
 
-const look = async (link: Link, path: string, kinds: readonly Native['kind'][]) => {
-  for (const kind of kinds) {
-    const found = await there<Native>(walk(link.root, path, kind));
-    if (found) return found;
-  }
-  return undefined;
-};
-
 export class LastingStorage {
   private readonly options: LastingOptions;
   readonly id = crypto.randomUUID();
@@ -125,6 +137,8 @@ export class LastingStorage {
   private link: Link | undefined;
   private opening: Promise<Link>;
   private readonly asked = new WeakMap<Link, { now: Promise<boolean>; next?: Promise<boolean> }>();
+  private readonly waiting = new WeakMap<Link, Set<Waiting>>();
+  private readonly dead = new WeakSet<Link>();
   private readonly checks: Array<(link: Link) => Promise<void>> = [];
   private readonly listeners: Array<() => void> = [];
   private readonly over = Promise.withResolvers<StorageGone>();
@@ -132,7 +146,7 @@ export class LastingStorage {
 
   private constructor(options: LastingOptions) {
     this.options = options;
-    this.limits = new WakingLimits({ tidy: true, locks: options.locks });
+    this.limits = new WakingLimits({ tidy: true, locks: options.locks, shown: options.shown });
     this.opening = this.connect().then((link) => this.use(link));
   }
 
@@ -148,7 +162,7 @@ export class LastingStorage {
   }
 
   async adopt(handle: FileSystemDirectoryHandle): Promise<FileSystemDirectoryHandle> {
-    const parts = await this.step((link) => link.root.resolve(handle));
+    const parts = await this.step((link) => this.hear(link, link.root.resolve(handle)));
     if (!parts) return handle;
     const path = parts.map((part) => `/${part}`).join('');
     return new LastingDirectory(this, path, handle.name) as unknown as FileSystemDirectoryHandle;
@@ -195,29 +209,115 @@ export class LastingStorage {
   lost(link: Link): void {
     if (this.link !== link) return;
     this.link = undefined;
+    this.dead.add(link);
+    link.db?.close();
     this.opening = this.reopen();
     this.opening.catch(() => undefined);
+    for (const each of [...this.waitingOn(link)]) each.drop(new Unanswered());
   }
 
-  private async reopen(): Promise<Link> {
-    for (let wait = 0; ; wait = Math.min(TRY_MAX_MS, wait * 2 || TRY_MS)) {
-      if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-      try {
-        const link = await this.connect();
-        for (const check of this.checks) await check(link);
-        if (!(await this.answers(link))) continue;
-        for (const listener of this.listeners) listener();
-        return this.use(link);
-      } catch (err) {
-        if (!(err instanceof StorageGone)) continue;
-        this.over.resolve(err);
-        throw err;
+  private waitingOn(link: Link): Set<Waiting> {
+    const all = this.waiting.get(link) ?? new Set<Waiting>();
+    this.waiting.set(link, all);
+    return all;
+  }
+
+  expect(
+    link: Link,
+    drop: Waiting['drop'],
+    ask: Waiting['ask'] = () => link.root.resolve(link.root)
+  ): () => void {
+    const all = this.waitingOn(link);
+    const each = { since: performance.now(), drop, ask };
+    all.add(each);
+    return () => void all.delete(each);
+  }
+
+  hear<T>(link: Link, answer: Promise<T>, ask?: Waiting['ask']): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this.dead.has(link)) reject(new Unanswered());
+      const end = this.expect(link, reject, ask);
+      answer.finally(end).then(resolve, reject);
+    });
+  }
+
+  private async attend(link: Link): Promise<void> {
+    const until = performance.now() + WATCHED_MS;
+    const all = this.waitingOn(link);
+    while (this.link === link) {
+      await later(TRY_MAX_MS);
+      const now = performance.now();
+      if (now > until && ![...all].some(({ since }) => since < until)) return;
+      for (const each of [...all].filter(({ since }) => now - since > SILENT_MS)) {
+        const asked = each.ask().then(
+          () => true,
+          () => false
+        );
+        const answered = await Promise.race([asked, later(ASK_FOR_MS)]);
+        if (!all.has(each)) continue;
+        if (!answered) return this.lost(link);
+        all.delete(each);
+        each.drop(new Unanswered());
       }
     }
   }
 
+  private async attempt(over: () => boolean): Promise<Link | undefined> {
+    const link = await this.connect();
+    try {
+      for (const check of this.checks) if (!over()) await check(link);
+      if (!over() && (await this.answers(link)) && !over()) return link;
+    } catch (err) {
+      link.db?.close();
+      throw err;
+    }
+    link.db?.close();
+    return undefined;
+  }
+
+  private async reopen(): Promise<Link> {
+    const found = Promise.withResolvers<Link>();
+    let over = false;
+    const limit = this.limits.limited(GONE_MS, () =>
+      found.reject(new StorageGone("the browser's storage has not come back"))
+    );
+    const attempts = async () => {
+      let patience = TRY_MAX_MS;
+      for (let wait = 0; !over; wait = Math.min(TRY_MAX_MS, wait * 2 || TRY_MS)) {
+        if (wait > 0) await pause(wait);
+        const attempt = this.attempt(() => over).then(
+          (link) => {
+            if (!link) return;
+            over = true;
+            found.resolve(link);
+          },
+          (err: unknown) => {
+            if (err instanceof StorageGone) found.reject(err);
+          }
+        );
+        const silent = pause(patience).then(() => true);
+        if (await Promise.race([attempt, silent])) patience = Math.min(PATIENCE_MS, patience * 2);
+      }
+    };
+    void attempts();
+    try {
+      const link = await found.promise;
+      for (const listener of this.listeners) listener();
+      this.use(link);
+      restartLimits();
+      void this.attend(link);
+      return link;
+    } catch (err) {
+      this.over.resolve(err as StorageGone);
+      throw err;
+    } finally {
+      over = true;
+      limit.stop();
+    }
+  }
+
   sure(): Promise<unknown> {
-    return this.step((link) => link.root.resolve(link.root));
+    return this.step((link) => this.hear(link, link.root.resolve(link.root)));
   }
 
   now(): Link | undefined {
@@ -229,17 +329,12 @@ export class LastingStorage {
   }
 
   live(): Promise<Link> {
-    if (this.link) return Promise.resolve(this.link);
-    const late = Promise.withResolvers<never>();
-    const limit = this.limits.limited(BACK_MS, () =>
-      late.reject(fsError('EIO', "the browser's storage has not come back"))
-    );
-    return Promise.race([this.opening.then(() => this.live()), late.promise]).finally(limit.stop);
+    return this.link ? Promise.resolve(this.link) : this.opening.then(() => this.live());
   }
 
   private answers(link: Link): Promise<boolean> {
     const ask = () =>
-      link.root.resolve(link.root).then(
+      this.hear(link, link.root.resolve(link.root)).then(
         (parts) => parts !== null,
         () => false
       );
@@ -265,10 +360,30 @@ export class LastingStorage {
   }
 
   async file(link: Link, handle: FileSystemFileHandle): Promise<[File, FileStamp]> {
-    const file = await handle.getFile();
+    const file = await this.hear(link, handle.getFile());
     const { size, lastModified } = file;
-    if (size === 0 && !(await this.still(link))) throw cutOff('UnknownError');
+    if (size === 0 && !(await this.still(link))) throw new Unanswered();
     return [file, { size, lastModified }];
+  }
+
+  walk(link: Link, path: string, kind: Native['kind']): Promise<Native> {
+    return this.hear(link, walk(link.root, path, kind));
+  }
+
+  private async look(link: Link, path: string, kinds: readonly Native['kind'][]) {
+    for (const kind of kinds) {
+      const found = await there(this.walk(link, path, kind));
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  land(link: Link, from: string, to: Spot | string, size: number | undefined): Promise<void> {
+    const check = async () => {
+      const at = typeof to === 'string' ? await spotAt(link.root, to) : to;
+      await checkLanding(await spotAt(link.root, from), at, size);
+    };
+    return this.hear(link, check());
   }
 
   private async stampOf(link: Link, found: Native | undefined): Promise<FileStamp | undefined> {
@@ -276,6 +391,7 @@ export class LastingStorage {
   }
 
   async failed(link: Link, err: unknown, sure = CERTAIN): Promise<boolean> {
+    if (err instanceof Unanswered) return false;
     if (coded(err) || sure.has(nameOf(err)) || (await this.still(link))) return true;
     this.lost(link);
     return false;
@@ -311,12 +427,12 @@ export class LastingStorage {
   }
 
   async again<T>(op: () => Promise<T>): Promise<T> {
-    for (let left = AGAIN; ; left--) {
+    for (;;) {
       const link = await this.live();
       try {
         return await op();
       } catch (err) {
-        if ((await this.failed(link, err)) || left === 0) throw err;
+        if (await this.failed(link, err)) throw err;
       }
     }
   }
@@ -327,11 +443,13 @@ export class LastingStorage {
 
   async unmoved(link: Link, moved: Moved): Promise<boolean> {
     const { kind, from, to, stamp } = moved;
-    const [source, target] = [await look(link, from, [kind]), await look(link, to, [kind])];
+    const [source, target] = [
+      await this.look(link, from, [kind]),
+      await this.look(link, to, [kind]),
+    ];
     if (uniquelyNamed(to)) return !target;
     if (!source && target) return false;
-    if (!target && kind === 'file')
-      await checkLanding(await spotAt(link.root, from), await spotAt(link.root, to), stamp?.size);
+    if (!target && kind === 'file') await this.land(link, from, to, stamp?.size);
     if (uniquelyNamed(from)) return source !== undefined;
     if (source && ((kind === 'directory' && !target) || (await this.alone()))) return true;
     const [mine, theirs] = [await this.stampOf(link, source), await this.stampOf(link, target)];
@@ -340,7 +458,7 @@ export class LastingStorage {
   }
 
   async unremoved(link: Link, path: string, whole: boolean, sent: number): Promise<boolean> {
-    const found = await look(link, path, ['file', 'directory']);
+    const found = await this.look(link, path, ['file', 'directory']);
     if (!found) return false;
     if ((found.kind === 'directory' && !whole) || (await this.alone())) return true;
     const now = await this.stampOf(link, found);
@@ -356,7 +474,7 @@ export class LastingStorage {
     const proved = async <T>(op: Promise<T>, prove = false): Promise<T> => {
       let failure: unknown;
       try {
-        const result = await op;
+        const result = await this.hear(link, op);
         if (!prove || (await this.still(link))) return result;
         this.lost(link);
       } catch (err) {
@@ -398,7 +516,7 @@ abstract class Lasting<T extends Native> {
 
   async on(link: Link): Promise<T> {
     if (this.native?.link !== link) {
-      const handle = (await walk(link.root, this.at, this.kind)) as T;
+      const handle = (await this.lasting.walk(link, this.at, this.kind)) as T;
       this.native = { link, handle };
     }
     return this.native.handle;
@@ -416,7 +534,7 @@ abstract class Lasting<T extends Native> {
     await lasting.change(
       async (link) => {
         const [mine, into] = [await this.on(link), await dir.on(link)];
-        await (mine as Native as Movable).move(into, name);
+        await lasting.hear(link, (mine as Native as Movable).move(into, name));
         return this.landed(link, { dir: into, name }, stamp);
       },
       (link) => lasting.unmoved(link, moved)
@@ -445,9 +563,9 @@ export class LastingFile extends Lasting<FileSystemFileHandle> {
   }
 
   protected override async landed(link: Link, to: Spot, stamp?: FileStamp): Promise<unknown> {
-    if ((await fileAt(to)) === 'folder') {
+    if ((await this.lasting.hear(link, fileAt(to))) === 'folder') {
       this.native = undefined;
-      await checkLanding(await spotAt(link.root, this.at), to, stamp?.size);
+      await this.lasting.land(link, this.at, to, stamp?.size);
     }
     return PROVED;
   }
@@ -461,12 +579,14 @@ export class LastingFile extends Lasting<FileSystemFileHandle> {
 
   createSyncAccessHandle(options?: object): Promise<object> {
     return this.lasting.step(async (link) =>
-      ((await this.on(link)) as SyncFile).createSyncAccessHandle(options)
+      this.lasting.hear(link, ((await this.on(link)) as SyncFile).createSyncAccessHandle(options))
     );
   }
 
   createWritable(options?: FileSystemCreateWritableOptions): Promise<FileSystemWritableFileStream> {
-    return this.lasting.stream(async (link) => (await this.on(link)).createWritable(options));
+    return this.lasting.stream(async (link) =>
+      this.lasting.hear(link, (await this.on(link)).createWritable(options))
+    );
   }
 }
 
@@ -513,7 +633,7 @@ class LastingBytes {
   arrayBuffer(): Promise<ArrayBuffer> {
     return this.storage.step(async (link) => {
       if (this.link !== link) await this.renew(link);
-      return this.file.arrayBuffer();
+      return this.storage.hear(link, this.file.arrayBuffer());
     }, NONE);
   }
 
@@ -543,25 +663,27 @@ export class LastingDirectory extends Lasting<FileSystemDirectoryHandle> {
   }
 
   getFileHandle(name: string, options?: FileSystemGetFileOptions): Promise<LastingHandle> {
-    return this.lasting.step(async (link) =>
-      this.child(link, await (await this.on(link)).getFileHandle(name, options))
-    );
+    return this.lasting.step(async (link) => {
+      const dir = await this.on(link);
+      return this.child(link, await this.lasting.hear(link, dir.getFileHandle(name, options)));
+    });
   }
 
   getDirectoryHandle(
     name: string,
     options?: FileSystemGetDirectoryOptions
   ): Promise<LastingHandle> {
-    return this.lasting.step(async (link) =>
-      this.child(link, await (await this.on(link)).getDirectoryHandle(name, options))
-    );
+    return this.lasting.step(async (link) => {
+      const dir = await this.on(link);
+      return this.child(link, await this.lasting.hear(link, dir.getDirectoryHandle(name, options)));
+    });
   }
 
   removeEntry(name: string, options?: FileSystemRemoveOptions): Promise<void> {
     const { lasting } = this;
     const at = `${this.at}/${name}`;
     return lasting.change(
-      async (link) => (await this.on(link)).removeEntry(name, options),
+      async (link) => lasting.hear(link, (await this.on(link)).removeEntry(name, options)),
       (link, sent) => lasting.unremoved(link, at, options?.recursive === true, sent)
     );
   }
@@ -572,19 +694,15 @@ export class LastingDirectory extends Lasting<FileSystemDirectoryHandle> {
   }
 
   async *keys(): AsyncGenerator<string> {
-    yield* await this.lasting.step(async (link) => {
-      const names: string[] = [];
-      for await (const name of (await this.on(link)).keys()) names.push(name);
-      return names;
-    });
+    yield* await this.lasting.step(async (link) =>
+      this.lasting.hear(link, gathered((await this.on(link)).keys()))
+    );
   }
 
   async *values(): AsyncGenerator<LastingHandle> {
     yield* await this.lasting.step(async (link) => {
-      const found: LastingHandle[] = [];
-      for await (const each of (await this.on(link)).values())
-        found.push(this.child(link, each as Native));
-      return found;
+      const found = gathered((await this.on(link)).values());
+      return (await this.lasting.hear(link, found)).map((each) => this.child(link, each as Native));
     });
   }
 

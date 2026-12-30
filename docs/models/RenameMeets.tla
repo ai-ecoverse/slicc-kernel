@@ -33,7 +33,7 @@
      src/fs/opfs.ts OpfsFs.metAnother 5f52cebf
      src/fs/opfs.ts OpfsFs.renameOnce 59f62a3b
      src/fs/lasting.ts LastingFile.stamped 9166048b
-     src/fs/lasting.ts LastingFile.landed 4cccd6f4
+     src/fs/lasting.ts LastingFile.landed eee6a06c
      src/fs/opfs.ts OpfsFs.moveTo fb48476f
      src/fs/opfs.ts OpfsFs.renaming f25ddb38
      src/fs/opfs.ts OpfsFs.moved 7c88d9ed

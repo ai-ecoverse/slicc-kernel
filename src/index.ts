@@ -588,6 +588,15 @@ function hostedMessage(data: WorkerMessage, on: PageHosts): data is Exclude<Work
   return true;
 }
 
+function tellsShown(worker: Worker): () => void {
+  if (typeof document === 'undefined') return () => undefined;
+  const page = document;
+  const tell = () => worker.postMessage({ shown: page.visibilityState === 'visible' });
+  page.addEventListener('visibilitychange', tell);
+  tell();
+  return () => page.removeEventListener('visibilitychange', tell);
+}
+
 function hasEnded(
   data: WorkerMessage,
   worker: Worker,
@@ -931,6 +940,7 @@ function hookRelays(
   bound: Bound
 ): { handle(data: unknown): boolean; close(): void } {
   const hooks = sealedHooks(options.sealed);
+  const quiet = tellsShown(worker);
   const sealed = sealedAnswerer(worker, hooks.request, hooks.fetch);
   const clipboard = clipboardAnswerer(worker, options.clipboard);
   const integrity = integrityAnswerer(worker, options.protect?.integrity?.lookup);
@@ -948,7 +958,10 @@ function hookRelays(
       requests.handle(data) ||
       devices.handle(data) ||
       integrity(data),
-    close: () => sealed.close(),
+    close: () => {
+      quiet();
+      sealed.close();
+    },
   };
 }
 

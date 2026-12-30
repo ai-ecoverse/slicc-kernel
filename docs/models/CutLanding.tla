@@ -34,10 +34,10 @@
    Code (compared with this model; `npm run models -- --stamp CutLanding` after comparing again):
      src/fs/landing.ts checkLanding b53e9ca6
      src/fs/lasting.ts LastingFile.stamped 9166048b
-     src/fs/lasting.ts LastingFile.landed 4cccd6f4
-     src/fs/lasting.ts Lasting.move 00fe0940
+     src/fs/lasting.ts LastingFile.landed eee6a06c
+     src/fs/lasting.ts Lasting.move d339741b
      src/fs/lasting.ts LastingStorage.change 5820798c
-     src/fs/lasting.ts LastingStorage.unmoved 27bc0b5c
+     src/fs/lasting.ts LastingStorage.unmoved cf0812ff
 *)
 EXTENDS Naturals
 
