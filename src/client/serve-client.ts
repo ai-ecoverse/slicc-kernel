@@ -763,6 +763,12 @@ function mayAsk(host: ClientHost, req: ClientRequest): void {
   refuseWithheld(req, host.withheld);
 }
 
+function notStarted([name = '']: readonly string[], failed: string | undefined): Error {
+  return failed === 'ENOEXEC'
+    ? fsError(failed, `${name}: Exec format error`)
+    : fsError('ENOENT', `${name}: command not found`);
+}
+
 export function serveClient(port: MessagePortLike, host: ClientHost): ServedClient {
   let state: 'new' | 'open' | 'closed' = 'new';
   let self: Account | undefined;
@@ -863,7 +869,7 @@ export function serveClient(port: MessagePortLike, host: ClientHost): ServedClie
       },
     });
     if (result.launchRefusal) throw fsError('EACCES', result.launchRefusal);
-    if (leader === undefined) throw fsError('ENOENT', `${req.argv[0] ?? ''}: command not found`);
+    if (leader === undefined) throw notStarted(req.argv, result.failed);
     if (!l.list().some((p) => p.pgid === leader)) groups.delete(leader);
     return { result: result.status, ...signalField(result.signal) };
   }

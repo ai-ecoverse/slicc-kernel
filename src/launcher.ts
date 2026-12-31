@@ -530,6 +530,7 @@ export interface TerminalSession {
 export interface RunResult {
   status: number;
   launchRefusal?: string;
+  failed?: string;
   signal?: number;
   stdout: Uint8Array;
   stderr: Uint8Array;
@@ -724,6 +725,7 @@ const O_WRONLY = 0o1;
 const OUTPUT_MODE = 0o600;
 const ERRNO_TEXT: Readonly<Record<string, string>> = {
   EACCES: 'Permission denied',
+  ENOEXEC: 'Exec format error',
   EISDIR: 'Is a directory',
   ENOENT: 'No such file or directory',
   ENOTDIR: 'Not a directory',
@@ -871,6 +873,7 @@ const PACKAGE_ROOT = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//;
 const NODE_MODULES = /\/node_modules(?:\/|$)/;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const MAX_INTERPRETERS = 4;
+const SHELL = '/bin/sh';
 const LOAD_TRIES = 8;
 const HEAD_TRIES = 3;
 const HEAD_WAIT_MS = 5;
@@ -1086,13 +1089,8 @@ async function unrunnable(file: {
     return failed === 'EISDIR' ? 'EACCES' : typeof failed === 'string' ? failed : 'ENOENT';
   const interp = shebang(bytes)?.[0];
   if (interp) {
-    const missing = codeOf(
-      await file.interpreter(interp).then(
-        () => undefined,
-        (err) => err
-      )
-    );
-    return typeof missing === 'string' ? missing : 'ENOENT';
+    const why = await file.interpreter(interp).catch(codeOf);
+    return typeof why === 'string' ? why : 'ENOENT';
   }
   if (bytes[0] === 0x23 && bytes[1] === 0x21) return 'ENOENT';
   return (await file.binfmt(bytes.subarray(0, SHEBANG_MAX))) ? 'ENOENT' : 'ENOEXEC';
@@ -1173,6 +1171,7 @@ interface Shebang {
   args: string[];
   searched?: true;
   real?: true;
+  env?: true;
   vars?: Record<string, string>;
 }
 
@@ -1180,6 +1179,7 @@ interface InterpreterLine {
   interp: string;
   called: string;
   args: string[];
+  env: true | undefined;
   vars: Record<string, string> | undefined;
   elsewhere: string[];
 }
@@ -1205,6 +1205,7 @@ function shebangCommand(words: string[]): Shebang {
   return {
     interp,
     args: split ? rest : arg ? [arg] : [],
+    env: true,
     ...(interp && !interp.includes('/') && { searched: true as const }),
     ...(Object.keys(vars).length > 0 && { vars }),
   };
@@ -2480,13 +2481,14 @@ export class Launcher {
       scope: string;
       reader?: Readonly<Cred> | undefined;
       reads?: SudoReads | undefined;
+      byEnv?: true | undefined;
     }
   ): Promise<{ words: string[]; kept: string[]; binfmts: string[] } | undefined> {
     const bang = shebang(head);
     if (bang) return { words: bang, kept: [], binfmts: [] };
     if (isWasm(head)) return undefined;
     const binfmt = await this.binfmtOf(script, head, who.scope, who.reader, who.reads);
-    if (!binfmt) return undefined;
+    if (!binfmt) return who.byEnv && { words: [SHELL], kept: [], binfmts: [] };
     const kept = binfmt.preserveArgv0 ? [who.argv0 ?? (who.argv[0] as string)] : [];
     return { words: [binfmt.command], kept, binfmts: [`${binfmt.pkg}/package.json`] };
   }
@@ -2538,7 +2540,14 @@ export class Launcher {
     if (!called || (line.real && who.reads)) return undefined;
     const vars = line.vars ? { ...who.vars, ...line.vars } : who.vars;
     const interp = line.searched ? await this.onEnvPath(called, cwd, { ...who, vars }) : called;
-    return { interp, called, args, vars, elsewhere: interp === called ? [] : [interp] };
+    return {
+      interp,
+      called,
+      args,
+      env: line.env,
+      vars,
+      elsewhere: interp === called ? [] : [interp],
+    };
   }
 
   private async onEnvPath(
@@ -2625,6 +2634,7 @@ export class Launcher {
       folders?: Folders | undefined;
       env?: Readonly<Record<string, string>> | undefined;
       vars?: Record<string, string> | undefined;
+      byEnv?: true | undefined;
     },
     command: Command | undefined,
     depth = 0
@@ -2640,7 +2650,7 @@ export class Launcher {
     if (depth > MAX_INTERPRETERS) throw fsError('ELOOP', file);
     const line = await this.interpreterLine(words.words, cwd, who);
     if (!line) return undefined;
-    const { interp, args, vars, elsewhere } = line;
+    const { interp, args, env: byEnv, vars, elsewhere } = line;
     const passed = [...args, command ? script : file, ...words.kept, ...argv.slice(1)];
     who.reads?.operandsFromEnd.set(passed.length - args.length, script);
     who.reads?.interpreters.push([script, ...words.words, String(words.kept.length), ...elsewhere]);
@@ -2663,7 +2673,7 @@ export class Launcher {
         walked,
         [called, ...passed],
         cwd,
-        { ...who, argv0: undefined, vars },
+        { ...who, argv0: undefined, vars, byEnv },
         next,
         depth + 1
       );
@@ -3369,9 +3379,17 @@ export class Launcher {
     const roots = await this.roots();
     for (const at of [...files]) {
       const root = packageRootOf(at, roots) ?? PACKAGE_ROOT.exec(at)?.[1];
-      if (root !== undefined) files.push(`${root}/package.json`);
+      const manifest = `${root}/package.json`;
+      if (root !== undefined && (await this.entryThere(manifest))) files.push(manifest);
     }
     return [...new Set(files)].filter((path) => path !== '' && !IN_TREE.has(path));
+  }
+
+  private entryThere(path: string): Promise<boolean> {
+    return this.base.lstat(path).then(
+      () => true,
+      (err: unknown) => !['ENOENT', 'ENOTDIR'].includes(String(codeOf(err)))
+    );
   }
 
   private unrunnable(
@@ -3379,7 +3397,8 @@ export class Launcher {
     cwd: string,
     scope: string,
     reader: Readonly<Cred>,
-    folders: Folders | undefined
+    folders: Folders | undefined,
+    depth = 0
   ): Promise<string> {
     const path = this.fs.resolvePath(cwd, file);
     const fs = folders ? this.seen(folders).fs : this.base;
@@ -3387,7 +3406,14 @@ export class Launcher {
       directory: () => this.directory(file, path),
       read: () => this.base.readFileBuffer(path),
       binfmt: (head) => this.binfmtOf(path, head, scope, reader),
-      interpreter: (interp) => fs.stat(interp.startsWith('/') ? interp : `${cwd}/${interp}`),
+      interpreter: async (interp) => {
+        await fs.stat(interp.startsWith('/') ? interp : `${cwd}/${interp}`);
+        if (COMMAND.test(interp) || depth >= MAX_INTERPRETERS) return undefined;
+        const may = { reader, folders };
+        if (this.dac?.enforcing && !(await this.mayRun(askedPath(cwd, interp), may)))
+          return 'EACCES';
+        return this.unrunnable(interp, cwd, scope, reader, folders, depth + 1);
+      },
     });
   }
 
@@ -6882,6 +6908,7 @@ export class Launcher {
         file: asked,
         planned: undefined,
         missingFile: true,
+        failed: undefined,
         tooLong: code === 'ENAMETOOLONG',
         reserved,
       };
@@ -6906,7 +6933,12 @@ export class Launcher {
     };
     const planned = await plan();
     const missingFile = !planned && !(await this.planShown({ file, cwd }, {}, folders));
-    return { cwd, file, planned: planned && { ...planned, replan: plan }, missingFile, reserved };
+    const failed =
+      !planned && !missingFile && file.includes('/')
+        ? await this.unrunnable(file, cwd, scope, credOf(account), folders)
+        : undefined;
+    const started = planned && { ...planned, replan: plan };
+    return { cwd, file, planned: started, missingFile, failed, reserved };
   }
 
   async openTerminal(argv: string[], options: TerminalOptions): Promise<TerminalSession> {
@@ -6914,7 +6946,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const { account, tty: ttyGroup } = await this.terminalAccount(options.user);
-    const { cwd, file, planned, reserved, tooLong } = await this.starting(
+    const { cwd, file, planned, failed, reserved, tooLong } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -6925,6 +6957,8 @@ export class Launcher {
       (at) => this.environment(at, options.env, account, options.session)
     );
     if (tooLong) throw new SpawnError('ENAMETOOLONG');
+    if (failed === 'ENOEXEC')
+      throw Object.assign(new Error(`${file}: ${ERRNO_TEXT[failed]}`), { code: failed });
     if (!planned) throw new Error(`${file}: command not found`);
     let leader = 0;
     const tty: KernelTty = new KernelTty(
@@ -6980,7 +7014,7 @@ export class Launcher {
     const missing = cwdMissingOption(options.cwdMissing);
     const { tags } = tagged;
     const account = await this.account(options.user);
-    const { cwd, file, planned, missingFile, reserved, tooLong } = await this.starting(
+    const { cwd, file, planned, missingFile, failed, reserved, tooLong } = await this.starting(
       argv,
       options.cwd,
       account,
@@ -7010,10 +7044,13 @@ export class Launcher {
         ? 'File name too long'
         : directory
           ? 'Is a directory'
-          : 'command not found';
+          : failed === 'ENOEXEC'
+            ? ERRNO_TEXT[failed]
+            : 'command not found';
       report(`${file}: ${why}`);
-      const status = pathTooLong || directory ? NOT_EXECUTABLE : NOT_FOUND;
-      return { status, stdout: concat(out), stderr: concat(err) };
+      const there = pathTooLong || directory || failed === 'ENOEXEC';
+      const status = there ? NOT_EXECUTABLE : NOT_FOUND;
+      return { status, ...(failed && { failed }), stdout: concat(out), stderr: concat(err) };
     }
     const fds = new FdTable();
     fds.installAt(0, options.stdin ? bytesSource(options.stdin) : deviceFile('null'));
