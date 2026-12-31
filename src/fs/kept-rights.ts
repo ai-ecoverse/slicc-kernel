@@ -6,6 +6,7 @@ interface Row {
   rights: Rights;
   stored: string | undefined;
   gone?: { left: MetaEntry | undefined };
+  owed?: true;
 }
 
 const storedOf = (entry: MetaEntry | undefined) =>
@@ -19,6 +20,7 @@ const within = (path: string, tree: string) =>
 
 export class KeptRights {
   private readonly rows = new Map<string, Row>();
+  private readonly owing = new Set<string>();
   private store: MetaStore | undefined;
   private sweeping: Promise<void> | undefined;
 
@@ -65,10 +67,25 @@ export class KeptRights {
     void this.sweep();
   }
 
-  keep(path: string, rights: Rights, seen: MetaEntry | undefined): void {
+  keep(path: string, rights: Rights, seen: MetaEntry | undefined, owed = false): void {
     const row = this.rows.get(path);
     if (row && !row.gone) Object.assign(row.rights, rights);
     else this.rows.set(path, { rights: { ...rights }, stored: storedOf(seen) });
+    if (owed) this.owes(path);
+  }
+
+  private owes(path: string): void {
+    (this.rows.get(path) as Row).owed = true;
+    this.owing.add(path);
+  }
+
+  forget(path: string): void {
+    this.rows.delete(path);
+  }
+
+  owed(): string[] {
+    for (const path of this.owing) if (!this.rows.get(path)?.owed) this.owing.delete(path);
+    return [...this.owing];
   }
 
   private merged(path: string, entry: MetaEntry | undefined): MetaEntry | undefined {
@@ -126,6 +143,7 @@ export class KeptRights {
       const at = to + path.slice(from.length);
       const left = row.gone?.left && { ...row.gone.left, path: at };
       this.rows.set(at, row.gone ? { ...row, gone: { left } } : row);
+      if (row.owed) this.owes(at);
     }
   }
 

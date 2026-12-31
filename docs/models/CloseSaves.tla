@@ -40,7 +40,7 @@
      src/mount/mount-fs.ts HeldSet.ended fdafde20
      src/mount/mount-fs.ts HeldSet.execed 54fb6b91
      src/kernel/vfs-file.ts VfsNodes.closed 69960ad8
-     src/launcher.ts Launcher.released 4465031d
+     src/launcher.ts Launcher.released 98d169d1
      src/launcher.ts Launcher.saved a89983b0
      src/launcher.ts Launcher.synced bf5de0d8
 *)

@@ -33,7 +33,8 @@
    Bounds: Makes files made by the other tab, Tries starts of the open, one name. Left out: two
    opens in one kernel, which take turns (onEntry); the other tab removing the file that was
    checked, or the one this open just made, and making another before the open, which any open by
-   name may meet (whether the user may have that file is CheckedFile's); and writers that take no part in the lock. The create is one step because the
+   name may meet (whether the user may have that file is CheckedFile's); a record that the store refuses
+   in Make, after which the file goes again under the same lock (NewRecord); and writers that take no part in the lock. The create is one step because the
    root has an exclusive create, or, on OPFS, which has none, because it takes a lock that
    exclusive creates and whole-file writes of the other kernels take too.
 
@@ -49,9 +50,9 @@
      src/kernel/process.ts WasmProcess.openOrCreate 25fc1772
      src/kernel/vfs-file.ts VfsNodes.createNew 0dc279c3
      src/kernel/vfs-file.ts VfsNodes.claimed 47af201e
-     src/fs/opfs.ts OpfsFs.createExclusive 93a4bfda
+     src/fs/opfs.ts OpfsFs.createExclusive 0a54ae41
      src/fs/opfs.ts OpfsFs.createInParent 965ae89d
-     src/fs/opfs.ts OpfsFs.creating ce116925
+     src/fs/opfs.ts OpfsFs.creating 2d76becd
      src/fs/opfs.ts OpfsFs.writeFile e96f25b5
      src/fs/opfs.ts OpfsFs.makingAmongPeers d9cd54ee
      src/fs/opfs.ts OpfsFs.locked 7a0d5309
