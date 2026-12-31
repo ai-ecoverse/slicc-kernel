@@ -280,17 +280,19 @@ function anySelect(
   const kernel = (fd: number) => Fs.getStream(fd)?.sliccKernelFd;
   const own = (fd: number) => kernel(fd) === undefined;
   if (![...read, ...write].some(own)) return kernelSelect(Fs, transport, read, write, timeoutMs);
-  const deadline = timeoutMs < 0 ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
+  const deadline = timeoutMs < 0 ? Number.POSITIVE_INFINITY : performance.now() + timeoutMs;
   const kernelRead = read.filter((fd) => !own(fd));
   const kernelWrite = write.filter((fd) => !own(fd));
   for (;;) {
     const local = ownReady(Fs, read.filter(own), write.filter(own));
     const pending = local.read.length > 0 || local.write.length > 0;
-    const slice = pending ? 0 : Math.min(SELECT_SLICE_MS, Math.max(0, deadline - Date.now()));
+    const slice = pending
+      ? 0
+      : Math.min(SELECT_SLICE_MS, Math.max(0, deadline - performance.now()));
     const got = kernelSelect(Fs, transport, kernelRead, kernelWrite, slice);
     if (typeof got === 'number') return got;
     const ready = { read: [...local.read, ...got.read], write: [...local.write, ...got.write] };
-    if (ready.read.length > 0 || ready.write.length > 0 || Date.now() >= deadline) {
+    if (ready.read.length > 0 || ready.write.length > 0 || performance.now() >= deadline) {
       return ready;
     }
   }

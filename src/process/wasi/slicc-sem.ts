@@ -1,5 +1,5 @@
 import type { SemWaitHow } from '../../kernel/sem.ts';
-import { CLOCK } from './wasi-abi.ts';
+import { CLOCK, unroundedMs } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import type { WasiFunction, WasiHost } from './wasi-host.ts';
 
@@ -39,7 +39,7 @@ export function semImports(host: WasiHost): Record<string, WasiFunction> {
       if (kind === 'timed') {
         if (deadline < 0n) throw new WasiError('EINVAL');
         if (clock !== CLOCK.REALTIME && clock !== CLOCK.MONOTONIC) throw new WasiError('EINVAL');
-        timeoutMs = remainingMs(deadline, host.now(clock));
+        timeoutMs = unroundedMs(remainingMs(deadline, host.now(clock)), clock);
       }
       call({ op: 'sem-wait', handle, how: kind, timeoutMs });
     },

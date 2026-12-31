@@ -1,7 +1,7 @@
 import { encodeName } from '../../fs/name-bytes.ts';
 import { sigbit } from '../../kernel/signals.ts';
 import type { SpawnAttributes } from '../../kernel/spawn-setup.ts';
-import { E, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
+import { E, unroundedMs, wasiErrnoOf, wasixSignal } from './wasi-abi.ts';
 import { WasiError } from './wasi-files.ts';
 import { WasiExit, type WasiFunction, type WasiHost } from './wasi-host.ts';
 import { libcVersion } from './wasi-module.ts';
@@ -546,7 +546,7 @@ export class WasixHost {
         const v = mem.view();
         const timed = timeoutPtr !== 0 && v.getUint8(timeoutPtr) === 1;
         const ms = timed
-          ? Number(v.getBigUint64(timeoutPtr + 8, true)) / 1e6
+          ? unroundedMs(Number(v.getBigUint64(timeoutPtr + 8, true)) / 1e6, host.clockRead)
           : Number.POSITIVE_INFINITY;
         const woken =
           host.entered ||

@@ -119,6 +119,12 @@ export const FSTFLAGS = { ATIM: 1, ATIM_NOW: 2, MTIM: 4, MTIM_NOW: 8 } as const;
 export const EVENTTYPE = { CLOCK: 0, FD_READ: 1, FD_WRITE: 2 } as const;
 export const SUBCLOCK_ABSTIME = 1;
 
+const REALTIME_STEP_MS = 1;
+
+export function unroundedMs(ms: number, clock: number): number {
+  return ms > 0 && clock === CLOCK.REALTIME ? ms + REALTIME_STEP_MS : ms;
+}
+
 export const EVENT_FD_READWRITE_HANGUP = 1;
 
 export const RIFLAGS = { PEEK: 1, WAITALL: 2 } as const;
