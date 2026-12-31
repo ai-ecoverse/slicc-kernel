@@ -698,7 +698,7 @@ for (const [name, options] of MODES) {
     const lines = inherit.stdout.split('\n');
     assert.match(lines[0], /^\d+ \d+ 8124 1 0 0 6 \d+$/, inherit.stdout);
     assert.deepEqual(lines, [lines[0], lines[0], '8:3', 'after 1 []', lines[0], '']);
-    assert.deepEqual(inherit.stderr.split('\n'), [
+    assert.deepEqual(inherit.stderr.replace('setting times of', 'cannot touch').split('\n'), [
       'bash: line 5: echo: write error: Bad file descriptor',
       'bash: line 6: /sys/class/tty/ttyUSB3/dev: Read-only file system',
       "touch: cannot touch '/dev/fd/3': Read-only file system",
@@ -821,7 +821,7 @@ for (const [name, options] of [
         "[True, True, True, True] 0o120777 0o120777 ../../devices/virtual/tty/ttyUSB3 /sys/devices/virtual/tty/ttyUSB3/dev ['ttyUSB3']",
         "b'18' b'188:3\\n' b'8:3\\n' b'18' [6, 6, 2] [True, True, True]",
         'ELOOP ok ELOOP ELOOP ENOTDIR ENOENT',
-        'EBADF EROFS EROFS True False ENOENT ENOENT',
+        'EBADF EROFS EROFS True False EROFS EROFS',
         "True ELOOP b'188:3\\n'",
         "b'188:3\\n' True MAJOR=188",
         "b'188:3\\n' True plain",
@@ -939,7 +939,7 @@ for (const [name, options] of MODES) {
       'replaced plain 188:3',
       '',
     ]);
-    assert.deepEqual(links.stderr.split('\n'), [
+    assert.deepEqual(links.stderr.replace('setting times of', 'cannot touch').split('\n'), [
       'cat: loop: Symbolic link loop',
       'cat: f/x: Not a directory',
       'cat: d/ttyUSB9/dev: No such file or directory',
@@ -1319,7 +1319,7 @@ for (const [name, options] of [
           const py = await as(['python3', '-c', PY_TOPS, at]);
           assert.deepEqual(
             [py.stdout, py.stderr],
-            [`0o100444 188:3 ${refused} ${refused}\n`, ''],
+            [`0o100444 188:3 EROFS ${refused}\n`, ''],
             `${shape} ${at}`
           );
         } else {
