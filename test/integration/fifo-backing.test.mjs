@@ -72,18 +72,12 @@ async function booted(t) {
 
 const kinds = (sh) => sh("stat -c '%F %s' /tmp/f /tmp/s.sock");
 
-test("a FIFO or socket node read or written by a JS program's ctx.fs or the kernel API is ENXIO, and the node is left as it was (#908)", async (t) => {
+test("a socket node read or written by a JS program's ctx.fs, and it or a FIFO by the kernel API, is ENXIO, and the node is left as it was (#908)", async (t) => {
   const { kernel, sh } = await booted(t);
   assert.equal((await kinds(sh)).stdout, 'fifo 0\nsocket 0\n');
-  assert.deepEqual(await kernel.run(['nodeprobe', '/tmp/f', '/tmp/s.sock'], { cwd: '/' }), {
+  assert.deepEqual(await kernel.run(['nodeprobe', '/tmp/s.sock'], { cwd: '/' }), {
     status: 0,
-    stdout: [
-      '/tmp/f writeFile ENXIO',
-      '/tmp/f readFile ENXIO',
-      '/tmp/s.sock writeFile ENXIO',
-      '/tmp/s.sock readFile ENXIO',
-      '',
-    ].join('\n'),
+    stdout: ['/tmp/s.sock writeFile ENXIO', '/tmp/s.sock readFile ENXIO', ''].join('\n'),
     stderr: '',
   });
   for (const path of ['/tmp/f', '/tmp/s.sock']) {

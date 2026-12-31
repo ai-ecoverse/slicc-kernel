@@ -25,6 +25,7 @@ import {
   readWholeSync,
   streamSyncFile,
 } from './js-dev.ts';
+import { nodeOpen, type PipeSyncIo, pipeSyncFile, waitingSync } from './js-fifo.ts';
 import {
   absent,
   brokenPipe,
@@ -41,7 +42,6 @@ import {
   joined,
   MAX_IO,
   MAX_PREAD,
-  openRequest,
   readDevice,
   statFsOf,
   writeDevice,
@@ -371,7 +371,7 @@ export function syncOps(
   };
 
   const openDev = (abs: string, options: JsOpenOptions): JsSyncFile => {
-    const { fd, file, ...access } = devSync(kernel, devOpen(abs, options));
+    const { fd, file, ...access } = devSync(waitingSync(kernel), devOpen(abs, options));
     const forget = () => {
       infos.delete(fd);
       handles.delete(fd);
@@ -398,6 +398,19 @@ export function syncOps(
     return handle.file;
   };
 
+  const pipeIo = (nonblock: boolean): PipeSyncIo => ({
+    read: (fd, max) =>
+      nonblock
+        ? kernel.bytes({ op: 'fd-read', fd, max: Math.min(max, MAX_IO), nonblock })
+        : read(fd, max),
+    write: (fd, data) => write(fd, data, { nonblock }),
+    close(fd) {
+      infos.delete(fd);
+      handles.delete(fd);
+      kernel.call({ op: 'fd-close', fd });
+    },
+  });
+
   const open = (path: string, options: JsOpenOptions = {}): JsSyncFile => {
     const abs = resolve(path);
     if (inDev(abs)) return openDev(abs, options);
@@ -409,7 +422,13 @@ export function syncOps(
         existing = absent(err);
       }
       checkOpen(abs, options, existing);
-      const fd = kernel.json(openRequest(abs, options)) as number;
+      const { fd, pipe } = devSync(waitingSync(kernel), nodeOpen(abs, options, existing));
+      if (pipe) {
+        infos.set(fd, { kind: 'stream' });
+        const { file, invalidate } = pipeSyncFile(fd, abs, pipeIo(options.nonblock === true));
+        handles.set(fd, invalidate);
+        return file;
+      }
       try {
         kernel.call({ op: 'fd-vfs-stat', fd });
       } catch (err) {
@@ -630,10 +649,10 @@ function syncPathOps(
         if (!clean()) kernel.call({ op: 'fd-path-flush', path: abs });
         return kernel.bytes({ op: 'read', path: abs, devs: true, trees: true });
       } catch (err) {
-        if (!(err instanceof JsCallError) || err.code !== 'ENOENT') throw err;
-        const devPath = err.dev;
-        if (!devPath) throw err;
-        return readWholeSync(open(devPath));
+        if (!(err instanceof JsCallError)) throw err;
+        const other = err.code === 'ENXIO' ? abs : err.code === 'ENOENT' && err.dev;
+        if (!other) throw err;
+        return readWholeSync(open(other));
       }
     },
     writeFile(path, data, options) {

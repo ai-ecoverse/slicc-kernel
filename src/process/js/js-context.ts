@@ -29,6 +29,7 @@ import {
 } from './js-dev.ts';
 import { exitAtOnce, type PendingWrite, type SavedMode } from './js-exit.ts';
 import { fetchOp } from './js-fetch.ts';
+import { nodeOpen, type PipeIo, pipeFile, waitingAsync } from './js-fifo.ts';
 import {
   absent,
   brokenPipe,
@@ -46,9 +47,7 @@ import {
   joined,
   MAX_IO,
   MAX_PREAD,
-  openRequest,
   readDevice,
-  readingIntoAsync,
   statFsOf,
   typeOf,
   writeDevice,
@@ -558,63 +557,27 @@ async function vfsStat(
   }
 }
 
-interface PipeIo {
+interface FileIo {
   infos: Map<number, FdInfo>;
   handles: Map<number, () => void>;
   read(fd: number, max?: number, signal?: AbortSignal): Promise<Uint8Array>;
   write(fd: number, data: Uint8Array, signal?: AbortSignal): Promise<void>;
+  writeSome(fd: number, data: Uint8Array): Promise<number>;
 }
 
-async function fifoOpen(
-  kernel: JsKernel,
-  abs: string,
-  options: JsOpenOptions,
-  io: PipeIo
-): Promise<JsFile> {
-  options.signal?.throwIfAborted();
-  const req = { ...openRequest(abs, { ...options, create: false }), fifo: true };
-  const r = await kernel.blocking(req, options.signal);
-  const fd = (r.ok && r.kind === 'json' ? r.json : -1) as number;
-  io.infos.set(fd, { kind: 'stream' });
-  let open = true;
-  const live = (): void => {
-    if (!open) throw new JsCallError('EBADF', abs);
-  };
-  const seekless = (position: number, what: string): void => {
-    live();
-    if (position !== 0) throw new JsCallError('ESPIPE', what);
-  };
-  io.handles.set(fd, () => {
-    open = false;
-  });
+function pipeIo(kernel: JsKernel, io: FileIo, nonblock: boolean): PipeIo {
   return {
-    fd,
-    path: abs,
-    async size() {
-      live();
-      return 0;
+    read: (fd, max) => {
+      if (!nonblock) return io.read(fd, max);
+      index(max, 'read');
+      return kernel.bytes({ op: 'fd-read', fd, max: Math.min(max, MAX_IO), nonblock });
     },
-    async read(position, length) {
-      seekless(position, 'read');
-      return io.read(fd, length);
-    },
-    readInto: readingIntoAsync(async (position, length) => {
-      seekless(position, 'read');
-      return io.read(fd, length);
-    }),
-    async write(position, data) {
-      seekless(position, 'write');
+    async write(fd, data) {
+      if (nonblock && data.length > 0) return io.writeSome(fd, data);
       await io.write(fd, data);
       return data.length;
     },
-    async truncate() {
-      live();
-      throw new JsCallError('EINVAL', 'truncate');
-    },
-    sync: async () => live(),
-    async close() {
-      if (!open) return;
-      open = false;
+    async close(fd) {
       io.infos.delete(fd);
       io.handles.delete(fd);
       await kernel.raw({ op: 'fd-close', fd });
@@ -627,16 +590,21 @@ async function vfsOpen(
   abs: string,
   options: JsOpenOptions,
   statOf: (op: 'stat' | 'lstat', path: string) => Promise<SyncFsBridgeStat>,
-  io: PipeIo,
-  whole: boolean
+  io: FileIo
 ): Promise<JsFile> {
   const { infos, handles } = io;
   const existing = await statOf(isExclusive(options) ? 'lstat' : 'stat', abs).catch(absent);
   checkOpen(abs, options, existing);
-  const special = existing?.isSocket || (whole && existing?.isFifo);
-  if (special && !isExclusive(options)) throw new JsCallError('ENXIO', abs);
-  if (existing?.isFifo && !isExclusive(options)) return fifoOpen(kernel, abs, options, io);
-  const fd = (await kernel.json(openRequest(abs, options))) as number;
+  const { fd, pipe } = await devAsync(
+    waitingAsync(kernel, options.signal),
+    nodeOpen(abs, options, existing)
+  );
+  if (pipe) {
+    infos.set(fd, { kind: 'stream' });
+    const { file, invalidate } = pipeFile(fd, abs, pipeIo(kernel, io, options.nonblock === true));
+    handles.set(fd, invalidate);
+    return file;
+  }
   try {
     await kernel.call({ op: 'fd-vfs-stat', fd });
   } catch (err) {
@@ -972,17 +940,13 @@ export function createContext(o: ContextOptions): CreatedContext {
     return vfsStat(kernel, abs, op, clean);
   };
 
-  const devIo = { infos, handles, read, write: writeAll };
+  const devIo = { infos, handles, read, write: writeAll, writeSome };
 
-  const open = async (
-    path: string,
-    options: JsOpenOptions = {},
-    whole = false
-  ): Promise<JsFile> => {
+  const open = async (path: string, options: JsOpenOptions = {}): Promise<JsFile> => {
     const abs = resolve(path);
     if (inDev(abs)) return openDev(kernel, abs, options, devIo);
     try {
-      return await vfsOpen(kernel, abs, options, statOf, devIo, whole);
+      return await vfsOpen(kernel, abs, options, statOf, devIo);
     } catch (err) {
       if (!(err instanceof JsCallError) || err.code !== 'ENOENT') throw err;
       const devPath = await tryDev(abs);
@@ -1107,7 +1071,10 @@ async function openDev(
   options: JsOpenOptions,
   state: DevState
 ): Promise<JsFile> {
-  const { fd, file, ...access } = await devAsync(kernel, devOpen(abs, options));
+  const { fd, file, ...access } = await devAsync(
+    waitingAsync(kernel, options.signal),
+    devOpen(abs, options)
+  );
   const forget = () => {
     state.infos.delete(fd);
     state.handles.delete(fd);
@@ -1270,7 +1237,7 @@ function pathOps(
   kernel: JsKernel,
   resolve: (path: string) => string,
   statOf: (op: 'stat' | 'lstat', path: string) => Promise<SyncFsBridgeStat>,
-  open: (path: string, options?: JsOpenOptions, whole?: boolean) => Promise<JsFile>,
+  open: (path: string, options?: JsOpenOptions) => Promise<JsFile>,
   clean: () => boolean
 ): JsProgramContext['fs'] {
   return {
@@ -1358,19 +1325,20 @@ function pathOps(
         if (!clean()) await kernel.call({ op: 'fd-path-flush', path: abs });
         return await kernel.bytes({ op: 'read', path: abs, devs: true, trees: true });
       } catch (err) {
-        if (!(err instanceof JsCallError) || err.code !== 'ENOENT') throw err;
-        const devPath = err.dev;
-        if (!devPath) throw err;
-        return readWhole(await open(devPath));
+        if (!(err instanceof JsCallError)) throw err;
+        const other = err.code === 'ENXIO' ? abs : err.code === 'ENOENT' && err.dev;
+        if (!other) throw err;
+        return readWhole(await open(other));
       }
     },
     async writeFile(path, data, options) {
       const mode = options?.mode;
-      const file = await open(
-        path,
-        { write: true, create: true, truncate: true, ...(mode !== undefined ? { mode } : {}) },
-        true
-      );
+      const file = await open(path, {
+        write: true,
+        create: true,
+        truncate: true,
+        ...(mode !== undefined ? { mode } : {}),
+      });
       try {
         await file.write(0, typeof data === 'string' ? encoder.encode(data) : data);
       } finally {
