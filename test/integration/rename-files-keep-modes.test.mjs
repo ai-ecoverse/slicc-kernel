@@ -20,6 +20,16 @@ import {
   WholeMeta,
 } from './rename-keeps-rights.mjs';
 
+const ENDED = '?ended';
+registerHooks({
+  resolve(specifier, context, next) {
+    const found = next(specifier, context);
+    const own = context.parentURL?.endsWith(ENDED) && found.url.includes('/src/');
+    return own ? { ...found, url: found.url + ENDED } : found;
+  },
+});
+const { OpfsFs: EndedFs } = await import(`../../src/fs/opfs.ts${ENDED}`);
+
 const TREE = {
   key: 0o600,
   open: 0o644,
@@ -28,7 +38,6 @@ const TREE = {
   'sub/deep/run': 0o750,
   'sub/key': 0o640,
 };
-const ENDED = '?ended';
 const PARTS = ['sub/deep/key', 'key'];
 const FOLDERS = ['sub', 'sub/deep', 'empty'];
 const LOSES = new Set(['copies', 'removes files', 'removes the old one', 'takes apart']);
@@ -282,15 +291,6 @@ for (const [where, route] of ROUTES)
             }
         assert.ok(failures > 3, `${failures}`);
       });
-
-registerHooks({
-  resolve(specifier, context, next) {
-    const found = next(specifier, context);
-    const own = context.parentURL?.endsWith(ENDED) && found.url.includes('/src/');
-    return own ? { ...found, url: found.url + ENDED } : found;
-  },
-});
-const { OpfsFs: EndedFs } = await import(`../../src/fs/opfs.ts${ENDED}`);
 
 for (const [where, route] of ROUTES)
   for (const [target, existing] of TARGETS)
