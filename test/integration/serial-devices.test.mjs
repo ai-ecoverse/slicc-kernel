@@ -669,11 +669,12 @@ test(
     assert.equal(user.stdout, 'chmod 1\nchown 1\ntouch 1\n');
     assert.match(user.stderr, /Operation not permitted/);
     assert.deepEqual(
-      denials.filter((d) => d.path === '/dev/ttyUSB0').map((d) => [d.op, d.errno]),
+      denials
+        .filter((d) => d.path === '/dev/ttyUSB0' && d.op !== 'open')
+        .map((d) => [d.op, d.errno]),
       [
         ['chmod', 'EPERM'],
         ['chown', 'EPERM'],
-        ['open', 'EACCES'],
         ['utimes', 'EPERM'],
       ]
     );

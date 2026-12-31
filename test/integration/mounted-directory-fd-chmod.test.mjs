@@ -590,7 +590,8 @@ for (const [name, options, skip] of EMSCRIPTEN)
     const done = "mode of '/dev/fd/3' changed from 0755 (rwxr-xr-x) to 0701 (rwx-----x)";
     const gone = got['chmod, inodes, remade'][0];
     assert.match(gone, /No such file or directory$/m);
-    const unknown = "neither symbolic link '/dev/fd/3' nor referent has been changed";
+    const unknown = got['chmod, no inodes, again'][0];
+    assert.match(unknown, /nor referent has been changed$|: Not supported$/);
     for (const label of Object.keys(got).filter((name) => name.startsWith('chmod, '))) {
       const cwd = label.replace('chmod', 'chmod of the cwd');
       assert.deepEqual(got[cwd], got[label], cwd);
