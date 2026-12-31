@@ -2639,6 +2639,7 @@ export class WasmProcess {
     if (req.handle !== undefined || !fs.bindsFiles) return undefined;
     const look = unfollowed(req) ? fs.lstat : fs.stat;
     const st = (await look?.call(fs, path).catch(() => undefined)) as FsStat | undefined;
+    if (st?.isFifo && !(req.flags & O_PATH)) throw new KernelError('ENXIO');
     return st && !st.isDirectory ? st[fileRef] : undefined;
   }
 

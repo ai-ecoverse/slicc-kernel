@@ -2782,7 +2782,7 @@ export class OpfsFs implements KernelFs {
       isSymbolicLink: false,
       ...(socket ? { isSocket: true } : {}),
       ...(fifo ? { isFifo: true } : {}),
-      size: file?.size ?? 0,
+      size: socket || fifo ? 0 : (file?.size ?? 0),
       mode: this.mode(path, directory, meta),
       ...statTimes(meta, touched, file?.lastModified),
       ino: meta?.ino ?? inodeOf(path),
@@ -3069,9 +3069,8 @@ export class OpfsFs implements KernelFs {
     return handle;
   }
 
-  private async refuseNode(path: string, empty: boolean): Promise<void> {
-    if (!empty) return;
-    const [entry] = await this.meta.get([(await this.locate(path, true)).path]);
+  private async refuseNode(path: string, at: string): Promise<void> {
+    const [entry] = await this.meta.get([at]);
     if (entry?.fifo || entry?.socket) throw fsError('ENXIO', path);
   }
 
@@ -3080,9 +3079,11 @@ export class OpfsFs implements KernelFs {
     if (bound)
       return this.staled(path, async () => (await this.bytesOf(bound.at, bound.handle)).bytes);
     const { bytes } = await this.readAs(options?.[reach], path, () =>
-      this.reading(path, (handle, at) => this.bytesOf(at, handle))
+      this.reading(path, async (handle, at) => {
+        await this.refuseNode(path, at);
+        return this.bytesOf(at, handle);
+      })
     );
-    await this.refuseNode(path, bytes.length === 0);
     return bytes;
   }
 
@@ -3092,8 +3093,8 @@ export class OpfsFs implements KernelFs {
   ): Promise<{ bytes: Uint8Array; version: string }> {
     return this.reading(path, async (handle, at) => {
       const stamp = await this.stamp(path, cached);
+      await this.refuseNode(path, at);
       const { file, bytes } = await this.bytesOf(at, handle);
-      await this.refuseNode(path, bytes.length === 0);
       return { bytes, version: `${file.lastModified}:${file.size}:${stamp}` };
     });
   }
@@ -3139,6 +3140,7 @@ export class OpfsFs implements KernelFs {
         return bytes;
       });
     const look = async (handle: FileSystemFileHandle, at: string) => {
+      await this.refuseNode(path, at);
       const seen = this.aside ? undefined : this.glanced(handle);
       if (seen && length > 0 && end <= seen.size && isGlanceOf(stamp, seen)) {
         const bytes = await this.lengthening(at, 'shared', () =>
@@ -3151,7 +3153,6 @@ export class OpfsFs implements KernelFs {
         this.glances.delete(handle);
       }
       const { file, bytes } = await this.bytesOf(at, handle, offset, end);
-      await this.refuseNode(path, file.size === 0);
       await this.asOpened(stamp, file, handle, at, path);
       return bytes;
     };
@@ -3400,7 +3401,7 @@ export class OpfsFs implements KernelFs {
 
   private async truncated(path: string, size: number, grow: boolean, may?: Reach): Promise<void> {
     const handle = await this.existing(path, true);
-    await this.refuseNode(path, (await this.io(handle.getFile())).size === 0);
+    await this.refuseNode(path, (await this.locate(path, true)).path);
     const resolve = this.ranged || this.remote?.watched();
     const target = resolve || this.counted.length > 0 ? (await this.locate(path, true)).path : path;
     await this.truncateAt(handle, target, path, size, grow, may);

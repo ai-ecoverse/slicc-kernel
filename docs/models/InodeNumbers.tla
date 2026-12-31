@@ -113,7 +113,7 @@
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile e710b8b9
-     src/fs/opfs.ts OpfsFs.statOf 13020a40
+     src/fs/opfs.ts OpfsFs.statOf e54b0840
      src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
 *)
 EXTENDS Naturals, FiniteSets

@@ -15,6 +15,7 @@ import { CBAUD, codeOf, IOCTL, type SerialTermios, TIOCM } from '../../kernel/se
 import { parseSyncFsStat, type SyncFsBridgeStat } from '../../realm/sync-fs-wire.ts';
 import type { SyncSabRequestBody } from '../../realm/sync-sab-wire.ts';
 import type { JsFile } from './js-context.ts';
+import { isPipe } from './js-fifo.ts';
 import {
   type FdInfo,
   flagsOf,
@@ -787,14 +788,15 @@ export function streamSyncFile(
 }
 
 export async function readWhole(file: JsFile): Promise<Uint8Array> {
+  const stream = isPipe(file);
   try {
     const parts: Uint8Array[] = [];
     let got = 0;
     for (;;) {
-      const chunk = await file.read(got, MAX_IO);
+      const chunk = await file.read(stream ? 0 : got, MAX_IO);
       if (chunk.length === 0) return joined(parts, got);
       got += chunk.length;
-      tooLarge(got);
+      if (!stream) tooLarge(got);
       parts.push(chunk);
     }
   } finally {
@@ -803,14 +805,15 @@ export async function readWhole(file: JsFile): Promise<Uint8Array> {
 }
 
 export function readWholeSync(file: JsSyncFile): Uint8Array {
+  const stream = isPipe(file);
   try {
     const parts: Uint8Array[] = [];
     let got = 0;
     for (;;) {
-      const chunk = file.read(got, MAX_IO);
+      const chunk = file.read(stream ? 0 : got, MAX_IO);
       if (chunk.length === 0) return joined(parts, got);
       got += chunk.length;
-      tooLarge(got);
+      if (!stream) tooLarge(got);
       parts.push(chunk);
     }
   } finally {

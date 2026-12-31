@@ -76,9 +76,9 @@
      src/fs/opfs.ts OpfsFs.positionedAt 0edbd880
      src/fs/opfs.ts OpfsFs.lengthening e798ed4b
      src/fs/opfs.ts OpfsFs.bytesOf c3dc6bc3
-     src/fs/opfs.ts OpfsFs.readFileBuffer 8f5e3e07
-     src/fs/opfs.ts OpfsFs.readVersioned f061b379
-     src/fs/opfs.ts OpfsFs.pread 409af86d
+     src/fs/opfs.ts OpfsFs.readFileBuffer cb1daf13
+     src/fs/opfs.ts OpfsFs.readVersioned ace8fec2
+     src/fs/opfs.ts OpfsFs.pread 5d96c31a
      src/fs/opfs.ts OpfsFs.copyFile e2250478
      src/fs/opfs.ts OpfsFs.copyInto 9185845e
      src/fs/held-files.ts HeldFiles.use a15c72c6

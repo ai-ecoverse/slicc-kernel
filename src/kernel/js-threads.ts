@@ -1,6 +1,7 @@
 import type { SyncFsResult } from '../realm/sync-fs-wire.ts';
 import type { SyncSabDispatchRequest } from '../realm/sync-sab-responder.ts';
 import {
+  CALL_ABORT,
   SAB_DEFAULT_WINDOW_BYTES,
   SAB_HEADER_BYTES,
   SAB_HEADER_I32,
@@ -44,6 +45,10 @@ function track(ops: Map<number, unknown>, req: Tracked, result: SyncFsResult): v
   ) {
     ops.delete(req.id as number);
   }
+}
+
+function opensWaiting(req: SyncSabDispatchRequest): boolean {
+  return req.op === 'fd-reopen' || (req.op === 'fd-open-vfs' && req.fifo === true);
 }
 
 function cores(): number {
@@ -177,9 +182,11 @@ export class JsThreads {
     if (this.frozen) Atomics.store(header, SAB_I_STOP, 1);
     const clock: CpuClock = this.deps.clocks.thread(tid + 1, sab);
     let ended = false;
+    const gone = new AbortController();
     const end = (code: number): void => {
       if (ended) return;
       ended = true;
+      gone.abort();
       this.live.delete(tid);
       this.headers.delete(tid);
       this.deps.wakes.delete(header);
@@ -208,7 +215,8 @@ export class JsThreads {
         return ENDING;
       }
       if (isWasmSyscall(req) && req.op === 'sig-mask') return MAIN_ONLY;
-      const result = await this.deps.dispatch(req, block);
+      const call = opensWaiting(req) ? { ...req, [CALL_ABORT]: gone.signal } : req;
+      const result = await this.deps.dispatch(call, block);
       if (!ended) track(ops, req as Tracked, result);
       return result;
     };

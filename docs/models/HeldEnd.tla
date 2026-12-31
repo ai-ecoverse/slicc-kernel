@@ -71,7 +71,7 @@
      src/fs/opfs.ts OpfsFs.glance bac3593a
      src/fs/opfs.ts OpfsFs.snapshot 63336a22
      src/fs/opfs.ts OpfsFs.fileOf 8f7ae402
-     src/fs/opfs.ts OpfsFs.statOf 13020a40
+     src/fs/opfs.ts OpfsFs.statOf e54b0840
      src/fs/opfs.ts OpfsFs.flushFileTimes af81dd15
      src/fs/opfs.ts OpfsFs.handle 2af85e64
      src/fs/opfs.ts OpfsFs.holdsMoved 79cc0476
