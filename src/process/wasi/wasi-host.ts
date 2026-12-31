@@ -1838,8 +1838,7 @@ export class WasiHost {
           !!(lookup & LOOKUP_SYMLINK_FOLLOW)
         );
         if (typeof path !== 'string') return void this.fdTimes(path, atim, mtim, flags);
-        fds.flushPath(path);
-        this.setTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
+        this.pathTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
       },
       path_create_directory: (dirfd: number, p: number, l: number) => {
         const [path, , raw] = named(dirfd, p, l, 'EEXIST');
@@ -2553,6 +2552,16 @@ export class WasiHost {
       const { atimeMs, mtimeMs, now } = timesChange(atim, mtim, flags);
       sys.fdUtimes(ref.fd, atimeMs, mtimeMs, now && atimeMs !== null && mtimeMs !== null);
     }
+  }
+
+  private pathTimes(path: string, atim: bigint, mtim: bigint, flags: number, follow: boolean) {
+    const alias = follow ? this.fdAlias(path) : undefined;
+    if (!alias) {
+      this.fds.flushPath(path);
+      return this.setTimes(path, atim, mtim, flags, follow);
+    }
+    this.openFd(alias.fd);
+    this.fdTimes(this.ref(alias.fd), atim, mtim, flags);
   }
 
   private setTimes(path: string, atim: bigint, mtim: bigint, flags: number, follow = true): void {

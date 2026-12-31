@@ -26,6 +26,7 @@ const ONE = {
   truncate: 'follow',
   append: 'follow',
 } as const satisfies Record<string, Last>;
+const META: ReadonlySet<string> = new Set(['chmod', 'chown', 'utimes', 'lutimes']);
 const TWO = ['rename', 'link', 'copy'] as const;
 
 function refuse(p: string): never {
@@ -221,9 +222,16 @@ export function sysfsBridge<T extends SyncFsPosixBridge>(
     const fn = fs[name] as ((p: string, ...rest: unknown[]) => unknown) | undefined;
     if (!fn) continue;
     (over as Record<string, unknown>)[name] = ((p: string, ...rest: unknown[]) =>
-      guard([[p, lastOf(name, rest)]], () =>
-        fn.call(fs, p, ...rest)
-      )) as SyncFsPosixBridge[typeof name];
+      guard([[p, lastOf(name, rest)]], () => {
+        try {
+          return fn.call(fs, p, ...rest);
+        } catch (err) {
+          if (!META.has(name)) throw err;
+          const found = linked(fs, nodes, p, lastOf(name, rest) === 'follow', err);
+          found.tree.stat(found.at, false);
+          return refuse(p);
+        }
+      })) as SyncFsPosixBridge[typeof name];
   }
   for (const name of TWO) {
     const fn = fs[name] as ((from: string, to: string, ...rest: unknown[]) => unknown) | undefined;
