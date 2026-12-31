@@ -4678,7 +4678,8 @@ export class WasmProcess {
     for (const [target, sig] of this.deathSignals) this.sendDeath(target, sig);
     this.deathSignals.clear();
     this.children.orphan((pid) => this.options.onReap?.(pid));
-    await this.children.endStarts();
+    const starts = this.children.endStarts();
+    if (starts !== undefined) await starts;
     await this.stampClipboards();
     await this.fds.closeAll(this.options.unheard);
     if (!this.options.nodes) this.options.openFiles?.delete(this.nodes);
