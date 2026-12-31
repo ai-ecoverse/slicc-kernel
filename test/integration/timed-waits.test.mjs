@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import wabtInit from 'wabt';
 import { createNodeKernel } from '../../dist/node.js';
-import { createProcessKernel } from '../../src/process/process-children.ts';
 import { install } from './cut-guests.mjs';
 
 const JSPI = typeof WebAssembly.Suspending === 'function';
@@ -19,6 +18,11 @@ Date.now = () => {
   last = now;
   return Math.floor(base + now + phase);
 };`;
+const runsAhead = `
+const from = Date.now();
+const mono = performance.now.bind(performance);
+const start = mono();
+Date.now = () => Math.floor(from + (mono() - start) * 100);`;
 const likeWebKit = 'globalThis.FileSystemSyncAccessHandle = class {};';
 const noted = `
 const wait = Atomics.wait.bind(Atomics);
@@ -133,21 +137,27 @@ for (const [host, { clock = '', ...options }] of HOSTS) {
   });
 }
 
-test('select on a descriptor of the process itself never ends early', () => {
-  const now = Date.now;
-  let calls = 0;
-  const transport = { call: () => ({ ok: true, kind: 'json', json: { read: [], write: [] } }) };
-  const Fs = { getStream: () => ({ stream_ops: { poll: () => 0 } }) };
-  const { select } = createProcessKernel({ transport, Fs });
-  try {
-    Date.now = () => now() + Number(calls++ > 0);
+test(
+  'an Emscripten program that waits for a device of its own glue waits its time, also when the clock of the computer runs ahead',
+  TIMEOUT,
+  async (t) => {
+    const kernel = await booted(t, { clock: runsAhead });
+    for (const name of ['wasm-bash', 'wasm-coreutils']) await install(kernel, name);
+    const glue = '/node_modules/@ai-ecoverse/wasm-bash/bin/bash';
+    const before = new TextDecoder().decode(await kernel.readFile(glue));
+    const neverReady = before.replace(
+      /(registerDevice\(dev, ops\) \{[^}]*stream_ops: )ops/,
+      '$1{ ...ops, poll: () => 0 }'
+    );
+    assert.notEqual(neverReady, before);
+    await kernel.writeFile(glue, neverReady);
     const start = performance.now();
-    assert.deepEqual(select([3], [], 20), { read: [], write: [] });
-    assert.ok(performance.now() - start >= 20);
-  } finally {
-    Date.now = now;
+    const read = await kernel.run(['bash', '-c', 'read -t 1 -u 5 5</dev/zero; echo $?']);
+    const took = performance.now() - start;
+    assert.deepEqual(read, { status: 0, stdout: '142\n', stderr: '' });
+    assert.ok(took >= 1000, String(took));
   }
-});
+);
 
 test(
   'Python threads still take turns after 5 ms, also when they look at the time of day',
