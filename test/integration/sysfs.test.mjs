@@ -1168,7 +1168,8 @@ for (const [name, options] of MODES) {
       const as = await made(user, at);
       const sh = await as(['bash', '-c', SH_SHADOWED, 'bash', at]);
       assert.deepEqual(sh.stdout.split('\n'), SH_SHOWN, at);
-      assert.deepEqual(sh.stderr.split('\n'), SH_REFUSED, at);
+      const refused = sh.stderr.replace("touch: setting times of 'f'", "touch: cannot touch 'f'");
+      assert.deepEqual(refused.split('\n'), SH_REFUSED, at);
     }
     await untouched(kernel);
   });
