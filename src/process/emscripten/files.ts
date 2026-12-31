@@ -1250,6 +1250,37 @@ function readlink(ctx: EmContext, path: string): string {
   return ctx.host.o.fs.readlink(path);
 }
 
+function utimensAt(
+  ctx: EmContext,
+  dirfd: number,
+  raw: string | undefined,
+  ptr: number,
+  flags: number
+): void {
+  const [atime, mtime] = times(ctx, ptr);
+  if ((mtime ?? atime) === null) return;
+  const now = touching(ctx, ptr);
+  if (dirfd !== AT_FDCWD && (raw === undefined || (flags & AT_EMPTY_PATH && !raw))) {
+    if (raw === undefined) refusePathOnly(ctx, dirfd);
+    const e = ctx.host.fds.get(dirfd);
+    if (kernelMetadataFd(ctx, dirfd, e) || (e.type === 'kernel' && !e.pathOnly)) {
+      ctx.call({ op: 'fd-utimes', fd: dirfd, atimeMs: atime, mtimeMs: mtime, now });
+      return;
+    }
+  }
+  const follow = (flags & AT_SYMLINK_NOFOLLOW) === 0;
+  const run = () => {
+    const path = lookup(ctx, dirfd, raw ?? '', true, undefined, follow);
+    const alias = raw && follow ? fdAlias(ctx, path) : undefined;
+    if (alias === undefined) return setTimes(ctx, path, atime, mtime, follow, now);
+    if (!ctx.host.fds.find(alias)) throw new EmError(EM.NOENT);
+    return utimensAt(ctx, alias, '', ptr, AT_EMPTY_PATH);
+  };
+  const path = aliasOperand(ctx, dirfd, raw ?? '');
+  if (path) ctx.host.withDirectoryAliases([path], run);
+  else run();
+}
+
 export function fileImports(ctx: EmContext, state: FilesState): WebAssembly.ModuleImports {
   const { mem } = ctx;
   let names: Map<number, string> | undefined;
@@ -1681,37 +1712,9 @@ function moreFileImports(
       if (flags === 0) return void unlinkPath(ctx, named(ctx, dirfd, raw, EM.ISDIR));
       removeDir(ctx, named(ctx, dirfd, raw, EM.INVAL, EM.NOTEMPTY));
     }),
-    __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) => {
-      const raw = p ? str(p) : '';
-      const [atime, mtime] = times(ctx, ptr);
-      if ((mtime ?? atime) === null) return;
-      if (dirfd !== AT_FDCWD && (!p || (flags & AT_EMPTY_PATH && !raw))) {
-        if (!p) refusePathOnly(ctx, dirfd);
-        const entry = ctx.host.fds.get(dirfd);
-        if (kernelMetadataFd(ctx, dirfd, entry)) {
-          ctx.call({
-            op: 'fd-utimes',
-            fd: dirfd,
-            atimeMs: atime,
-            mtimeMs: mtime,
-            now: touching(ctx, ptr),
-          });
-          return;
-        }
-      }
-      const run = () =>
-        setTimes(
-          ctx,
-          lookup(ctx, dirfd, raw, true, undefined, !(flags & AT_SYMLINK_NOFOLLOW)),
-          atime,
-          mtime,
-          (flags & AT_SYMLINK_NOFOLLOW) === 0,
-          touching(ctx, ptr)
-        );
-      const path = aliasOperand(ctx, dirfd, raw);
-      if (path) ctx.host.withDirectoryAliases([path], run);
-      else run();
-    }),
+    __syscall_utimensat: negated((dirfd: number, p: number, ptr: number, flags: number) =>
+      utimensAt(ctx, dirfd, p ? str(p) : undefined, ptr, flags)
+    ),
     __syscall_umask: (mask: number) => ctx.host.umask(mask & 0o777),
     __syscall_prlimit64: negated((pid: number, resource: number, next: number, old: number) =>
       ctx.host.prlimit(pid, resource, next, old)

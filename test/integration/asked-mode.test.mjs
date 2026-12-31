@@ -194,6 +194,38 @@ for (const [what, argv] of Object.entries(PRIVATE))
     }
   );
 
+for (const [what, argv] of Object.entries(PRIVATE))
+  test(
+    `nobody else gets at what ${what} makes right before its mode is stored, also when that is the first thing its program makes`,
+    TIMEOUT,
+    async (t) => {
+      const { cone, guest, meta } = await started(t);
+      const [first, later] = ['first', 'later'].map((name) => `${TOP}/${name}`);
+      const folder = what.includes('mkdir');
+      const look = async (cwd) => {
+        const script = folder ? ENTER : 'for f in new tmp*; do : < $f && echo opened; done';
+        return (await guest.run(['bash', '-c', script], { cwd })).stdout;
+      };
+      const said = [];
+      const update = meta.update.bind(meta);
+      meta.update = async (path, change) => {
+        const [row] = await meta.get([path]);
+        const mine = said.length === 0 && path.startsWith(`${later}/`);
+        if (mine && [0o600, 0o700].includes(change(row)?.mode)) said.push(await look(later));
+        return update(path, change);
+      };
+      for (const cwd of [first, later]) {
+        await cone.run(['mkdir', '-m', '777', cwd], { cwd: '/' });
+        const made = await cone.run(argv, { cwd });
+        assert.deepEqual([made.status, made.stderr], [0, '']);
+      }
+      assert.deepEqual(said, ['']);
+      const [name, mode, seen] = folder ? ['dir', '755', 'entered\n'] : ['new', '644', 'opened\n'];
+      assert.equal((await cone.run(['chmod', mode, name], { cwd: later })).status, 0);
+      assert.equal(await look(later), seen);
+    }
+  );
+
 for (const [what, argv] of Object.entries(DEFAULT))
   test(
     `${what} makes a file that another user can open at every step, like a lock file or in make -j`,

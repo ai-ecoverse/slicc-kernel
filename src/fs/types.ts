@@ -255,7 +255,8 @@ export interface KernelFs {
   ancestry?(path: string): Promise<Array<Perm | undefined>>;
   hasOwner?(path: string): Promise<boolean>;
   hasMode?(path: string): Promise<boolean>;
-  keepRights?(path: string, change: OwnerChange): Promise<boolean>;
+  keepRights?(path: string, change: OwnerChange, owed?: boolean): Promise<boolean>;
+  unstored?(path: string): (() => Promise<void>) | undefined;
   peered?(): boolean;
   chmod(path: string, mode: number, exact?: boolean, options?: Reaching): Promise<void>;
   chmodDirectory?(

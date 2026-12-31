@@ -110,6 +110,7 @@ const KERNEL_ONLY = [
   'setUserQuota',
   'trackOwners',
   'unguarded',
+  'unstored',
   'userQuota',
   'version',
   'withoutDirectoryChanges',

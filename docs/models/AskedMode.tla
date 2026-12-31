@@ -16,7 +16,7 @@
             and with another kernel may do so; what it opened then is judged by the check of each read.
    Made     the call is answered. If the program has ended meanwhile, the entry goes only now (FixGone,
             Unsettled.made): before, there was no file to open.
-   Next     the thread's next call. If it sets the mode, a message says so before that request (keeps,
+   Next     the thread's next call, but for umask, which mkdir reads in between. If it sets the mode, a message says so before that request (keeps,
             FixAsks, Unsettled.asks), so that nothing opens the file from then on. Then the request goes
             (Chmod), and only then the message that the mode was asked for (FixOrder, Turn.take). Else the message
             goes first, and says that it wasn't. It goes one way: the thread doesn't wait for it.
@@ -46,7 +46,8 @@
    Empty    after a crash before the next call the file is empty, whatever its mode is.
    Waits    nothing is closed by an entry when no thread waits for its next call.
 
-   Left out: that an open waits a while for the entry to go before it is refused (Dac.settled); mounts,
+   Left out: a mode that the store refuses (NewRecord); that an open waits a while for the entry to go
+   before it is refused (Dac.settled); mounts,
    where the host has the mode, and the computer sees the default for a moment; folders, for which "read"
    is to enter it. Rights by group.
 
@@ -64,7 +65,7 @@
      src/realm/sync-fs-dispatch.ts askedLater 98caedff
      src/kernel/host.ts settling 162f079f
      src/kernel/host.ts ended c6f50401
-     src/process/wasi/wasi-host.ts Turn.take a9a78766
+     src/process/wasi/wasi-host.ts Turn.take 90e68daf
      src/process/wasi/wasi-host.ts Turn.asks 83a8e766
      src/process/wasi/wasi-host.ts WasiHost.unasked ec9567f5
      src/process/wasi/wasi-runtime.ts settlingOf 25aed2df

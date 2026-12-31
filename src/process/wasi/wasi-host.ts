@@ -1838,8 +1838,7 @@ export class WasiHost {
           !!(lookup & LOOKUP_SYMLINK_FOLLOW)
         );
         if (typeof path !== 'string') return void this.fdTimes(path, atim, mtim, flags);
-        fds.flushPath(path);
-        this.setTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
+        this.pathTimes(path, atim, mtim, flags, (lookup & LOOKUP_SYMLINK_FOLLOW) !== 0);
       },
       path_create_directory: (dirfd: number, p: number, l: number) => {
         const [path, , raw] = named(dirfd, p, l, 'EEXIST');
@@ -2555,6 +2554,16 @@ export class WasiHost {
     }
   }
 
+  private pathTimes(path: string, atim: bigint, mtim: bigint, flags: number, follow: boolean) {
+    const alias = follow ? this.fdAlias(path) : undefined;
+    if (!alias) {
+      this.fds.flushPath(path);
+      return this.setTimes(path, atim, mtim, flags, follow);
+    }
+    this.openFd(alias.fd);
+    this.fdTimes(this.ref(alias.fd), atim, mtim, flags);
+  }
+
   private setTimes(path: string, atim: bigint, mtim: bigint, flags: number, follow = true): void {
     this.devChange(path, follow, timesChange(atim, mtim, flags), () =>
       this.fileTimes(path, atim, mtim, flags, follow)
@@ -2686,6 +2695,8 @@ class Turn {
   }
 
   take(name: string, call: () => number): number {
+    if (name === 'umask') return call();
+    this.imported++;
     const asks = this.due !== undefined && ASKS.has(name);
     if (!asks) this.settled(false);
     const said = call();
@@ -2698,7 +2709,6 @@ function wrap(table: Record<string, WasiFunction>, turn: Turn): Record<string, W
   const out: Record<string, WasiFunction> = {};
   for (const [name, fn] of Object.entries(table)) {
     out[name] = (...args: never[]) => {
-      turn.imported++;
       try {
         return turn.take(name, () => fn(...args) ?? E.SUCCESS);
       } catch (e) {

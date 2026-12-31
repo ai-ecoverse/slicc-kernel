@@ -5539,7 +5539,11 @@ export class Launcher {
     const holding =
       [...this.held].some((holds) => holds.holding(at)) ||
       [...this.openFiles].some((open) => open.holdsAt(at));
-    if (!holding) void this.rootFs.announceHolds?.([], [at], false);
+    if (!holding) {
+      void this.rootFs.announceHolds?.([], [at], false);
+      const settle = this.rootFs.unstored?.(at);
+      if (settle) void this.pathMarks.namingOperation([at], settle).catch(() => undefined);
+    }
     if (!this.writing(at)) void this.mounts.commit(at).catch(() => undefined);
   }
 

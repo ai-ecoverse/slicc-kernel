@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { launch } from './chrome.mjs';
 import { booted } from './kernel.mjs';
 
@@ -10,6 +11,13 @@ const TIMEOUT = { timeout: 300_000 };
 const MIB = 1024 * 1024;
 const BLOCK = 64 * 1024;
 const NO_SPACE = /No space left on device/;
+const QUOTA_AGES_MS = 31_000;
+const LITTLE_ROOM = [160, 176, 192, 208, 224, 240, 256, 272, 288];
+const MAKES = {
+  copy: (name) => `cp key ${name}`,
+  redirect: (name) => `(umask 077; echo mine > ${name})`,
+  folder: (name) => `mkdir -m 700 ${name}`,
+};
 
 const GROW = `export default async function main(ctx) {
   const [, how, path] = ctx.argv;
@@ -106,6 +114,40 @@ for (const holdFiles of [false, true])
       );
     }
   );
+
+test(
+  'what a full disk had no room for has its mode when it is made again once there is room',
+  TIMEOUT,
+  async (t) => {
+    const { page, bash } = await booted(chrome, t);
+    const disk = await limits(page);
+    const sh = (script) => bash(script, { cwd: '/tmp' });
+    assert.equal((await sh('umask 077; echo mine > key')).status, 0);
+    await disk.leave(4096);
+    await sleep(QUOTA_AGES_MS);
+    const refused = [];
+    for (const room of LITTLE_ROOM)
+      for (const [what, make] of Object.entries(MAKES)) {
+        await disk.leave(room);
+        const made = await sh(make(`${what}-${room}`));
+        if (made.status !== 0) refused.push([what, make, room, made.stderr]);
+      }
+    await disk.off();
+    t.diagnostic(`refused: ${refused.map(([what, , room]) => `${what}-${room}`).join(' ')}`);
+    assert.ok(refused.length > 0);
+    for (const [what, make, room, stderr] of refused) {
+      const name = `${what}-${room}`;
+      assert.match(stderr, NO_SPACE, name);
+      const there = (await sh(`stat -c '%a %s' ${name}`)).stdout;
+      assert.ok(what === 'folder' ? there === '' : ['', '600 0\n'].includes(there), name);
+      const again = await sh(make(name));
+      assert.deepEqual([again.status, again.stderr], [0, ''], name);
+      const mode = what === 'folder' ? '700\n' : '600\nmine\n';
+      const look = `stat -c %a ${name}${what === 'folder' ? '' : `; cat ${name}`}`;
+      assert.equal((await sh(look)).stdout, mode, name);
+    }
+  }
+);
 
 test(
   'with room to spare a program that writes a little at a time still stores a lot at once',

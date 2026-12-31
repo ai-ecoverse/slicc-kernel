@@ -356,6 +356,7 @@ export class ProcTree {
 
 const FOLLOWING = ['writeFile', 'chmod', 'utimes', 'pwrite', 'truncate'] as const;
 const NOT_FOLLOWING = ['mkdir', 'rm', 'unlink', 'rmdir', 'lutimes', 'create', 'mkfifo'] as const;
+const META: ReadonlySet<string> = new Set(['chmod', 'utimes', 'lutimes']);
 const MAX_HOPS = 40;
 
 type ProcRefusal = { refused: string };
@@ -586,6 +587,22 @@ function current(
   return to.target;
 }
 
+function refusedBehind(
+  tree: ProcTree,
+  toProc: (path: string, follow: boolean) => string | undefined
+) {
+  return <R>(p: string, follow: boolean, run: () => R): R => {
+    try {
+      return run();
+    } catch (err) {
+      const q = missing(err) ? toProc(p, follow) : undefined;
+      if (q === undefined) throw err;
+      tree.stat(q, false);
+      throw syncError('EROFS', p);
+    }
+  };
+}
+
 function guard(
   toProc: (path: string, follow: boolean) => string | undefined,
   shadowing: () => boolean
@@ -690,6 +707,33 @@ function freshHold(
     if (held !== undefined) return held;
   }
   return fs.hold?.(p, true, open, undefined, want, seen) ?? late();
+}
+
+function refusals(
+  fs: SyncFsPosixBridge,
+  over: Partial<SyncFsPosixBridge>,
+  readOnly: ReturnType<typeof guard>,
+  found: ReturnType<typeof refusedBehind>
+): void {
+  for (const [names, follow] of [
+    [FOLLOWING, true],
+    [NOT_FOLLOWING, false],
+  ] as const) {
+    for (const name of names) {
+      const fn = fs[name] as ((p: string, ...rest: unknown[]) => unknown) | undefined;
+      if (!fn) continue;
+      (over as Record<string, unknown>)[name] = ((p: string, ...rest: unknown[]) =>
+        readOnly([[p, follow]], () =>
+          META.has(name) ? found(p, follow, () => fn.call(fs, p, ...rest)) : fn.call(fs, p, ...rest)
+        )) as SyncFsPosixBridge[typeof name];
+    }
+  }
+  const { chown } = fs;
+  if (chown)
+    over.chown = (p: string, ...rest: ChownArgs) => {
+      const follow = rest[2] === true;
+      return readOnly([[p, follow]], () => found(p, follow, () => chown.call(fs, p, ...rest)));
+    };
 }
 
 export function procfsBridge<T extends SyncFsPosixBridge>(
@@ -850,22 +894,7 @@ export function procfsBridge<T extends SyncFsPosixBridge>(
         }
       : {}),
   };
-  for (const [names, follow] of [
-    [FOLLOWING, true],
-    [NOT_FOLLOWING, false],
-  ] as const) {
-    for (const name of names) {
-      const fn = fs[name] as ((p: string, ...rest: unknown[]) => unknown) | undefined;
-      if (!fn) continue;
-      (over as Record<string, unknown>)[name] = ((p: string, ...rest: unknown[]) =>
-        readOnly([[p, follow]], () => fn.call(fs, p, ...rest))) as SyncFsPosixBridge[typeof name];
-    }
-  }
-  const { chown } = fs;
-  if (chown) {
-    over.chown = (p: string, ...rest: ChownArgs) =>
-      readOnly([[p, rest[2] === true]], () => chown.call(fs, p, ...rest));
-  }
+  refusals(fs, over, readOnly, refusedBehind(tree, toProc));
   return new Proxy(fs, {
     get: (target, key, receiver) =>
       key in over ? over[key as keyof SyncFsPosixBridge] : Reflect.get(target, key, receiver),

@@ -58,7 +58,8 @@
 
    Left out: folders, which another tab moves only when no call here is under way (RenameListing,
    DirRename); links, which the kernel resolves itself; removals and renames by the user, which need the
-   rights of the folder; a file that another tab has made but not stamped yet; other tabs whose
+   rights of the folder; a file that another tab has made but not stamped yet; a record that the store
+   refuses to a new file, which goes again then (NewRecord); other tabs whose
    kernel doesn't do all of this; mounts.
 
    Code (compared with this model; `npm run models -- --stamp CheckedFile` after comparing again):
@@ -78,7 +79,7 @@
      src/fs/opfs.ts OpfsFs.positionedAt 0edbd880
      src/fs/opfs.ts OpfsFs.rewrite adfbf61c
      src/fs/opfs.ts OpfsFs.writeFile e96f25b5
-     src/fs/opfs.ts OpfsFs.fileOrNew 14f407b8
+     src/fs/opfs.ts OpfsFs.fileOrNew 4397f81b
      src/fs/opfs.ts OpfsFs.stampAlone 124d0fb4
      src/fs/opfs.ts OpfsFs.sameAs 33b08c71
      src/fs/opfs.ts OpfsFs.finishArrival 48b13772
