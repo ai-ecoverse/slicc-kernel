@@ -55,6 +55,12 @@
               Before a record is replayed, or waits, the rights that the store lacks for its folder at
               S or N are held in memory (holdMissing, FixMissing), also those that an "open" row lacks
               (leavesOpen, FixOpen).
+     below    N or S, if its row is "closed" since there was no room for the rows of what is below: the
+              rights of those are held in memory too (holdBelow, holdSent, FixBelow), after a start and
+              after a rename or a try that failed (holdLeft), until the rows have moved. So the files
+              keep their rights also when the owner opens the folder before that.
+     Failed   a rename or a try ends with an error. If O's row has moved by then (com), only cleaning is
+              left, and O is hidden as after a Release (rowsMoved, holdReplay, FixHide).
      Upgrade  for so many stops the kernel is an older one: it writes "open" rows, moves the rows last
               and replaces what is at N if j2 says rep. With 2 its start is stopped too, maybe with
               files at N already. Then this kernel starts. UnSwap knows "open" rows (olderTopAlone).
@@ -69,12 +75,15 @@
      Put      a program puts a file in the folder at N, or makes one there ("theirs"; "ours" if it is
               O's by then), while the journal waits, in the kernel whose rename failed or after a
               start. PutOld: it makes a folder at O ("tenant"). Not a name that the rename still
-              needs (Needed, awaited, FixAwait; it gets EBUSY). That is a name whose rows have O's number, since making it
+              needs (Needed, awaitedBy, FixAwait; it gets ENOSPC if the last try found no room, else
+              EBUSY: refusal). That is a name whose rows have O's number, since making it
               would drop them, the links with them (#2984), and one that the next replay takes for
               the folder it renames: O while j1 is not committed, and N if there is no S.
-     Retry    the same kernel replays again: when a write meets a hidden source, or, a few seconds
-              after the last try, when a program looks at one of the names (look: tryAgain, finishLeft,
-              finishAgain). Such a try takes the locks and waits for the writes that a rename does, and
+     RmOld    a program removes O, or moves it or another folder there. Not while S or N still needs O's
+              rows (neededBy, FixNeeded): it is refused as above, so there is no such step.
+     Retry    the same kernel replays again: when a write meets one of these names (clearWay, which
+              comes before the write), or, a few seconds after the last try, when a program looks at one
+              of them (look: tryAgain, finishLeft, finishAgain). Such a try takes the locks and waits for the writes that a rename does, and
               one that fails hides nothing more. What it holds in memory for S isn't O's row: the rows
               don't move again once N has O's number (FixNumber).
 
@@ -105,12 +114,15 @@
    Settled: with an empty journal either O is as it was, and so is the empty folder, or what a program
    has made of it, or N has all files, the links, O's number and the rights, and O and S are gone.
    Kept: every file is under O, S or N, and so are the program's. Its folder is never taken for O's.
+   Below: between two calls O isn't seen once its row has moved, and what the rows lack for the files
+   below N is held in memory.
    Named: while S has files the journal has j2, which says that it is S. A kernel refuses S to every
    program by that, whatever its rows say (temporary, stagedFolder; #2971). So Private matters at S
    only for an older kernel in another tab, which doesn't.
 
-   Left out: files and folders below the folder, whose rights go in the same write, or, in a store
-   that takes only one row at a time, before the folder's own (giveRights); a single file (FileRights); for
+   Left out: that files and folders below the folder get their rows one by one, in a store that takes
+   only one at a time, before the folder's own (giveRights), and that a folder which is renamed again
+   first stores what is held for it (storeHeld); a single file (FileRights); for
    "native", a folder above that is renamed while N waits (EBUSY too, handRights), and another tab that makes
    something at O between NMove and NCommit: the rows at O are then the new one's, and N keeps the rights
    that NHand gave it (moveRecord, moveBeside, as for a file in FileRights). The
@@ -119,7 +131,7 @@
    (Retries; both lose what this one keeps, so FolderRightsOlder has one start of it), tabs with an
    older kernel while the rights are only held in memory (they see a folder at S that anyone may read
    until they take up the rename themselves) or when they make a name that is needed, and mv's second
-   try into N, which refuseUnfinished() stops while the journal has the first. Also a program that
+   try into N: it is a Retry (leftMove), and refuseUnfinished() stops it while the journal has the first. Also a program that
    writes a file at N which S still has, which the replay copies over (#2424); and that reconcile()
    keeps the rows of a rename that waits, or waits for another (deferred).
 
@@ -141,37 +153,45 @@
      src/fs/opfs.ts stagedFolder a5654b4c
      src/fs/opfs.ts takesWhatIsAt cd2daff5
      src/fs/opfs.ts OpfsFs.temporary f97220e8
-     src/fs/opfs.ts OpfsFs.awaited fafef283
+     src/fs/opfs.ts OpfsFs.awaitedBy 2d18deb8
+     src/fs/opfs.ts OpfsFs.clearWay 623774ee
+     src/fs/opfs.ts OpfsFs.inTheWay 501cac84
+     src/fs/opfs.ts OpfsFs.neededBy 93dc2d6d
      src/fs/opfs.ts OpfsFs.sentFrom a071e7df
-     src/fs/opfs.ts OpfsFs.tryAgain 81b5b013
-     src/fs/opfs.ts OpfsFs.finishLeft 89f7c75f
-     src/fs/opfs.ts OpfsFs.finishAgain 5018f049
+     src/fs/opfs.ts OpfsFs.tryAgain c38796a3
+     src/fs/opfs.ts OpfsFs.finishLeft 508e0265
+     src/fs/opfs.ts OpfsFs.finishAgain fb79b3fc
      src/fs/opfs.ts OpfsFs.movedAgain 01ddb537
-     src/fs/opfs.ts OpfsFs.replayIntent a8996dec
+     src/fs/opfs.ts OpfsFs.replayIntent 08f4e80b
      src/fs/opfs.ts OpfsFs.placeFor 6cd157fe
      src/fs/opfs.ts OpfsFs.rowsFirst cc00d673
-     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
+     src/fs/opfs.ts OpfsFs.moveTo d0aa207d
      src/fs/opfs.ts OpfsFs.handRights f3e23d23
-     src/fs/opfs.ts OpfsFs.handFolder e6990ef3
+     src/fs/opfs.ts OpfsFs.handFolder 4fc06158
      src/fs/opfs.ts OpfsFs.moveBack e7cfb9c8
-     src/fs/opfs.ts OpfsFs.finishArrivals a387effc
+     src/fs/opfs.ts OpfsFs.finishArrivals 6e321a3c
      src/fs/opfs.ts OpfsFs.finishArrival 48b13772
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
      src/fs/opfs.ts OpfsFs.reconcile e710b8b9
      src/fs/opfs.ts OpfsFs.giveRights fb1edcc1
-     src/fs/opfs.ts OpfsFs.holdMissing e322df67
+     src/fs/opfs.ts OpfsFs.holdMissing e8178adf
+     src/fs/opfs.ts OpfsFs.holdBelow 610b8bc6
+     src/fs/opfs.ts OpfsFs.holdSent fd88cbe6
+     src/fs/opfs.ts OpfsFs.holdLeft a8a5657a
+     src/fs/opfs.ts OpfsFs.rowsMoved dd991139
+     src/fs/opfs.ts OpfsFs.storeHeld 308b0b12
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.returnRights bbc2d010
      src/fs/opfs.ts OpfsFs.swapNative 2c150e26
-     src/fs/opfs.ts OpfsFs.privateCopy 97dae84c
-     src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
+     src/fs/opfs.ts OpfsFs.privateCopy 3305e19f
+     src/fs/opfs.ts OpfsFs.privateCopied 244d3a7e
      src/fs/opfs.ts OpfsFs.commitPrivateCopy 6e835c13
      src/fs/opfs.ts OpfsFs.rollBack a2ae4e33
-     src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
+     src/fs/opfs.ts OpfsFs.finishRename f70a382e
      src/fs/opfs.ts OpfsFs.finishPrivateSwap 177f90a2
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.resumeCoordinatedCopy d09e3be1
-     src/fs/opfs.ts OpfsFs.deferReplay 34689f5e
+     src/fs/opfs.ts OpfsFs.deferReplay 63dc52ca
 *)
 EXTENDS Naturals
 
@@ -189,6 +209,9 @@ FixInside == TRUE
 FixTaken == TRUE
 FixBusy == TRUE
 FixChosen == TRUE
+FixHide == TRUE
+FixBelow == TRUE
+FixNeeded == TRUE
 
 Files == {1, 2}
 O == "old"
@@ -206,10 +229,10 @@ Committed == [Mark EXCEPT !.com = TRUE]
 Left == IF FixLeft THEN {[Committed EXCEPT !.own = own] : own \in {"src", "closed"}} ELSE {Committed}
 
 VARIABLES files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr,
-          rep, home, goal, guest, tenant, look
+          rep, home, goal, guest, tenant, look, below
 Older == stops < Upgrade
 Given == {"src"} \cup (IF ~Tight THEN {} ELSE IF FixSeveral /\ ~Older THEN {"closed"} ELSE {"open"})
-plan == <<rep, home, goal, guest, tenant, look>>
+plan == <<rep, home, goal, guest, tenant, look, below>>
 vars == <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, plan>>
 
 Init ==
@@ -220,14 +243,18 @@ Init ==
   /\ j1 = "none" /\ j2 = "none" /\ saved = "root" /\ before = None
   /\ pc = "start" /\ replay = FALSE /\ hidden = {} /\ held = {} /\ full = FALSE /\ stops = 0 /\ usr = FALSE
   /\ rep = FALSE /\ home = FALSE /\ goal = N /\ guest = "none" /\ tenant = "none" /\ look = FALSE
+  /\ below = {}
 
 From == IF pc \in {"copy2", "mark2", "release2", "clean2", "hand2"} THEN S ELSE O
 View(n) == IF n \in held THEN "src" ELSE row[n].own
 
+Lacks(n) == files[n] # {} /\ row[n].own = "closed" /\ row[n].num # "src"
 Failed ==
   /\ pc' = "idle" /\ replay' = FALSE
-  /\ hidden' = IF look THEN hidden ELSE IF replay THEN hidden \cup {From} ELSE hidden \ {From}
-  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, held, full, stops, usr, plan>>
+  /\ hidden' = IF (replay /\ ~look) \/ (FixHide /\ row[From].com) THEN hidden \cup {From}
+               ELSE IF look THEN hidden ELSE hidden \ {From}
+  /\ below' = IF FixBelow THEN below \cup {n \in {N, S} : Lacks(n)} ELSE below
+  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, held, full, stops, usr, rep, home, goal, guest, tenant, look>>
 
 Second == /\ j2' = "copy" /\ rep' = TRUE /\ home' = (FixHome /\ ~Older)
 Intend ==
@@ -237,7 +264,7 @@ Intend ==
           /\ j1' = IF Mode = "staged" /\ FixPair /\ ~Older THEN "none" ELSE "copy"
           /\ IF Mode = "staged" /\ (FixPair \/ Older) THEN Second ELSE UNCHANGED <<j2, rep, home>>
           /\ pc' = IF Mode = "swap" THEN "aside" ELSE IF Mode = "staged" /\ ~Older THEN "intend2" ELSE "hand"
-  /\ UNCHANGED <<files, dir, tgt, row, before, replay, hidden, held, full, stops, usr, goal, guest, tenant, look>>
+  /\ UNCHANGED <<files, dir, tgt, row, before, replay, hidden, held, full, stops, usr, goal, guest, tenant, look, below>>
 Intend2 ==
   /\ pc = "intend2"
   /\ \/ /\ ~full /\ pc' = "hand"
@@ -245,7 +272,7 @@ Intend2 ==
      \/ /\ full \/ Tight
         /\ pc' = "idle" /\ UNCHANGED <<j1, rep, home>>
         /\ j2' = IF full THEN j2 ELSE "none"
-  /\ UNCHANGED <<files, dir, tgt, row, saved, before, replay, hidden, held, full, stops, usr, goal, guest, tenant, look>>
+  /\ UNCHANGED <<files, dir, tgt, row, saved, before, replay, hidden, held, full, stops, usr, goal, guest, tenant, look, below>>
 
 Aside ==
   /\ pc = "aside"
@@ -320,7 +347,7 @@ Drop ==
   /\ row' = IF full THEN row ELSE [row EXCEPT ![N] = Mark]
   /\ rep' = (rep /\ full)
   /\ pc' = IF full THEN "idle" ELSE "commit"
-  /\ UNCHANGED <<files, j1, j2, saved, before, replay, hidden, held, full, stops, usr, home, goal, guest, tenant, look>>
+  /\ UNCHANGED <<files, j1, j2, saved, before, replay, hidden, held, full, stops, usr, home, goal, guest, tenant, look, below>>
 
 Commit ==
   /\ pc \in {"commit", "commit2"}
@@ -366,7 +393,7 @@ Clean ==
   /\ pc' = After
   /\ replay' = (replay /\ After # "idle")
   /\ tenant' = IF tenant = "theirs" THEN "gone" ELSE tenant
-  /\ UNCHANGED <<held, tgt, j2, saved, before, full, stops, usr, rep, home, goal, guest, look>>
+  /\ UNCHANGED <<held, tgt, j2, saved, before, full, stops, usr, rep, home, goal, guest, look, below>>
 
 Occupied(n) == n \in held \/ (row[n].here /\ ~row[n].vac)
 MovesRows == Occupied(S) /\ ~(FixNumber /\ row[goal].num = "src")
@@ -392,17 +419,17 @@ Hand2 ==
      ELSE IF Taken
      THEN IF goal = O \/ dir[O] \/ O \in hidden \/ full THEN Failed
           ELSE /\ goal' = O /\ rep' = FALSE
-               /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, home, guest, tenant, look>>
+               /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, home, guest, tenant, look, below>>
      ELSE IF rep /\ FixPlace /\ ~Older /\ row[goal].num # "src"
      THEN IF full THEN Failed
           ELSE /\ rep' = FALSE
-               /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, home, goal, guest, tenant, look>>
+               /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, home, goal, guest, tenant, look, below>>
      ELSE IF Removes
      THEN /\ dir' = [dir EXCEPT ![goal] = FALSE] /\ tgt' = "none"
           /\ files' = [files EXCEPT ![goal] = {}]
           /\ guest' = IF guest \in {"theirs", "ours"} THEN "gone" ELSE guest
           /\ row' = IF full THEN row ELSE [row EXCEPT ![goal] = Mark]
-          /\ UNCHANGED <<j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look>>
+          /\ UNCHANGED <<j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look, below>>
      ELSE /\ pc' = "copy2"
           /\ IF Skips(goal) THEN UNCHANGED <<row, held>>
              ELSE /\ ~full /\ held' = held \ {goal, S}
@@ -480,7 +507,7 @@ Chmod == /\ pc = "idle" /\ ~full /\ ~usr /\ row[N].num = "src" /\ ~row[N].vac
          /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, pc, replay, hidden, full, stops, plan>>
 Stop == /\ pc # "start" /\ stops < Stops
         /\ stops' = stops + 1 /\ pc' = "boot" /\ replay' = TRUE /\ hidden' = {} /\ held' = {}
-        /\ full' \in BOOLEAN /\ look' = FALSE
+        /\ full' \in BOOLEAN /\ look' = FALSE /\ below' = {}
         /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, usr, rep, home, goal, guest, tenant>>
 Live(n) == row[n].here /\ ~row[n].vac
 Needed(n) == \/ Live(n) /\ row[n].num = "src"
@@ -494,12 +521,20 @@ Put == /\ Waits /\ guest = "none"
        /\ guest' = IF dir[N] /\ (row[N].num = "src" \/ Mode # "staged") THEN "ours" ELSE "theirs"
        /\ dir' = [dir EXCEPT ![N] = TRUE]
        /\ row' = IF dir[N] THEN row ELSE [row EXCEPT ![N] = Guest]
-       /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look>>
+       /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look, below>>
 PutOld == /\ Waits /\ tenant = "none" /\ Free(O)
           /\ tenant' = "theirs" /\ dir' = [dir EXCEPT ![O] = TRUE] /\ row' = [row EXCEPT ![O] = Guest]
-          /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, guest, look>>
+          /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, guest, look, below>>
+RmOld == /\ ~FixNeeded /\ Waits /\ tenant = "none" /\ dir[O] /\ O \notin hidden /\ dir[T] /\ j1 = "copy" /\ ~row[O].com
+         /\ files' = [files EXCEPT ![O] = {}] /\ dir' = [dir EXCEPT ![O] = FALSE] /\ row' = [row EXCEPT ![O] = Mark]
+         /\ UNCHANGED <<tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, plan>>
 Retry == /\ Retries /\ ~Older /\ pc = "idle" /\ (j1 # "none" \/ j2 # "none") /\ pc' = "boot" /\ replay' = TRUE /\ look' \in BOOLEAN
-         /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, held, full, stops, usr, rep, home, goal, guest, tenant>>
+         /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, held, full, stops, usr, rep, home, goal, guest, tenant, below>>
+Target(n) ==
+  IF Mode = "swap" THEN n = N /\ j1 = "copy" /\ row[N].num # "src" /\ ~dir[O]
+  ELSE \/ (n = T /\ j1 = "copy" /\ ~row[O].com)
+       \/ (j2 = "copy" /\ row[goal].num = "src" /\ n = S)
+       \/ (j2 = "copy" /\ row[goal].num # "src" /\ n = goal /\ ~home)
 Boot ==
   /\ pc = "boot" /\ Mode # "native"
   /\ LET first == IF j1 = "none" THEN After
@@ -510,13 +545,10 @@ Boot ==
                   ELSE IF row[O].com THEN "release" ELSE "hand"
      IN pc' = first /\ replay' = (first # "idle")
   /\ held' = held \cup
-       {n \in {N, S} : /\ dir[n]
-                       /\ (FixMissing /\ row[n].own = "root") \/ (FixOpen /\ row[n].own = "open")
-                       /\ IF Mode = "swap" THEN n = N /\ j1 = "copy" /\ row[N].num # "src" /\ ~dir[O]
-                          ELSE \/ (n = T /\ j1 = "copy" /\ ~row[O].com)
-                               \/ (j2 = "copy" /\ row[goal].num = "src" /\ n = S)
-                               \/ (j2 = "copy" /\ row[goal].num # "src" /\ n = goal /\ ~home)}
-  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, full, stops, usr, plan>>
+       {n \in {N, S} : /\ dir[n] /\ Target(n)
+                       /\ (FixMissing /\ row[n].own = "root") \/ (FixOpen /\ row[n].own = "open")}
+  /\ below' = IF FixBelow THEN below \cup {n \in {N, S} : Target(n) /\ Lacks(n)} ELSE below
+  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, hidden, full, stops, usr, rep, home, goal, guest, tenant, look>>
 
 Sent == row[N].sent
 NHand ==
@@ -543,7 +575,8 @@ NBack ==
         /\ files' = [files EXCEPT ![O] = Files, ![N] = {}]
         /\ dir' = [dir EXCEPT ![O] = TRUE, ![N] = FALSE]
      \/ pc' = "idle" /\ UNCHANGED <<files, dir>>
-  /\ UNCHANGED <<tgt, row, j1, j2, saved, before, replay, hidden, held, full, stops, usr, plan>>
+  /\ below' = IF FixBelow /\ pc' = "idle" THEN {n \in {N} : Lacks(n)} ELSE below
+  /\ UNCHANGED <<tgt, row, j1, j2, saved, before, replay, hidden, held, full, stops, usr, rep, home, goal, guest, tenant, look>>
 
 Waiting == pc = "idle" /\ files[N] # {} /\ row[N].num # "src"
 NChmod ==
@@ -552,7 +585,7 @@ NChmod ==
   /\ UNCHANGED <<files, dir, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, plan>>
 NInside ==
   /\ Waiting /\ guest = "none" /\ guest' = "inside"
-  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look>>
+  /\ UNCHANGED <<files, dir, tgt, row, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, tenant, look, below>>
 NMake ==
   /\ Waiting /\ tenant = "none" /\ ~full
   /\ tenant' \in {"theirs", "was"}
@@ -560,7 +593,7 @@ NMake ==
   /\ IF tenant' = "was" THEN row' = [row EXCEPT ![O] = None]
      ELSE \E like \in BOOLEAN :
             row' = [row EXCEPT ![O] = IF like THEN [Guest EXCEPT !.num = "src", !.links = TRUE] ELSE Guest]
-  /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, guest, look>>
+  /\ UNCHANGED <<files, tgt, j1, j2, saved, before, pc, replay, hidden, held, full, stops, usr, rep, home, goal, guest, look, below>>
 NAgain ==
   /\ Waiting /\ Sent /\ ~FixBusy
   /\ row' = [row EXCEPT ![N].sent = FALSE]
@@ -583,13 +616,14 @@ NBoot ==
         /\ guest' = (IF guest = "inside" THEN "gone" ELSE guest)
         /\ tenant' = (IF tenant = "theirs" THEN "gone" ELSE tenant)
      \/ /\ files[N] # {} /\ Sent /\ ~dir[O] /\ row' \in Lost /\ saved' = "older" /\ UNCHANGED <<guest, tenant>>
+  /\ below' = IF FixBelow THEN {n \in {N} : Lacks(n) /\ row'[n].sent} ELSE below
   /\ UNCHANGED <<files, dir, tgt, j1, j2, before, hidden, held, full, stops, usr, rep, home, goal, look>>
 Natives == Mode = "native" /\ (NHand \/ NMove \/ NCommit \/ NBack \/ NChmod \/ NInside \/ NMake \/ NAgain \/ NBoot)
 
 Next == \/ Natives \/ Intend \/ Intend2 \/ Aside \/ Hand \/ HandFail \/ Copy \/ CopyFail \/ Back \/ TakeBack \/ Retire
         \/ Drop \/ Commit \/ CommitHeld \/ CommitRefused \/ Again \/ Release \/ Clean \/ Hand2 \/ Hand2Fail \/ Copy2 \/ Copy2Fail \/ Mark2 \/ Release2
         \/ Clean2 \/ Place \/ PlaceFail \/ CommitSwap \/ CleanSwap \/ UnSwap
-        \/ Fill \/ Room \/ Chmod \/ Put \/ PutOld \/ Stop \/ Retry \/ Boot
+        \/ Fill \/ Room \/ Chmod \/ Put \/ PutOld \/ RmOld \/ Stop \/ Retry \/ Boot
 
 Spec == Init /\ [][Next]_vars
 
@@ -598,6 +632,10 @@ Private == (~replay /\ ~Older) =>
              /\ \A n \in {N, S} :
                    (files[n] # {} /\ n \notin hidden) => View(n) \in {Own(n), "closed"}
              /\ (row[O].com /\ files[O] # {} /\ O \notin hidden) => row[O].own \in {"src", "closed"}
+
+Below == (~replay /\ ~Older /\ pc = "idle") =>
+           /\ row[O].com => files[O] = {} \/ O \in hidden
+           /\ (Lacks(N) /\ N \notin hidden \cup held /\ (Mode = "native" => Sent)) => N \in below
 
 AsBefore == /\ files[O] = Files /\ row[O] = Real /\ files[N] = {}
             /\ \/ dir[N] /\ guest = "theirs"

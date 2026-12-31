@@ -230,17 +230,18 @@ const fullAfterMove = (meta) => {
 for (const [where, route] of ROUTES.filter(([, { moves }]) => moves !== 'all'))
   for (const [target, existing] of TARGETS)
     for (const [store, open] of Object.entries(STORES))
-      test(`the old name of a folder with files of others that is renamed to ${target} is closed to everybody when the store refuses everything once the metadata has moved, and a later start removes it: ${where}, ${store}`, async (t) => {
+      test(`the old name of a folder with files of others that is renamed to ${target} is gone when the store refuses everything once the metadata has moved, and closed to everybody for a tab that has not looked yet, until a later start removes it: ${where}, ${store}`, async (t) => {
         const { meta, start } = await prepared(t, route, existing, { meta: await open(t) });
         const fs = start(fullAfterMove(meta));
         const { ino } = await fs.stat('/srv/old');
         await assert.rejects(fs.rename('/srv/old', '/srv/new'), { code: 'ENOSPC' });
-        const seen = route.channel ? [fs, start(guarded(meta, refuse))] : [fs];
-        for (const each of seen) {
-          await each.exists('/srv');
-          assert.equal(await rights(each, '/srv/old'), LEFT);
-          assert.equal(await each.exists('/srv/old/open/theirs'), route.moves === 'none');
-        }
+        await fs.exists('/srv');
+        assert.equal(await rights(fs, '/srv/old'), undefined);
+        assert.ok(!(await fs.readdir('/srv')).includes('old'));
+        await assert.rejects(fs.mkdir('/srv/old'), { code: 'ENOSPC' });
+        const other = start(guarded(meta, refuse));
+        assert.equal(await rights(other, '/srv/old'), LEFT);
+        assert.equal(await other.exists('/srv/old/open/theirs'), route.moves === 'none');
 
         const full = start(guarded(meta, refuse));
         await full.reconcile();
@@ -258,14 +259,14 @@ for (const [below, hide, mode] of [
   ['a private file of its owner', true, 0o700],
   ['only files that everybody may read', false, 0o755],
 ])
-  test(`the old name of a public folder with ${below} is ${mode.toString(8)} when the store refuses everything once the metadata has moved`, async (t) => {
+  test(`the old name of a public folder with ${below} is gone when the store refuses everything once the metadata has moved, and ${mode.toString(8)} for a tab that has not looked yet`, async (t) => {
     const { meta, start, fs: first } = await prepared(t, ROUTES[2][1], false);
     await first.mkdir('/srv/public', { owner: { ...ALICE, mode: 0o755 } });
     await first.writeFile('/srv/public/f', 'x', { ...ALICE, mode: hide ? 0o600 : 0o644 });
     const fs = start(fullAfterMove(meta));
     await assert.rejects(fs.rename('/srv/public', '/srv/moved'), { code: 'ENOSPC' });
-    assert.equal(await fs.readFile('/srv/public/f'), 'x');
-    assert.equal(await rights(fs, '/srv/public'), `1000:1000 ${mode.toString(8)}`);
+    assert.equal(await rights(fs, '/srv/public'), undefined);
+    assert.equal(await rights(start(), '/srv/public'), `1000:1000 ${mode.toString(8)}`);
     assert.equal(await rights(fs, '/srv/moved/f'), `1000:1000 ${hide ? 600 : 644}`);
     const later = start();
     await later.reconcile();

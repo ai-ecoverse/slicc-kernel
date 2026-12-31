@@ -41,8 +41,8 @@
      UStart/UEnd   writeFile or rm by name from a program: gate.enter, reservedOp(), the call. For
                    the reserved name reservedOp retries (retrySource: cleanSource() for a cleanup
                    record, one attempt in flight; a nudge of a deferred replay; or the reservation
-                   dropped when the record has no cleanup phase), and the call is EBUSY while the
-                   name stays reserved; for the other name it drops a reservation whose record has
+                   dropped when the record has no cleanup phase), and the call is EBUSY (or
+                   ENOSPC, if the last try found no room: refusal) while the name stays reserved; for the other name it drops a reservation whose record has
                    no cleanup phase and no retry
      WOpen/WClose  a write session on the file, opened at "old" before the rename, and its close
      Crash         the kernel stops: its memory and calls go, OPFS and the meta store stay
@@ -129,8 +129,8 @@
    Code (compared with this model; `npm run models -- --stamp RenameJournal` after comparing again):
      src/fs/opfs.ts OpfsFs.privateOp d5741eaf
      src/fs/opfs.ts OpfsFs.usePrivateCopy 8736f574
-     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
-     src/fs/opfs.ts OpfsFs.privateCopy 97dae84c
+     src/fs/opfs.ts OpfsFs.moveTo d0aa207d
+     src/fs/opfs.ts OpfsFs.privateCopy 3305e19f
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.ownCommit 0774ed9d
      src/fs/opfs.ts OpfsFs.ownCleanup 261d07ef
@@ -141,15 +141,15 @@
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.duplicate fa37f0d9
      src/fs/opfs.ts OpfsFs.copyBytes 0c6a6240
-     src/fs/opfs.ts OpfsFs.deferReplay 34689f5e
+     src/fs/opfs.ts OpfsFs.deferReplay 63dc52ca
      src/fs/opfs.ts OpfsFs.nudgeReplay 721d1f0e
      src/fs/opfs.ts OpfsFs.retrySource 199dc525
      src/fs/opfs.ts OpfsFs.syncSourceReservation d5f850c4
-     src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
+     src/fs/opfs.ts OpfsFs.reservedOp 2e58ec75
      src/fs/opfs.ts OpfsFs.intend e5bc16e5
      src/fs/opfs.ts OpfsFs.finishRenames 8a7725bd
      src/fs/opfs.ts OpfsFs.replayWithLock 5362b0b7
-     src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
+     src/fs/opfs.ts OpfsFs.finishRename f70a382e
      src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.reconcile e710b8b9

@@ -72,11 +72,19 @@ async function cutAt(all, write) {
     })
   );
   await fs.rename('/srv/old', '/srv/new').catch((err) => assert.equal(err.code, 'ENOSPC'));
-  full = false;
+  const allow = () => {
+    full = false;
+  };
   const there = new Set(await Array.fromAsync(srv.keys()));
   const free = ['old', 'new'].filter((name) => !there.has(name));
-  return { fs, reached: writes >= write, free, left: (await journal(meta)).length > 0 };
+  return { fs, allow, reached: writes >= write, free, left: (await journal(meta)).length > 0 };
 }
+
+const TAKEN = ['EEXIST', 'EISDIR', 'ENOTEMPTY'];
+const ROOMS = [false, true].flatMap((started) => [
+  [started, false],
+  [started, true],
+]);
 
 const JOURNALED = ROUTES.flatMap(([where, route]) =>
   TARGETS.filter(([, existing]) => journaled(route, existing)).map(([target, existing]) => [
@@ -90,18 +98,18 @@ for (const [how, route, existing] of JOURNALED)
   for (const [what, { make, kept }] of Object.entries(MAKES))
     test(`the symlinks, owners and modes of a folder whose rename was refused part way stay with it when a program makes one of its names again, as ${what}, renamed to ${how}`, async (t) => {
       clock(t);
-      let busy = 0;
+      const codes = new Set();
       for (let write = 1, hit = true; hit; write++) {
         assert.ok(write < 60);
         for (const name of ['old', 'new'])
-          for (const started of [false, true]) {
+          for (const [started, room] of ROOMS) {
             const all = await prepared(t, route, { existing });
             const { srv, meta, start, ino } = all;
             const cut = await cutAt(all, write);
             hit = cut.reached;
             if (!cut.left || !cut.free.includes(name)) continue;
-            const when = `write ${write}, ${name}${started ? ', after a refused start' : ''}`;
-            let fs = cut.fs;
+            const when = `write ${write}, ${name}${started ? ', after a refused start' : ''}${room ? ', with room again' : ''}`;
+            let { fs, allow } = cut;
             if (started) {
               let full = true;
               fs = start(
@@ -110,15 +118,20 @@ for (const [how, route, existing] of JOURNALED)
                 })
               );
               await fs.reconcile();
-              full = false;
+              allow = () => {
+                full = false;
+              };
             }
+            if (room) allow();
             const at = `/srv/${name}`;
             const code = await make(fs, at).then(
               () => 'made',
               (err) => err.code ?? err
             );
-            assert.ok(['made', 'EBUSY'].includes(code), `${when}: ${code}`);
-            if (code === 'EBUSY') busy++;
+            const right = room ? ['made', ...(name === 'new' ? TAKEN : [])] : ['ENOSPC'];
+            assert.ok(right.includes(code), `${when}: ${code}`);
+            codes.add(code);
+            allow();
             await allThere(srv, when);
             await due(meta);
             const later = start();
@@ -128,12 +141,12 @@ for (const [how, route, existing] of JOURNALED)
             assert.deepEqual(await journal(meta), [], when);
           }
       }
-      assert.ok(busy > 0);
+      assert.ok(codes.has('ENOSPC') && codes.size > 1, String([...codes]));
     });
 
 for (const [how, route, existing] of JOURNALED.filter(([, { moves }]) => moves === 'all'))
-  test(`a program that made one of the names again too early makes it once there has been room for a few seconds, and the rename is finished by then: ${how}`, async (t) => {
-    const { skip } = clock(t);
+  test(`a program that can't make one of the names again without room makes it as soon as there is room, and the rename is finished by then: ${how}`, async (t) => {
+    clock(t);
     let tried = 0;
     for (let write = 1, hit = true; hit; write++) {
       const all = await prepared(t, route, { existing });
@@ -145,13 +158,14 @@ for (const [how, route, existing] of JOURNALED.filter(([, { moves }]) => moves =
         () => 'made',
         (err) => err.code
       );
-      if (first === 'made') continue;
       tried++;
-      assert.equal(first, 'EBUSY');
-      skip(3000);
+      assert.equal(first, 'ENOSPC');
+      cut.allow();
       await cut.fs.mkdir('/srv/old', BOBS);
       await whole(cut.fs, '/srv/new', ino);
       assert.deepEqual(await cut.fs.readdir('/srv/old'), []);
+      await due(meta);
+      await all.start().reconcile();
       assert.deepEqual(await journal(meta), []);
     }
     assert.ok(tried > 0);

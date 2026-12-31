@@ -228,9 +228,16 @@ const MAKE_TRIES = 5;
 const RECORD_TRIES = 8;
 const TRY_WAIT_MS = 1000;
 const TRY_AGAIN_SHARE = 10;
+const CLEAR_WAIT_MS = 10_000;
 type RenameRecord = NonNullable<MetaEntry['rename']>;
 type ReplayWait = NonNullable<RenameRecord['retry']>;
 type LeftRename = MetaEntry & { rename: RenameRecord };
+type Leg = Pick<RenameRecord, 'from' | 'to'>;
+function noRoom(err: unknown): boolean {
+  const { code, name } = (err ?? {}) as { code?: unknown; name?: unknown };
+  return code === 'ENOSPC' || name === 'QuotaExceededError';
+}
+
 function waitingToReplay(wait: ReplayWait) {
   const left = wait.until - Date.now();
   return left > 0 && left <= MAX_REPLAY_BACKOFF_MS;
@@ -1897,7 +1904,9 @@ export class OpfsFs implements KernelFs {
   private async mayMake(path: string, code?: 'ENOENT'): Promise<void> {
     await this.movedOff(path);
     this.refuseName(path, code);
-    if ((await this.temporary(path)) || (await this.awaited(path))) throw fsError('EBUSY', path);
+    if ((await this.temporary(path)) || (await this.sentFrom(path))) throw fsError('EBUSY', path);
+    const intent = await this.awaitedBy(path);
+    if (intent !== undefined) throw this.refusal(intent, path);
   }
 
   private refuse(path: string, holding = false): void {
@@ -2870,16 +2879,15 @@ export class OpfsFs implements KernelFs {
     return false;
   }
 
-  private async awaited(path: string): Promise<boolean> {
-    if (await this.sentFrom(path)) return true;
-    if (!this.failedHere(path) && !this.deferred(path)) return false;
-    if (await this.swapEntry(path)) return false;
+  private async awaitedBy(path: string): Promise<string | undefined> {
+    if (!this.failedHere(path) && !this.deferred(path)) return undefined;
+    if (await this.swapEntry(path)) return undefined;
     const records = await this.meta.under(RENAMES);
     this.forgetFinished(records);
     const left = records.filter(({ rename }) => rename && unfinishedAt(rename, path));
     const [entry] = await this.meta.get([path]);
     const ino = entry?.vacated ? undefined : entry?.ino;
-    return left.some(({ rename }) => takesWhatIsAt(rename as RenameRecord, path, ino));
+    return left.find(({ rename }) => takesWhatIsAt(rename as RenameRecord, path, ino))?.path;
   }
 
   private linkStat(entry: MetaEntry): FsStat {
@@ -4438,6 +4446,8 @@ export class OpfsFs implements KernelFs {
     const sourceStat = await this.describe(source);
     if (sourceStat.isDirectory && within(destination, source.path)) throw fsError('EINVAL', to);
     await this.refuseUnfinished(source.path, destination, sourceStat.ino);
+    await this.refuseNeeded(source.path, destination);
+    if (sourceStat.isDirectory) await this.storeHeld(source.path);
     const target = await this.exactly(() => this.locate(destination, false)).catch((err) => {
       if (missing(err)) return null;
       throw err;
@@ -4509,7 +4519,11 @@ export class OpfsFs implements KernelFs {
         throw err;
       });
       const uids = sourceStat.isDirectory ? undefined : [sourceStat.uid, targetStat?.uid];
-      const settle = () => settling(copies, first, second);
+      const settle = () =>
+        settling(copies, first, second).catch(async (err) => {
+          await this.holdLeft([first, second], err).catch(nothing);
+          throw err;
+        });
       await this.moving(uids, () => (copying ? settle() : this.moveOff(source.path, settle)));
       await this.restamp(destination, copies);
       this.changed(source.path, destination);
@@ -5137,6 +5151,9 @@ export class OpfsFs implements KernelFs {
           new Copies(this.meta, intent),
           emptyBackup
         );
+      }).catch(async (err) => {
+        await this.holdLeft([intent], err).catch(nothing);
+        throw err;
       });
       if (swapped) return;
     }
@@ -5209,7 +5226,11 @@ export class OpfsFs implements KernelFs {
       await record?.undone();
       throw translate(err, to, 'write');
     }
-    if (directory) await this.commitPrivateCopy(source.path, to, root, intent, copies);
+    if (directory)
+      await this.commitPrivateCopy(source.path, to, root, intent, copies).catch(async (err) => {
+        await this.holdLeft([intent], err).catch(nothing);
+        throw err;
+      });
     else await this.commitPrivateFile(source.path, to, root, intent, copies, given?.refused);
   }
 
@@ -5412,7 +5433,7 @@ export class OpfsFs implements KernelFs {
     const given = await this.handRights(from, to, root, undefined, { ino });
     const refused = async () => {
       if (await this.moveBack(from, to, given.started)) await given.undo().catch(nothing);
-      else this.foldersSent.set(from, to);
+      else await this.holdSent(from, to, root).catch(nothing);
     };
     return { ...given, refused };
   }
@@ -5693,6 +5714,127 @@ export class OpfsFs implements KernelFs {
     const rows = await this.meta.get(handed.map(({ path }) => path));
     const stored = rows[handed.findIndex(({ path }) => path === target)];
     if (leavesOpen(target, handed, stored) && !rows.every(hasRights)) this.holdRights(handed, rows);
+    else this.holdBelow(target, handed, rows);
+  }
+
+  private holdBelow(
+    top: string,
+    handed: readonly Handed[],
+    rows: ReadonlyArray<MetaEntry | undefined>
+  ): void {
+    const lacks = (i: number) => handed[i]?.path !== top && !hasRights(rows[i]);
+    this.holdRights(
+      handed.filter((_, i) => lacks(i)),
+      rows.filter((_, i) => lacks(i))
+    );
+  }
+
+  private async holdSent(from: string, to: string, root: RenameRoot): Promise<void> {
+    this.foldersSent.set(from, to);
+    const handed = await this.handedTree(from, to, root);
+    this.holdBelow(to, handed, await this.meta.get(handed.map(({ path }) => path)));
+  }
+
+  private async holdLeft(intents: ReadonlyArray<string | undefined>, err: unknown): Promise<void> {
+    for (const intent of intents) {
+      if (intent) this.leftFor(intent, err);
+      const [entry] = intent ? await this.recoveryRead([intent]) : [];
+      const rename = entry?.rename;
+      if (!intent || !rename) continue;
+      await this.holdMissing(rename);
+      const wait = { delay: SOURCE_BACKOFF_MS, until: Date.now() + SOURCE_BACKOFF_MS };
+      if (await this.rowsMoved(intent, rename)) this.holdReplay(intent, rename, wait);
+    }
+  }
+
+  private async rowsMoved(intent: string, { from }: RenameRecord): Promise<boolean> {
+    const [mark] = await this.recoveryRead([from]);
+    return mark?.vacated === true && mark.copyCommit?.intent === intent;
+  }
+
+  private async storeHeld(tree: string): Promise<void> {
+    const held = this.kept.heldUnder(tree);
+    if (held.length > 0) await this.batched(held.map((path) => ({ path, change: (row) => row })));
+  }
+
+  private readonly roomless = new Set<string>();
+
+  private leftFor(intent: string, err: unknown): void {
+    if (noRoom(err)) this.roomless.add(intent);
+    else this.roomless.delete(intent);
+  }
+
+  private refusal(intent: string, path: string): Error {
+    return fsError(!this.trying && this.roomless.has(intent) ? 'ENOSPC' : 'EBUSY', path);
+  }
+
+  async clearWay(name: string, args: unknown[]): Promise<void> {
+    const paths = namedBy(name, args);
+    const real = await Promise.all(paths.map((path) => this.namedAt(path)));
+    const blocked = () => this.inTheWay(name, paths, real);
+    const waits = async () =>
+      (await Promise.all(real.map((at) => this.awaitedBy(at)))).some(Boolean);
+    const again = name === 'rename' && this.leftMove(args) !== undefined;
+    if (!again && !(await blocked()) && !(await waits())) return;
+    const { ended, took } = this.tried;
+    if (this.trying || Date.now() - ended >= Math.min(TRY_AGAIN_MS, took)) {
+      await this.trial(CLEAR_WAIT_MS);
+      this.forgetFinished(await this.meta.under(RENAMES));
+    }
+    const still = await blocked();
+    if (still) throw this.refusal(still.intent, still.path);
+  }
+
+  private async inTheWay(name: string, paths: string[], real: string[]) {
+    const removes = REMOVALS.has(name);
+    for (const [intent, { from }] of this.stalled)
+      if (paths.some((at) => within(at, from) || (removes && within(from, at))))
+        return { intent, path: from };
+    const intent = removes ? await this.neededBy(real[0] as string, real[1]) : undefined;
+    return intent === undefined ? undefined : { intent, path: paths[0] as string };
+  }
+
+  leftMove(args: unknown[]): Leg | undefined {
+    const [source, target] = namedBy('rename', args) as [string, string];
+    const left = [...this.stalled.values(), ...this.behind.values()].map(
+      ({ from, to, home = from }) => ({ from: home, to })
+    );
+    for (const [from, { to }] of this.unfinished) left.push({ from, to });
+    return left.find(
+      ({ from, to }) => from === source && [to, resolvePath(to, baseOf(from))].includes(target)
+    );
+  }
+
+  async finishedMeanwhile({ from, to }: Leg): Promise<boolean> {
+    if (!this.tried.done.some((leg) => leg.from === from && leg.to === to)) return false;
+    return !(await this.swapEntry(from));
+  }
+
+  private async namedAt(path: string): Promise<string> {
+    const parent = await this.locate(parentOf(path), true).catch(nothing);
+    return parent ? resolvePath(parent.path, baseOf(path)) : path;
+  }
+
+  private async refuseNeeded(path: string, onto: string): Promise<void> {
+    const intent = await this.neededBy(path, onto);
+    if (intent !== undefined) throw this.refusal(intent, path);
+  }
+
+  private async neededBy(path: string, onto = path): Promise<string | undefined> {
+    const near = (from: string) => [path, onto].some((at) => within(at, from) || within(from, at));
+    const known = [...this.unfinished].map(([from, { to }]) => ({ from, to }));
+    known.push(...this.stalled.values(), ...this.behind.values());
+    if (!known.some(({ from, to }) => near(from) || within(path, to))) return undefined;
+    const records = await this.meta.under(RENAMES);
+    this.forgetFinished(records);
+    for (const { path: intent, rename } of records) {
+      if (!rename || rename.sourceCleanup !== undefined) continue;
+      const { from, to, home } = rename;
+      if (!near(from) && !(home !== undefined && within(path, to))) continue;
+      if (await this.rowsMoved(intent, rename)) continue;
+      if ((await this.swapEntry(from)) && (await this.swapEntry(to))) return intent;
+    }
+    return undefined;
   }
 
   private async returnRights(from: string, to: string, root: RenameRoot, replaced: Rights) {
@@ -5863,6 +6005,7 @@ export class OpfsFs implements KernelFs {
   private async deferReplay(entry: MetaEntry, err: unknown) {
     const r = entry.rename;
     if (!r) return;
+    this.leftFor(entry.path, err);
     const previous = this.replayWait(entry.path, r);
     const delay = Math.min(
       MAX_REPLAY_BACKOFF_MS,
@@ -5907,6 +6050,7 @@ export class OpfsFs implements KernelFs {
 
   private tryAfter = 0;
   private trying: Promise<void> | undefined;
+  private tried = { ended: Number.NEGATIVE_INFINITY, took: 0, done: [] as Leg[] };
 
   renamesLeft(): boolean {
     return this.unfinished.size > 0 || this.stalled.size > 0 || this.behind.size > 0;
@@ -5918,13 +6062,15 @@ export class OpfsFs implements KernelFs {
     const near = (at: string) =>
       paths.some((path) => within(path, at) || (listing && path === parentOf(at)));
     if (![...this.namesLeft()].some(near)) return;
-    if (!this.trying && Date.now() >= this.tryAfter)
-      this.trying = this.finishLeft().finally(() => {
-        this.trying = undefined;
-      });
-    if (!this.trying) return;
+    if (this.trying || Date.now() >= this.tryAfter) await this.trial(TRY_WAIT_MS);
+  }
+
+  private async trial(ms: number): Promise<void> {
+    this.trying ??= this.finishLeft().finally(() => {
+      this.trying = undefined;
+    });
     const { promise, resolve } = Promise.withResolvers<void>();
-    const timer = setTimeout(resolve, TRY_WAIT_MS);
+    const timer = setTimeout(resolve, ms);
     await Promise.race([this.trying, promise]);
     clearTimeout(timer);
   }
@@ -5938,6 +6084,7 @@ export class OpfsFs implements KernelFs {
   private async finishLeft(): Promise<void> {
     const began = Date.now();
     const failed = new Map(this.unfinished);
+    const done: Leg[] = [];
     try {
       const records = await this.meta.under(RENAMES);
       this.forgetFinished(records);
@@ -5949,13 +6096,17 @@ export class OpfsFs implements KernelFs {
       const renames = records.filter((entry): entry is LeftRename => entry.rename !== undefined);
       const left = Map.groupBy(renames.filter(known).sort(byIntent), sourceOf);
       for (const [source, steps] of left)
-        if (!(await this.finishAgain(source, steps))) failed.delete(source);
+        if (await this.finishAgain(source, steps))
+          done.push({ from: source, to: (steps.at(-1) as LeftRename).rename.to });
+        else failed.delete(source);
       for (const [from, seen] of failed)
         if (this.unfinished.get(from) === seen) this.unfinished.delete(from);
     } catch {
     } finally {
-      const now = Date.now();
-      this.tryAfter = now + Math.max(TRY_AGAIN_MS, TRY_AGAIN_SHARE * (now - began));
+      const ended = Date.now();
+      const took = ended - began;
+      this.tried = { ended, took, done };
+      this.tryAfter = ended + Math.max(TRY_AGAIN_MS, TRY_AGAIN_SHARE * took);
     }
   }
 
@@ -5971,7 +6122,11 @@ export class OpfsFs implements KernelFs {
       await gate.exclusive(new PrivatePaths([source, to], false, true), replay);
       gate.moved(source, to);
       return true;
-    } catch {
+    } catch (err) {
+      await this.holdLeft(
+        steps.map(({ path }) => path),
+        err
+      ).catch(nothing);
       for (const { path, rename } of steps)
         if (rename.home !== undefined && !this.stalled.has(path)) this.behind.set(path, rename);
       return false;
@@ -6087,7 +6242,7 @@ export class OpfsFs implements KernelFs {
       ) {
         deadline ??= performance.now() + SOURCE_RETRY_MS;
         if (await this.retrySource(intent, source, !attempted, deadline)) attempted = true;
-        if (this.pendingSources.has(intent)) throw fsError('EBUSY', source);
+        if (this.pendingSources.has(intent)) throw this.refusal(intent, source);
       } else {
         const [entry] = await this.meta.under(intent);
         if (entry?.rename?.sourceCleanup === undefined && !this.replayWait(intent, entry?.rename))
@@ -6102,12 +6257,13 @@ export class OpfsFs implements KernelFs {
         intent !== this.recoveringIntent &&
         (within(path, source) || (ancestor && within(source, path)))
       )
-        return source;
+        return intent;
     return undefined;
   }
 
   private reserveWrite(path: string, ancestor = false): void {
-    if (this.sourceReservation(path, ancestor)) throw fsError('EBUSY', path);
+    const intent = this.sourceReservation(path, ancestor);
+    if (intent !== undefined) throw this.refusal(intent, path);
   }
 
   private readonly renamingDirs = new Set<DirRename>();
@@ -6177,7 +6333,8 @@ export class OpfsFs implements KernelFs {
     const live = new Set(records.map(({ path }) => path));
     for (const intent of this.stalled.keys())
       if (!live.has(intent)) this.syncSourceReservation(intent);
-    for (const intent of this.behind.keys()) if (!live.has(intent)) this.behind.delete(intent);
+    for (const left of [this.behind, this.roomless])
+      for (const intent of left.keys()) if (!live.has(intent)) left.delete(intent);
   }
 
   private async finishRenames(orphaned = false, pass?: OrphanPass): Promise<number> {
@@ -6656,6 +6813,7 @@ export class OpfsFs implements KernelFs {
       await this.replayIntent(entry.path);
     } catch (err) {
       const [current] = await this.meta.under(entry.path).catch(() => []);
+      if (current?.rename) await this.holdMissing(current.rename).catch(nothing);
       await this.deferReplay(current?.rename ? current : entry, err);
     }
   }
@@ -6668,7 +6826,10 @@ export class OpfsFs implements KernelFs {
     }
     await this.holdMissing(current.rename);
     this.behind.delete(intent);
-    if (this.earlierReplay(intent, current.rename)) {
+    if (
+      !(await this.rowsMoved(intent, current.rename)) &&
+      this.earlierReplay(intent, current.rename)
+    ) {
       this.behind.set(intent, current.rename);
       return;
     }
@@ -7373,9 +7534,10 @@ export class OpfsFs implements KernelFs {
     const until = performance.now() + LATE_MOVE_MS;
     for (const entry of entries) {
       const arriving = entry.arriving as Arriving;
-      await this.finishArrival(entry, arriving, until).catch(() => {
+      await this.finishArrival(entry, arriving, until).catch(async () => {
         waiting.add(entry.path).add(arriving.from);
-        if (arriving.folder) this.foldersSent.set(arriving.from, entry.path);
+        const { from, ino, folder } = arriving;
+        if (folder) await this.holdSent(from, entry.path, { ino, ...folder.owner }).catch(nothing);
       });
     }
     if (entries.length > 0) {
@@ -7733,6 +7895,7 @@ const WRITES = [
   proto.createExclusive = async function (this: OpfsFs, ...args: unknown[]) {
     if (this.renamesLeft()) await this.tryAgain('createExclusive', args);
     await this.recordFirst('createExclusive', args);
+    if (this.renamesLeft()) await this.clearWay('createExclusive', args);
     return this.creationOp('createExclusive', args, inner).catch((err: unknown) => {
       throw this.failed(err, args[0], 'write');
     });
@@ -7751,8 +7914,11 @@ for (const [names, op] of [
     const inner = proto[name] as (...args: unknown[]) => Promise<unknown>;
     const dispatch = async function (this: OpfsFs, ...args: unknown[]) {
       try {
+        const again = name === 'rename' ? this.leftMove(args) : undefined;
         if (this.renamesLeft()) await this.tryAgain(name, args);
         if (op === 'write') await this.recordFirst(name, args);
+        if (op === 'write' && this.renamesLeft()) await this.clearWay(name, args);
+        if (again && (await this.finishedMeanwhile(again))) return undefined;
         if (name === 'copyFile' && (args[2] as CopyOptions).exclusive)
           return await this.creationOp(name, args, inner);
         if (name === 'mkdir') {

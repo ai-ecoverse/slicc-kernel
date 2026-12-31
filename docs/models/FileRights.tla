@@ -95,7 +95,7 @@
      src/fs/handed-rights.ts stillGiven b234da0e
      src/fs/handed-rights.ts withRights 54126db9
      src/fs/opfs.ts occupied 896979f5
-     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
+     src/fs/opfs.ts OpfsFs.moveTo d0aa207d
      src/fs/opfs.ts OpfsFs.handFile dfe31ab7
      src/fs/opfs.ts OpfsFs.holdGiven d8bcf671
      src/fs/opfs.ts OpfsFs.toldApart e5c22c7c
@@ -107,12 +107,12 @@
      src/fs/opfs.ts OpfsFs.prepareCreation d23f17ac
      src/fs/opfs.ts startedWith 132c1cbf
      src/fs/opfs.ts newRecord e8c9eb30
-     src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
+     src/fs/opfs.ts OpfsFs.privateCopied 244d3a7e
      src/fs/opfs.ts OpfsFs.commitPrivateFile 6524b9ed
      src/fs/opfs.ts OpfsFs.resumeCopiedTree c6b99be4
      src/fs/opfs.ts OpfsFs.cleanSource 2579776e
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
-     src/fs/opfs.ts OpfsFs.finishArrivals a387effc
+     src/fs/opfs.ts OpfsFs.finishArrivals 6e321a3c
      src/fs/opfs.ts OpfsFs.finishArrival 48b13772
      src/fs/opfs.ts OpfsFs.landed 33617a53
      src/fs/opfs.ts OpfsFs.takenBack 274f23a1

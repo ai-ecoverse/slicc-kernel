@@ -94,7 +94,7 @@
 
    Code (compared with this model; `npm run models -- --stamp PickedRename` after comparing again):
      src/fs/opfs.ts OpfsFs.recordedCopy 4886272e
-     src/fs/opfs.ts OpfsFs.privateCopied 7d12d820
+     src/fs/opfs.ts OpfsFs.privateCopied 244d3a7e
      src/mount/picked-rename.ts PickedRenames.recordCopy 589d0d1b
      src/mount/picked-rename.ts PickedRenames.respell ddc4a434
      src/mount/picked-rename.ts PickedRenames.recover 9dac8ef5
