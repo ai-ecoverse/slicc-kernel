@@ -134,7 +134,8 @@ async function prepared(t, options) {
   return { root, meta, start, as, programs, names: Object.keys(programs), ok };
 }
 
-async function fails(name, { status, stdout, stderr }, said = /No space left on device/) {
+const NO_SPACE = /No space left on device/;
+async function fails(name, { status, stdout, stderr }, said = NO_SPACE) {
   if (name === 'mv') assert.match(stderr, said);
   else if (name === 'wasi') assert.equal(status, WASI_ENOSPC, stderr);
   else assert.equal(stdout, 'ENOSPC', `${name}: ${stderr}`);
@@ -194,7 +195,7 @@ for (const [host, options] of HOSTS)
     meta.full = true;
     for (const [name, argv] of Object.entries(programs)) {
       const r = await as('alice', argv);
-      if (name === 'mv') assert.match(r.stderr, /No space left on device/);
+      if (name === 'mv') assert.match(r.stderr, NO_SPACE);
       else if (name === 'wasi') assert.equal(r.status, WASI_ENOSPC, r.stderr);
       else assert.equal(r.stdout, 'ENOSPC', `${name}: ${r.stderr}`);
     }
@@ -238,7 +239,7 @@ for (const [host, options] of HOSTS)
   });
 
 for (const [host, options] of HOSTS)
-  test(`the old name of a folder that ${host} rename without room for the end of the move is closed, and a later start removes it`, {
+  test(`the old name of a folder that ${host} rename without room for the end of the move is gone, also for a second try, and a later start removes what is left of it`, {
     timeout: 300_000,
     skip: options.blocking === 'async' && !JSPI,
   }, async (t) => {
@@ -254,31 +255,78 @@ for (const [host, options] of HOSTS)
     assert.deepEqual(made, ok);
 
     meta.late = true;
-    for (const name of names) await fails(name, await programs[name]('/srv'));
-    const seen = await as(
-      'alice',
-      `for n in ${names.join(' ')}; do stat -c '%n %U %a' $n-old $n-new; cat $n-old/key $n-new/key; done`
-    );
-    const expected = names.map((n) => `${n}-old alice 700\n${n}-new alice 755\nsecret\nsecret\n`);
-    assert.deepEqual(seen, { ...ok, stdout: expected.join('') });
-    for (const name of names) {
-      const bob = await as(
-        'bob',
-        `cat ${name}-old/key ${name}-old/open ${name}-new/key; ls ${name}-old`
-      );
-      assert.equal(bob.stdout, '', name);
-      assert.equal(bob.stderr.match(/Permission denied/g)?.length, 4, bob.stderr);
+    const gone = /No space left on device|cannot stat 'mv-old'/;
+    for (const name of names) await fails(name, await programs[name]('/srv'), gone);
+    for (const n of names) {
+      const again = await as('alice', `mv ${n}-old ${n}-new`);
+      assert.match(again.stderr, /cannot stat/, n);
     }
+    const seen = await as('alice', "shopt -s globstar; stat -c '%n %U %a' **; cat *-new/key");
+    const all = names
+      .flatMap((n) => [`${n}-new alice 755`, `${n}-new/key alice 600`, `${n}-new/open alice 644`])
+      .sort();
+    const secrets = names.map(() => 'secret');
+    assert.deepEqual(seen.stdout.trim().split('\n').sort(), [...all, ...secrets].sort());
+    const bob = await as('bob', 'cat *-new/key');
+    assert.equal(bob.stdout, '');
+    assert.equal(bob.stderr.match(/Permission denied/g)?.length, names.length, bob.stderr);
 
     meta.late = false;
     const later = await start();
     const left = await as('alice', "shopt -s globstar; stat -c '%n %U %a' **", '/srv', later);
-    const all = names.flatMap((n) => [
-      `${n}-new alice 755`,
-      `${n}-new/key alice 600`,
-      `${n}-new/open alice 644`,
-    ]);
-    assert.deepEqual(left.stdout.trim().split('\n').sort(), all.sort());
+    assert.deepEqual(left.stdout.trim().split('\n').sort(), all);
+  });
+
+for (const [host, options] of HOSTS)
+  test(`the files of a folder that ${host} rename with little room for its records keep their modes, also when its owner opens it and moves and copies files out of it before the rename is finished`, {
+    timeout: 300_000,
+    skip: options.blocking === 'async' && !JSPI,
+  }, async (t) => {
+    clock(t);
+    const { root, meta, start, as, programs, names, ok } = await prepared(t, options);
+    foldersStay(t, root);
+    const each = names.join(' ');
+    const made = `for n in ${each}; do
+      mkdir $n-other && mkdir -m 755 $n-old && for i in {1..12}; do echo mine > $n-old/f$i; done && chmod 600 $n-old/f* || exit 1
+    done`;
+    assert.deepEqual(await as('alice', made), ok);
+    meta.full = true;
+    for (const name of names) {
+      meta.limit = (await meta.all()).length + 6;
+      await fails(name, await programs[name]('/srv'));
+    }
+    const uses = ['rm -r $n-old', 'mv $n-old $n-new', 'mv -T $n-other $n-old'];
+    for (const use of uses) {
+      const { stderr } = await as('alice', `for n in ${each}; do ${use}; done`);
+      const said = stderr.trim().split('\n');
+      assert.ok(said.length >= names.length, stderr);
+      for (const line of said) assert.match(line, NO_SPACE, use);
+    }
+    meta.full = false;
+    meta.limit = Number.POSITIVE_INFINITY;
+    const opens = `for n in ${each}; do
+      chmod 755 $n-new && mv $n-new/f1 $n-out && cp $n-new/f2 $n-copy || exit 1
+    done`;
+    assert.deepEqual(await as('alice', opens), ok);
+    const look = `for n in ${each}; do stat -c '%U %a' $n-new/f3 $n-out $n-copy; done | sort | uniq -c`;
+    const same = { ...ok, stdout: `${String(3 * names.length).padStart(7)} alice 600\n` };
+    const closed = async (kernel) => {
+      assert.deepEqual(await as('alice', look, '/srv', kernel), same);
+      const read = names.map((n) => `cat ${n}-new/f3 ${n}-out ${n}-copy`).join('; ');
+      const bob = await as('bob', read, '/srv', kernel);
+      assert.equal(bob.stdout, '');
+      assert.equal(bob.stderr.match(/Permission denied/g)?.length, 3 * names.length, bob.stderr);
+    };
+    await closed();
+    assert.deepEqual(await as('alice', `mv ${names[0]}-old ${names[0]}-new && ls`), {
+      ...ok,
+      stdout: names
+        .flatMap((n) => ['copy', 'new', 'other', 'out'].map((end) => `${n}-${end}\n`))
+        .sort()
+        .join(''),
+    });
+    await closed();
+    await closed(await start());
   });
 
 const FINISHES = {
@@ -516,8 +564,6 @@ for (const users of ['report', 'off'])
       }
   });
 
-const WASI_EBUSY = 10;
-
 for (const [host, options] of HOSTS)
   test(`${host} can't make the old name of a folder again while its rename is unfinished, so its symlinks stay with it, and can once there is room`, {
     timeout: 300_000,
@@ -534,17 +580,13 @@ for (const [host, options] of HOSTS)
     assert.deepEqual(made, ok);
     meta.full = true;
     const moved = await as('alice', `for n in ${each}; do mv -T $n-new $n-moved; done`);
-    assert.equal(
-      moved.stderr.match(/No space left on device/g)?.length,
-      names.length,
-      moved.stderr
-    );
+    assert.equal(moved.stderr.match(/No space left/g)?.length, names.length, moved.stderr);
 
     for (const name of names) {
       const { status, stdout, stderr } = await programs[name]('/srv');
-      if (name === 'mv') assert.match(stderr, /busy/);
-      else if (name === 'wasi') assert.equal(status, WASI_EBUSY, stderr);
-      else assert.equal(stdout, 'EBUSY', `${name}: ${stderr}`);
+      if (name === 'mv') assert.match(stderr, NO_SPACE);
+      else if (name === 'wasi') assert.equal(status, WASI_ENOSPC, stderr);
+      else assert.equal(stdout, 'ENOSPC', `${name}: ${stderr}`);
     }
     const others = [
       'mkdir',
@@ -556,7 +598,7 @@ for (const [host, options] of HOSTS)
       'cp mv-old/other',
     ];
     const tried = await as('alice', others.map((make) => `${make} mv-new`).join('\n'));
-    assert.equal(tried.stderr.match(/busy/g)?.length, others.length, tried.stderr);
+    assert.equal(tried.stderr.match(/No space left/g)?.length, others.length, tried.stderr);
 
     meta.full = false;
     for (const name of names)

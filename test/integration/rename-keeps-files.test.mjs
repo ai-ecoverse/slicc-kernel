@@ -238,10 +238,11 @@ for (const [where, route] of SHARED) {
     await due(meta);
     const waits = start();
     await waits.reconcile();
-    delete srv.getDirectoryHandle;
     assert.deepEqual(await waits.readdir('/srv'), []);
-    const claim = waits.mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
-    await assert.rejects(claim, { code: 'EBUSY' });
+    const claim = () => waits.mkdir('/srv/new', { owner: { ...BOB, mode: 0o777 } });
+    await assert.rejects(claim(), { code: 'ENOSPC' });
+    delete srv.getDirectoryHandle;
+    await assert.rejects(claim(), { code: 'EEXIST' });
     assert.equal(await finished(all, 'after a refused mkdir'), 'new');
   });
 }

@@ -105,11 +105,11 @@
      src/fs/opfs.ts newRecord e8c9eb30
      src/fs/opfs.ts OpfsFs.commitHeld d15537fd
      src/fs/opfs.ts OpfsFs.finishArrival 48b13772
-     src/fs/opfs.ts OpfsFs.handFolder e6990ef3
+     src/fs/opfs.ts OpfsFs.handFolder 4fc06158
      src/fs/opfs.ts OpfsFs.finishFolder c9d74f3e
      src/fs/opfs.ts OpfsFs.takeOver c6378076
      src/fs/opfs.ts OpfsFs.land 4003058d
-     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
+     src/fs/opfs.ts OpfsFs.moveTo d0aa207d
      src/fs/opfs.ts OpfsFs.apart ad4b167c
      src/fs/opfs.ts OpfsFs.separateInodes 18fc1a0a
      src/fs/opfs.ts OpfsFs.reconcile e710b8b9

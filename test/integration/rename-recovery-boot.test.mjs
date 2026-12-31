@@ -39,29 +39,29 @@ test('two kernel boots survive a persistently full rename destination without re
     attempts++;
     throw new DOMException('full', 'QuotaExceededError');
   });
-  const boot = async () => {
+  const boot = async (code) => {
     const kernel = await createNodeKernel({ root, meta });
     try {
       assert.equal(new TextDecoder().decode(await kernel.readFile('/healthy')), 'healthy');
       await kernel.writeFile('/unrelated', 'ok');
-      await assert.rejects(kernel.writeFile('/old/new', 'user'), { code: 'EBUSY' });
+      await assert.rejects(kernel.writeFile('/old/new', 'user'), { code });
     } finally {
       kernel.terminate();
     }
   };
-  await boot();
+  await boot('ENOSPC');
   const first = (await meta.get([path]))[0].rename;
   assert.equal(attempts, 1);
   assert.equal(first.retry.delay, 1000);
   assert.deepEqual(await meta.under(next), []);
   assert.ok(first.migration);
   now = first.retry.until;
-  await boot();
+  await boot('ENOSPC');
   assert.equal(attempts, 2);
   const again = (await meta.get([path]))[0].rename;
   assert.deepEqual(again.migration, first.migration);
   assert.equal(again.retry.delay, 2000);
-  await boot();
+  await boot('EBUSY');
   assert.equal(attempts, 2);
   assert.equal(warnings.length, 1);
   const raw = await root.getDirectoryHandle('old');

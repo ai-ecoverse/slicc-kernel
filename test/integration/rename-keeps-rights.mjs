@@ -181,8 +181,8 @@ export async function leaks(root, fs, before) {
 }
 
 export function asOlder(fs) {
-  for (const name of ['temporary', 'awaited'])
-    Object.defineProperty(fs, name, { value: async () => false });
+  for (const name of ['temporary', 'sentFrom', 'awaitedBy', 'clearWay'])
+    Object.defineProperty(fs, name, { value: async () => undefined });
   return fs;
 }
 

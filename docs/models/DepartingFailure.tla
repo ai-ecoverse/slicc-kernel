@@ -16,7 +16,7 @@
    create need not wait here. Defer is the successful recording of the normal
    retry and reservation by finishRename/deferReplay. End releases the pass and wakes its waiters.
    Retry checks again; Claim includes the ordinary reservedOp check.
-   A source still reserved in this bound yields EBUSY. The disjoint copy may fail
+   A source still reserved in this bound yields EBUSY, or ENOSPC (refusal). The disjoint copy may fail
    after creating its child, recording a mode and staging its bytes. CopyAbort,
    CopyUnlink and CopyRemoveMeta run inside admission; CopyReturn occurs after
    unwinding the copy. The normal rollback case erases the staged data, created
@@ -45,10 +45,10 @@
    src/fs/opfs.ts OpfsFs.copyInto 9185845e
    src/fs/opfs.ts OpfsFs.rm 32b7a2b6
    src/fs/opfs.ts OpfsFs.orphans 5b642d37
-   src/fs/opfs.ts OpfsFs.finishRename ff3f0aa4
+   src/fs/opfs.ts OpfsFs.finishRename f70a382e
    src/fs/opfs.ts OpfsFs.replayRecord 0ec0f594
-   src/fs/opfs.ts OpfsFs.deferReplay 34689f5e
-   src/fs/opfs.ts OpfsFs.reservedOp 89ed1144
+   src/fs/opfs.ts OpfsFs.deferReplay 63dc52ca
+   src/fs/opfs.ts OpfsFs.reservedOp 2e58ec75
    src/fs/orphan-pass.ts OrphanPass.dispatch a1cfb7bc
    src/fs/orphan-pass.ts OrphanPass.end 64dce890
    src/fs/orphan-pass.ts OrphanPass.blocked b3d51375

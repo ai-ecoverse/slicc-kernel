@@ -34,7 +34,7 @@
      src/fs/opfs.ts OpfsFs.metAnother 5f52cebf
      src/fs/opfs.ts OpfsFs.renameOnce 59f62a3b
      src/fs/opfs.ts OpfsFs.landing c3960699
-     src/fs/opfs.ts OpfsFs.moveTo 62433cd6
+     src/fs/opfs.ts OpfsFs.moveTo d0aa207d
      src/fs/opfs.ts OpfsFs.renaming f25ddb38
      src/fs/opfs.ts OpfsFs.moved 7c88d9ed
 *)

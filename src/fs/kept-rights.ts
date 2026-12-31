@@ -83,6 +83,10 @@ export class KeptRights {
     this.rows.delete(path);
   }
 
+  heldUnder(tree: string): string[] {
+    return this.paths(tree).filter((path) => !this.rows.get(path)?.gone);
+  }
+
   owed(): string[] {
     for (const path of this.owing) if (!this.rows.get(path)?.owed) this.owing.delete(path);
     return [...this.owing];
