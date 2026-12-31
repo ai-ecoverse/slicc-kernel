@@ -346,9 +346,10 @@ export class ChildTable {
     }
   }
 
-  async endStarts(): Promise<void> {
+  endStarts(): Promise<unknown> | undefined {
     this.ended = true;
-    await Promise.all([...this.starts].map((start) => start.end()));
+    if (this.starts.size === 0) return undefined;
+    return Promise.all([...this.starts].map((start) => start.end()));
   }
 
   private async track<R>(
