@@ -99,7 +99,7 @@
      src/kernel/protocol.ts WASM_MAX_THREADS 81e69d5b
      src/process/wasi/wasi-files.ts LIVE_TIDS 75742c48
      src/process/wasi/wasi-files.ts SHARED_IDS_BYTES 0ed5fae3
-     src/process/wasi/wasix-host.ts WasixHost.threadImports 45c22423
+     src/process/wasi/wasix-host.ts WasixHost.threadImports ea1a45f4
      src/kernel/thread-table.ts ThreadTable.set a95dc9b6
      src/kernel/thread-table.ts ThreadTable.alive 127eb4d3
      src/kernel/thread-table.ts ThreadTable.started 36439477

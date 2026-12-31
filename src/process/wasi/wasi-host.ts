@@ -345,6 +345,7 @@ export class WasiHost {
   private readonly turn = new Turn();
   settle: ((id: string, how: Settled) => void) | undefined;
   private readonly started = performance.now();
+  clockRead: number = CLOCK.MONOTONIC;
   private cache: Record<string, WasiFunction> | undefined;
 
   private readonly startCwd: string;
@@ -1646,8 +1647,10 @@ export class WasiHost {
       environ_get: (envp: number, buf: number) => void mem.putStrings(this.environ(), envp, buf),
       environ_sizes_get: (n: number, size: number) => void mem.putSizes(this.environ(), n, size),
       clock_res_get: (_id: number, out: number) => void mem.view().setBigUint64(out, 1000n, true),
-      clock_time_get: (id: number, _precision: bigint, out: number) =>
-        void mem.view().setBigUint64(out, this.now(id), true),
+      clock_time_get: (id: number, _precision: bigint, out: number) => {
+        this.clockRead = id;
+        mem.view().setBigUint64(out, this.now(id), true);
+      },
       random_get: (buf: number, len: number) => {
         for (let at = 0; at < len; at += 65536) {
           const chunk = new Uint8Array(Math.min(65536, len - at));

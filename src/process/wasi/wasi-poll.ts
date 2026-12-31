@@ -1,4 +1,11 @@
-import { E, EVENT_FD_READWRITE_HANGUP, EVENTTYPE, SIZE, SUBCLOCK_ABSTIME } from './wasi-abi.ts';
+import {
+  E,
+  EVENT_FD_READWRITE_HANGUP,
+  EVENTTYPE,
+  SIZE,
+  SUBCLOCK_ABSTIME,
+  unroundedMs,
+} from './wasi-abi.ts';
 import type { WasiFds, WasiKernel } from './wasi-fds.ts';
 import type { WasiMemory } from './wasi-memory.ts';
 
@@ -33,7 +40,8 @@ function readSubscriptions(mem: WasiMemory, ptr: number, n: number, now: ClockNo
     if (type === EVENTTYPE.CLOCK) {
       const id = v.getUint32(p + 16, true);
       let ms = Number(v.getBigUint64(p + 24, true)) / 1e6;
-      if (v.getUint16(p + 40, true) & SUBCLOCK_ABSTIME) ms -= Number(now(id)) / 1e6;
+      if (v.getUint16(p + 40, true) & SUBCLOCK_ABSTIME)
+        ms = unroundedMs(ms - Number(now(id)) / 1e6, id);
       sub.deadline = at + Math.max(0, ms);
     } else {
       sub.fd = v.getUint32(p + 16, true);
