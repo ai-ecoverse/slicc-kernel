@@ -12,6 +12,7 @@ export interface SyncFsTokenEntry {
   fs: KernelFs;
   linkSource?: LinkSource;
   absent?: true;
+  typesOnly?: true;
   createIn?: CreateTarget['createIn'];
   noLinks?: KernelFs;
   acts?: KernelFs | undefined;

@@ -554,6 +554,13 @@ export function directMiss(err: unknown, path: string): boolean {
 
 const GONE = new Set(['ENOENT', 'ENOTDIR']);
 
+export function sameImage(st: SyncFsBridgeStat, id: string): boolean {
+  if (id.startsWith('dir:')) return id === directoryIdentity(st);
+  if (id.startsWith('fid:')) return st.fid !== undefined && id.startsWith(`fid:${st.fid}:`);
+  const now = fileIdentity(st.ino, st.mtimeMs);
+  return now === undefined || now === id;
+}
+
 function same(fs: SyncFsPosixBridge, path: string, id: string): boolean {
   let st: ReturnType<SyncFsPosixBridge['stat']>;
   try {
@@ -562,10 +569,7 @@ function same(fs: SyncFsPosixBridge, path: string, id: string): boolean {
     if (GONE.has((err as { code?: string } | null)?.code ?? '')) return false;
     throw err;
   }
-  if (id.startsWith('dir:')) return id === directoryIdentity(st);
-  if (id.startsWith('fid:')) return st.fid !== undefined && id.startsWith(`fid:${st.fid}:`);
-  const now = fileIdentity(st.ino, st.mtimeMs);
-  return now === undefined || now === id;
+  return sameImage(st, id);
 }
 
 type RootWalk = import('../proc-root-walk.ts').ProcRootWalk;

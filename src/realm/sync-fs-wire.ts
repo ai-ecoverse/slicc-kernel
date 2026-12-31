@@ -168,6 +168,7 @@ export const SYNC_FS_READ_ONLY: ReadonlySet<string> = new Set([
 
 export interface SyncFsBridgeStat {
   pendingIdentity?: true;
+  typeOnly?: true;
   plainDir?: true;
   isFile: boolean;
   isDirectory: boolean;
@@ -401,6 +402,15 @@ function allowanceIn(s: Partial<SyncFsBridgeStat>): Pick<SyncFsBridgeStat, 'mete
   return typeof s.slack === 'number' ? { slack: s.slack } : {};
 }
 
+function marksIn(
+  s: Partial<SyncFsBridgeStat>
+): Pick<SyncFsBridgeStat, 'pendingIdentity' | 'typeOnly'> {
+  return {
+    ...(s.pendingIdentity === true && { pendingIdentity: true }),
+    ...(s.typeOnly === true && { typeOnly: true }),
+  };
+}
+
 export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
   const s = json as Partial<SyncFsBridgeStat> | null;
   if (
@@ -415,7 +425,7 @@ export function parseSyncFsStat(json: unknown): SyncFsBridgeStat | null {
     isFile: s.isFile,
     isDirectory: s.isDirectory,
     ...(s.plainDir === true && s.isDirectory ? { plainDir: true } : {}),
-    ...(s.pendingIdentity === true ? { pendingIdentity: true } : {}),
+    ...marksIn(s),
     isSymbolicLink: s.isSymbolicLink,
     ...(s.isSocket === true ? { isSocket: true } : {}),
     ...(s.isFifo === true ? { isFifo: true } : {}),

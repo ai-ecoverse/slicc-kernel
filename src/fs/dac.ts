@@ -205,11 +205,12 @@ export const reachProgram = (g: Guard | undefined): Reach | undefined =>
       (permits(cred, lastOf(perms), X_OK, false) || permits(cred, lastOf(perms), R_OK, false))
   );
 
-export const reachListing = (g: Guard | undefined): Reach | undefined =>
+export const reachListing = (g: Guard | undefined, stats = false): Reach | undefined =>
   reaching(
     g,
     (cred, perms) =>
-      lastOf(perms).link === undefined && permits(cred, lastOf(perms), R_OK | X_OK, true)
+      lastOf(perms).link === undefined &&
+      permits(cred, lastOf(perms), stats ? R_OK | X_OK : R_OK, true)
   );
 
 export const reachLook = (g: Guard | undefined): Reach | undefined => reaching(g, () => true);
@@ -759,7 +760,11 @@ export function realIds(cred: Readonly<Cred>): Cred {
 }
 
 export function listable(g: Guard, op: string, path: string): Promise<Walked> {
-  return need(g, op, path, R_OK | X_OK, { directory: true });
+  return need(g, op, path, R_OK, { directory: true });
+}
+
+export function seesStats(g: Guard, { perm }: Walked): boolean {
+  return !g.dac.enforcing || !perm || permits(g.cred, perm, X_OK);
 }
 
 export function searchable(g: Guard, op: string, path: string, follow: boolean): Promise<Walked> {

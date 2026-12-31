@@ -259,7 +259,11 @@ test('under sudo only root’s rules apply, never the caller’s own, and a user
     { 'mine.sh': '#!/bin/bash\necho "mine $EUID $1 $2"\n' }
   );
   await put(kernel, '/usr/local/bin/prog', aarch64());
-  await put(kernel, '/usr/local/bin/only', bytes('0badf00d00'));
+  await put(
+    kernel,
+    '/usr/local/bin/only',
+    bytes(`0badf00d00${Buffer.from('\necho ran\n').toString('hex')}`)
+  );
   const cone = { cwd: '/', user: 'cone' };
   assert.equal(
     (await sh('/usr/local/bin/prog a', cone)).stdout,
@@ -274,10 +278,12 @@ test('under sudo only root’s rules apply, never the caller’s own, and a user
     '/usr/local/bin/only x; echo "own $?"; sudo /usr/local/bin/only y; echo "sudo $?"',
     cone
   );
-  assert.equal(only.stdout, 'mine 1000 /usr/local/bin/only x\nown 0\nsudo 1\n');
-  assert.match(
-    only.stderr,
-    /sudo: \/usr\/local\/bin\/only: command not found|cannot execute binary file/
+  assert.equal(only.stdout, 'mine 1000 /usr/local/bin/only x\nown 0\nsudo 126\n');
+  assert.match(only.stderr, /^[^\n]*\/usr\/local\/bin\/only: cannot execute binary file\n$/);
+  const { path, argv, target, userWritable } = asked.at(-1);
+  assert.deepEqual(
+    [asked.length, path, argv, target, userWritable],
+    [2, '/usr/local/bin/only', ['/usr/local/bin/only', 'y'], 'root', undefined]
   );
   await sh('chmod 666 /node_modules/rt/package.json', { cwd: '/' });
   assert.equal(

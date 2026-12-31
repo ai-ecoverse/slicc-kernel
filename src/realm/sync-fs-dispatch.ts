@@ -34,6 +34,7 @@ import {
   renamable,
   retimable,
   searchable,
+  seesStats,
   treeRemovable,
   writable,
 } from '../fs/dac.ts';
@@ -77,6 +78,7 @@ import {
   HOLD_RELOOKUP,
   HOLD_SYNC,
   HOLD_WRITE,
+  type SyncFsBridgeStat,
   type SyncFsOp,
   type SyncFsRequest,
   type SyncFsResult,
@@ -160,13 +162,30 @@ export function statJson(s: FsStat): SyncFsStatJson {
   };
 }
 
+function typeOnly(st: FsStat): SyncFsBridgeStat {
+  const { isDirectory, isFile, isSymbolicLink, ino } = st;
+  return {
+    typeOnly: true,
+    isDirectory,
+    isFile,
+    isSymbolicLink,
+    ...(st.isSocket && { isSocket: true }),
+    ...(st.isFifo && { isFifo: true }),
+    size: 0,
+    mode: st.mode & S_IFMT,
+    ino,
+  };
+}
+
 async function readdirStat(
-  fs: KernelFs,
+  entry: SyncFsTokenEntry,
   dir: string,
-  g?: Guard,
   options?: Reaching
-): Promise<Array<[string, SyncFsStatJson | null]>> {
+): Promise<Array<[string, SyncFsStatJson | SyncFsBridgeStat | null]>> {
+  const { fs } = entry;
+  const g = guardOf(entry);
   const listed = await fs.readdirStat(dir, options);
+  if (entry.typesOnly) return listed.map(([name, stat]) => [name, stat && typeOnly(stat)]);
   const shown = async (name: string, stat: FsStat | null) =>
     stat && statJson(await callerStat(g, joinName(dir, name), stat));
   return Promise.all(listed.map(async ([name, stat]) => [name, await shown(name, stat)]));
@@ -214,6 +233,7 @@ async function storageUsage(): Promise<SyncFsUsage | null> {
   return { quota: estimate.quota, usage: estimate.usage ?? 0 };
 }
 
+const S_IFMT = 0o170000;
 const PLAIN_DIR_MODE = 0o755;
 const done: SyncFsResult = { ok: true, kind: 'void' };
 
@@ -351,7 +371,7 @@ function reachFor(entry: SyncFsTokenEntry, path: string, req: SyncFsRequest): Re
   if (REMOVALS.has(req.op)) return reachGone(g);
   if (CREATIONS.has(req.op) && (req.op !== 'write' || entry.absent)) return reachNew(g);
   if (req.op === 'utimes' || req.op === 'lutimes') return reachTimes(g, req.now === true);
-  if (LISTINGS.has(req.op)) return reachListing(g);
+  if (LISTINGS.has(req.op)) return reachListing(g, req.op === 'readdir-stat' && !entry.typesOnly);
   const need = CONTENT_NEEDS.get(req.op);
   return need === undefined ? look : reachContent(g, need === HOLD_READ ? R_OK : W_OK);
 }
@@ -454,7 +474,7 @@ async function run(
     case 'readdir':
       return json(await fs.readdir(path, bound));
     case 'readdir-stat':
-      return json(await readdirStat(fs, path, guardOf(entry), bound));
+      return json(await readdirStat(entry, path, bound));
     case 'mkdir':
       return runMkdir(entry, path, req);
     case 'rm': {
@@ -583,6 +603,7 @@ interface GuardPaths {
   path: string;
   arg2?: string;
   absent?: true;
+  typesOnly?: true;
 }
 
 const CONTENT_NEEDS: ReadonlyMap<SyncFsOp, number> = new Map<SyncFsOp, number>([
@@ -642,7 +663,8 @@ async function guard(
   switch (op) {
     case 'readdir':
     case 'readdir-stat': {
-      return { path: (await listable(g, op, path)).path };
+      const walked = await listable(g, op, path);
+      return { path: walked.path, ...(!seesStats(g, walked) && { typesOnly: true }) };
     }
     case 'mkdir':
     case 'mkfifo':
@@ -1814,11 +1836,12 @@ async function guardAndResolve(
         ...(paths.createIn && { createIn: paths.createIn }),
       },
     };
-  if (!fs || !paths) return { path, entry };
+  const typesOnly = paths?.typesOnly && { typesOnly: true as const };
+  if (!fs || !paths) return { path, entry: typesOnly ? { ...entry, ...typesOnly } : entry };
   return {
     path: paths.path,
     ...(paths.arg2 ? { arg2: paths.arg2 } : {}),
-    entry: { ...entry, fs, ...(paths.absent && { absent: true }) },
+    entry: { ...entry, fs, ...(paths.absent && { absent: true }), ...typesOnly },
   };
 }
 
