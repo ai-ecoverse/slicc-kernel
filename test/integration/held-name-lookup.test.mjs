@@ -90,20 +90,19 @@ for (const [where, options] of [
     skip: options.blocking && !JSPI ? 'this Node has no WebAssembly.Suspending (JSPI)' : false,
   };
 
-  test(
-    `in a top-level directory, a name that a child renamed a file away from is free for the shell that still holds the file, and what is made there is what the shell sees, ${where} (#2817)`,
-    how,
-    async (t) => {
-      const run = await shell(t, options);
-      assert.deepEqual(
-        { '/tmp': await run('/tmp'), '/fresh': await run('/fresh') },
-        { '/tmp': EXPECTED, '/fresh': EXPECTED }
-      );
-    }
-  );
+  for (const cwd of ['/tmp', '/fresh']) {
+    test(
+      `in the top-level directory ${cwd}, a name that a child renamed a file away from is free for the shell that still holds the file, and what is made there is what the shell sees, ${where} (#2817)`,
+      how,
+      async (t) => {
+        const run = await shell(t, options);
+        assert.deepEqual(await run(cwd), EXPECTED);
+      }
+    );
+  }
 
   test(
-    `in a directory below that, a name that a child renamed a file away from is free for the shell that still holds the file, ${where} (#2817)`,
+    `in a directory below /tmp, a name that a child renamed a file away from is free for the shell that still holds the file, ${where} (#2817)`,
     how,
     async (t) => {
       const run = await shell(t, options);
