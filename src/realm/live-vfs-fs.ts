@@ -1784,7 +1784,8 @@ export function inheritedDirectory(
   pathOnly: boolean
 ) {
   let mount: LiveFsMount | undefined;
-  for (const candidate of fs.filesystems.SLICC_LIVE_FS?.mounts ?? []) {
+  const plugin = fs.filesystems.SLICC_LIVE_FS;
+  for (const candidate of plugin?.mounts ?? []) {
     const root = candidate.opts.root;
     if (
       (root === '/' || path === root || path.startsWith(root + '/')) &&
@@ -1792,10 +1793,12 @@ export function inheritedDirectory(
     )
       mount = candidate;
   }
-  if (!mount || !stat.isDirectory) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (!plugin || !mount || !stat.isDirectory) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   const dir = fs.sliccDirectoryHold?.(path, stat, mount.opts.bridge, undefined, pathOnly, kernel);
   if (!dir) throw new fs.ErrnoError(wasiErrno('EBADF'));
   const node = dir.view(mount.root, path);
+  node.node_ops = plugin.node_ops;
+  node.stream_ops = plugin.stream_ops;
   node.mode = modeFromStat(stat, mount.opts.bridge.owners === true);
   return { node, stream_ops: heldDirectoryOps(node, dir), sliccDirectory: dir };
 }
@@ -2067,6 +2070,16 @@ function removableMounts(Fs: LiveMountFsApi, plugin: LiveVfsPlugin, root: MemfsR
 
 type MemfsRoot = LiveFsNode & { contents?: Record<string, unknown>; memfs?: LiveNodeOps };
 
+export function leftToRoot(Fs: LiveMountFsApi, dir: string): boolean {
+  const { root, lookupNode, destroyNode } = Fs;
+  if (!root?.contents || !lookupNode || !destroyNode) return false;
+  const name = dir.slice(1);
+  if (!Object.hasOwn(root.contents, name)) return true;
+  destroyNode.call(Fs, lookupNode.call(Fs, root, name));
+  delete root.contents[name];
+  return true;
+}
+
 export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   const root = Fs.root;
   const plugin = Fs.filesystems.SLICC_LIVE_FS;
@@ -2076,6 +2089,7 @@ export function liveRoot(Fs: LiveMountFsApi, bridge: SyncFsPosixBridge): void {
   plugin.mounts.add(root.mount);
   invalidateLiveVfs(Fs, plugin);
   guardRenames(Fs);
+  guardKeptDirs(Fs);
   guardKeptNodes(Fs, plugin.handled);
   guardStaleNodes(Fs, plugin);
   guardVanished(Fs);
@@ -2261,6 +2275,8 @@ function guardRenames(Fs: LiveMountFsApi): void {
   if (!rename || Fs.sliccRename) return;
   Fs.sliccRename = true;
   Fs.rename = (from, to) => {
+    refuseKept(Fs, from);
+    refuseKept(Fs, to);
     try {
       if (crosses(Fs, from, to)) throw new Fs.ErrnoError(wasiErrno('EXDEV'));
       rename(from, to);
@@ -2272,6 +2288,27 @@ function guardRenames(Fs: LiveMountFsApi): void {
 }
 
 const KEPT_DIRS = new Set([...EMSCRIPTEN_FIXED_DIRS, '/dev', '/proc', '/sys']);
+
+const KEPT_LEAVES = new Set([...KEPT_DIRS].map(entryName));
+
+function refuseKept(Fs: LiveMountFsApi, path: string): void {
+  if (!KEPT_LEAVES.has(entryName(path))) return;
+  let node: LiveFsNode | undefined;
+  try {
+    node = Fs.lookupPath?.(path, { follow: false }).node as LiveFsNode;
+  } catch {}
+  if (node?.live && Fs.isDir(node.mode) && KEPT_DIRS.has(liveNodePath(node)))
+    throw new Fs.ErrnoError(wasiErrno('EBUSY'));
+}
+
+function guardKeptDirs(Fs: LiveMountFsApi): void {
+  const rmdir = Fs.rmdir?.bind(Fs);
+  if (!rmdir) return;
+  Fs.rmdir = (path) => {
+    refuseKept(Fs, path);
+    rmdir(path);
+  };
+}
 
 function checkMovable(Fs: LiveMountFsApi, from: string): void {
   const dir = Fs.lookupPath?.(from, { parent: true }).node as LiveFsNode | undefined;

@@ -7,6 +7,7 @@ import {
   type LiveCred,
   type LiveFsNode,
   type LiveMountFsApi,
+  leftToRoot,
   liveRoot,
   mountLiveVfsDirs,
   readingLinks,
@@ -145,10 +146,11 @@ export function mountVfsIntoEmscripten(
 ): EmscriptenVfsHandle {
   const { bridge, warn } = deps;
   const dirs = topLevelDirs(bridge, warn);
-  const stored = [...(dirs ?? []), ...kernelDevDirs(bridge)];
-  if (dirs) dropMemoryDirs(Fs, stored);
+  const own = kernelDevDirs(bridge);
+  if (dirs) dropMemoryDirs(Fs, [...dirs, ...own]);
   storeSymlinks(Fs);
-  const { plugin, mounted } = mountLiveVfsDirs(Fs, bridge, stored, warn);
+  const mounts = [...(dirs ?? []).filter((dir) => !leftToRoot(Fs, dir)), ...own];
+  const { plugin, mounted } = mountLiveVfsDirs(Fs, bridge, mounts, warn);
   if (dirs) liveRoot(Fs, bridge);
   if (bridge.owners && Fs.lookupPath) useLiveChown(Fs as Parameters<typeof useLiveChown>[0]);
   if (bridge.links && Fs.lookupPath) readingLinks(Fs as Parameters<typeof readingLinks>[0]);
