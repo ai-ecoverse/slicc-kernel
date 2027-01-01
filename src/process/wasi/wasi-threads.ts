@@ -42,6 +42,8 @@ export class WasiThreads {
 
   blocked: (() => BlockedMask) | undefined;
 
+  pwd: string | undefined;
+
   private readonly port: SabPostLike;
   private readonly memory: WebAssembly.Memory;
   private readonly cap: number;
@@ -86,6 +88,7 @@ export class WasiThreads {
         memory: this.memory,
         ids: this.ids.buffer as SharedArrayBuffer,
         ...(modules ? { modules } : {}),
+        ...(this.pwd !== undefined && { pwd: this.pwd }),
         ...(anyBlocked(blocked) ? { blocked } : {}),
       },
     });

@@ -99,6 +99,7 @@ export interface SyncFsStatJson {
   [HIDDEN_BITS]?: number;
   gen?: number;
   pendingIdentity?: true;
+  pathIno?: true;
   isDirectory: boolean;
   isFile: boolean;
   isSymbolicLink: boolean;
@@ -139,6 +140,7 @@ export function statJson(s: FsStat): SyncFsStatJson {
     atimeMs: s.atime.getTime(),
     ctimeMs: s.ctime.getTime(),
     ino: s.ino,
+    ...(s.pathIno && { pathIno: true as const }),
     ...(s[publishForOpen] && { pendingIdentity: true as const }),
     ...(s.directoryKey !== undefined ? { directoryKey: s.directoryKey } : {}),
     ...(s.boundKey !== undefined ? { boundKey: s.boundKey } : {}),

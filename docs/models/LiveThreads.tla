@@ -90,7 +90,7 @@
    Code (compared with this model; `npm run models -- --stamp LiveThreads` after comparing
    again):
      src/process/wasi/wasi-threads.ts WasiThreads.constructor 36b0623d
-     src/process/wasi/wasi-threads.ts WasiThreads.spawn 35c70d14
+     src/process/wasi/wasi-threads.ts WasiThreads.spawn 40034d8b
      src/process/wasi/wasi-threads.ts WasiThreads.exited 4b39a2ba
      src/process/wasi/wasi-threads.ts WasiThreads.alive 2af07dcc
      src/process/wasi/wasi-threads.ts holdsThread 30ccd489
@@ -110,7 +110,7 @@
      src/process/process-signals.ts SignalGate.deliver f8b0aaa8
      src/process/wasi/wasi-runtime.ts kernelOf 7dc8b786
      src/process/wasi/wasi-runtime.ts mainThreads 59bc5d74
-     src/process/wasi/wasi-runtime.ts runWasiThread 03384d3e
+     src/process/wasi/wasi-runtime.ts runWasiThread 67593718
 *)
 EXTENDS Naturals, FiniteSets
 

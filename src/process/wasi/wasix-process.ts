@@ -344,6 +344,7 @@ export class WasixProcess {
       fds: fds.snapshot(),
       cloexec: [...fds.cloexec],
       cwd: this.host.workingDir(),
+      ...(this.host.pwd !== undefined && { pwd: this.host.pwd }),
       ...(fds.isShared ? { shared: true as const } : {}),
       setjmps: this.driver.setjmps(),
       ...(this.host.signals ? { signals: this.host.signals.snapshot() } : {}),

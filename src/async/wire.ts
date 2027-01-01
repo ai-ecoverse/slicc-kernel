@@ -123,6 +123,7 @@ export type AsyncProcessInit = Omit<
 export interface AsyncThread {
   tid: number;
   arg: number;
+  pwd?: string;
   blocked?: BlockedMask;
 }
 
