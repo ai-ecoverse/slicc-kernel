@@ -1784,7 +1784,8 @@ export function inheritedDirectory(
   pathOnly: boolean
 ) {
   let mount: LiveFsMount | undefined;
-  for (const candidate of fs.filesystems.SLICC_LIVE_FS?.mounts ?? []) {
+  const plugin = fs.filesystems.SLICC_LIVE_FS;
+  for (const candidate of plugin?.mounts ?? []) {
     const root = candidate.opts.root;
     if (
       (root === '/' || path === root || path.startsWith(root + '/')) &&
@@ -1792,10 +1793,12 @@ export function inheritedDirectory(
     )
       mount = candidate;
   }
-  if (!mount || !stat.isDirectory) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
+  if (!plugin || !mount || !stat.isDirectory) throw new fs.ErrnoError(wasiErrno('ENOTDIR'));
   const dir = fs.sliccDirectoryHold?.(path, stat, mount.opts.bridge, undefined, pathOnly, kernel);
   if (!dir) throw new fs.ErrnoError(wasiErrno('EBADF'));
   const node = dir.view(mount.root, path);
+  node.node_ops = plugin.node_ops;
+  node.stream_ops = plugin.stream_ops;
   node.mode = modeFromStat(stat, mount.opts.bridge.owners === true);
   return { node, stream_ops: heldDirectoryOps(node, dir), sliccDirectory: dir };
 }

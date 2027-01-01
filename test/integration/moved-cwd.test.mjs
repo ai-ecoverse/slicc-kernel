@@ -33,37 +33,45 @@ const MOVES = [
 for (const host of HOSTS) {
   const title = { timeout: 120_000, skip: host.skip };
 
-  test(
-    `a shell stays in its folder when that is moved to or from / (${host.name}, #3221)`,
-    title,
-    async (t) => {
-      const { sh } = await booted(t, host);
-      await sh('mkdir -p /q /srv');
-      for (const [from, to] of MOVES) {
-        const start = `mkdir ${from} ${from}/in && echo a > ${from}/a && cd ${from} && exec 5<> a`;
-        const use = `/bin/pwd; cat a; ls; echo new > made; printf more >> a; mkdir d; cat <&5; echo; ls ${to}`;
-        const used = `${to}\na\na\nin\na\nmore\na\nd\nin\nmade\n`;
-        const clean = `rm -rf ${from} ${to}`;
-        const moved = `${from} ${to}`;
-        assert.equal(await sh(`${start}; mv ${from} ${to}; ${use}; ${clean}`), `${used}[0]`, moved);
+  for (const moves of [MOVES.slice(0, 3), MOVES.slice(3)])
+    test(
+      `a shell stays in its folder when that is moved: ${moves.map((m) => m.join(' to ')).join(', ')} (${host.name}, #3221)`,
+      title,
+      async (t) => {
+        const { sh } = await booted(t, host);
+        await sh('mkdir -p /q /srv');
+        for (const [from, to] of moves) {
+          const start = `mkdir ${from} ${from}/in && echo a > ${from}/a && cd ${from} && exec 5<> a`;
+          const use = `/bin/pwd; cat a; ls; echo new > made; printf more >> a; mkdir d; cat <&5; echo; ls ${to}`;
+          const used = `${to}\na\na\nin\na\nmore\na\nd\nin\nmade\n`;
+          const clean = `rm -rf ${from} ${to}`;
+          const moved = `${from} ${to}`;
+          assert.equal(
+            await sh(`${start}; mv ${from} ${to}; ${use}; ${clean}`),
+            `${used}[0]`,
+            moved
+          );
+          assert.equal(
+            await sh(
+              `${start}; mv ${from} ${to}; mkdir ${from}; echo wrong > ${from}/a; ${use}; ls ${from}; ${clean}`
+            ),
+            `${used}a\n[0]`,
+            moved
+          );
+          assert.equal(
+            await sh(
+              `${start}; cd in; mv ${from} ${to}; /bin/pwd; cat ../a; echo x > y; ls ${to}/in; ${clean}`
+            ),
+            `${to}/in\na\ny\n[0]`,
+            moved
+          );
+        }
         assert.equal(
-          await sh(
-            `${start}; mv ${from} ${to}; mkdir ${from}; echo wrong > ${from}/a; ${use}; ls ${from}; ${clean}`
-          ),
-          `${used}a\n[0]`,
-          moved
-        );
-        assert.equal(
-          await sh(
-            `${start}; cd in; mv ${from} ${to}; /bin/pwd; cat ../a; echo x > y; ls ${to}/in; ${clean}`
-          ),
-          `${to}/in\na\ny\n[0]`,
-          moved
+          await sh('ls -d /old /new /q/* /srv/* /home/old /tmp/old 2> /dev/null'),
+          '[2]'
         );
       }
-      assert.equal(await sh('ls -d /old /new /q/* /srv/* /home/old /tmp/old 2> /dev/null'), '[2]');
-    }
-  );
+    );
 
   test(
     `a running shell and its children follow a folder that somebody else moves in / (${host.name}, #3221)`,

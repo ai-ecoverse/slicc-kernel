@@ -287,7 +287,7 @@ test('mv without -T replaces a link to /etc/crontab and moves into a link to /et
     'ln -s /etc l; echo y > new; mv new l 2>&1; echo "$? $(readlink l) $(cat new)"',
     'rm tab l new',
   ].join('\n');
-  const stdout = "0 x\nmv: cannot create regular file 'l/new': Permission denied\n1 /etc y\n";
+  const stdout = "0 x\nmv: cannot move 'new' to 'l/new': Permission denied\n1 /etc y\n";
   for (const limits of [{}, { tag: 'agent' }, { sudo: false }]) {
     const client = await connect({ user: 'cone', ...limits });
     const ran = await client.run(['bash', '-c', script], { cwd: '/home/cone' });
