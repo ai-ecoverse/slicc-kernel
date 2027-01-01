@@ -300,11 +300,13 @@ test(
         fs.writeFileSync(join(k.host.top, 'work/real/f'), 'through the link');
         fs.symlinkSync('real', join(k.host.top, 'work/link'));
         const run = users === 'off' ? k.kernel : await k.connect();
+        t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
         k.host.calls.length = 0;
         const { stdout, stderr } = await run.run(
           ['bash', '-c', 'cd work/link && cat f && printf more >> f && cat f && ls ../link/'],
           { cwd: MOUNT }
         );
+        t.mock.timers.reset();
         assert.deepEqual([stdout, stderr], ['through the linkthrough the linkmoref\n', '']);
         costs.push(k.host.calls.length);
       }
