@@ -181,6 +181,7 @@ export interface SyncFsBridgeStat {
   atimeMs?: number;
   ctimeMs?: number;
   ino?: number;
+  pathIno?: true;
   directoryKey?: string;
   boundKey?: string;
   fid?: string;
@@ -404,10 +405,11 @@ function allowanceIn(s: Partial<SyncFsBridgeStat>): Pick<SyncFsBridgeStat, 'mete
 
 function marksIn(
   s: Partial<SyncFsBridgeStat>
-): Pick<SyncFsBridgeStat, 'pendingIdentity' | 'typeOnly'> {
+): Pick<SyncFsBridgeStat, 'pendingIdentity' | 'typeOnly' | 'pathIno'> {
   return {
     ...(s.pendingIdentity === true && { pendingIdentity: true }),
     ...(s.typeOnly === true && { typeOnly: true }),
+    ...(s.pathIno === true && { pathIno: true }),
   };
 }
 

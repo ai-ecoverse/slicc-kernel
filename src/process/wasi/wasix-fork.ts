@@ -12,6 +12,8 @@ export interface WasiForkState {
   cloexec: number[];
   cwd: string;
 
+  pwd?: string;
+
   shared?: true;
 
   setjmps?: WasiSetjmps;

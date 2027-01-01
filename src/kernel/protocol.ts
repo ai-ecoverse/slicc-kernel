@@ -211,6 +211,7 @@ export interface WasmThread {
   arg: number;
   memory: WebAssembly.Memory;
   ids: SharedArrayBuffer;
+  pwd?: string;
   modules?: Record<string, WebAssembly.Module>;
   blocked?: BlockedMask;
 }

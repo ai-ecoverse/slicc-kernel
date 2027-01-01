@@ -245,6 +245,7 @@ export class SysTree {
       atimeMs: born,
       ctimeMs: born,
       ino: inodeOf(at),
+      pathIno: true,
       nlink: entry.kind === 'dir' ? 2 : 1,
       uid: 0,
       gid: 0,

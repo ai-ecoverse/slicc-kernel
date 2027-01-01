@@ -191,11 +191,16 @@ class KernelSide {
       thread,
       ...rest
     } = init;
-    const { memory: _memory, ids: _ids, modules: _modules, blocked, tid, arg } = thread;
+    const { memory: _memory, ids: _ids, modules: _modules, blocked, pwd, tid, arg } = thread;
     return {
       ...rest,
       ...this.shared(program, held, image),
-      thread: { tid, arg, ...(blocked ? { blocked } : {}) },
+      thread: {
+        tid,
+        arg,
+        ...(blocked ? { blocked } : {}),
+        ...(pwd !== undefined && { pwd }),
+      },
     };
   }
 

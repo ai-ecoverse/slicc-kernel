@@ -508,6 +508,18 @@ function isWasix(module: WebAssembly.Module): boolean {
   return importsFrom(module, WASIX);
 }
 
+function settlePwd(
+  host: WasiHost,
+  module: WebAssembly.Module,
+  fork: WasiForkState | undefined,
+  threads: WasiThreads | undefined
+): void {
+  const names = new Set(WebAssembly.Module.imports(module).map((i) => i.name));
+  if (!names.has('environ_get') && !names.has('environ_sizes_get')) return;
+  host.pwd = fork ? fork.pwd : host.startPwd(names.has('getcwd'));
+  if (threads) threads.pwd = host.pwd;
+}
+
 const MIN_THREAD_STACK = 4096;
 const START_ARGS_SLACK = 64;
 
@@ -1003,6 +1015,7 @@ export async function runWasiProcess(
     ...heldOf(init, call),
     ...(threads ? { credGen: threads.ids } : {}),
   }).attach();
+  settlePwd(host, module, fork, threads);
   wireSpawnSetup(host, transport, init);
   if (given.futexes) host.futexes = given.futexes;
   host.sigmask = sigmaskOf(module, init.sab, gate, threads, undefined, published);
@@ -1172,6 +1185,7 @@ export async function runWasiThread(
   }).attach();
   wireSpawnSetup(host, transport, init);
   host.tid = thread.tid;
+  host.pwd = threads.pwd = thread.pwd;
   if (given.futexes) host.futexes = given.futexes;
   host.sigmask = sigmaskOf(init.program.module, init.sab, gate, threads, init.signals, published);
 

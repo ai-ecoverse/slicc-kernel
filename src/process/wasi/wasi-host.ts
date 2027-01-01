@@ -1,7 +1,7 @@
 import { sticky, W_OK } from '../../fs/access.ts';
 import { detachedLinks } from '../../fs/detached-inode.ts';
 import { heldDirectoryPath, inDevTree } from '../../fs/dev-removal.ts';
-import { longParent } from '../../fs/limits.ts';
+import { longParent, PATH_MAX } from '../../fs/limits.ts';
 import { encodeName, nameSize } from '../../fs/name-bytes.ts';
 import { physicalLeaf, physicalPath } from '../../fs/physical-path.ts';
 import { parentOf } from '../../fs/walk.ts';
@@ -147,6 +147,7 @@ const AT_FDCWD = -2;
 const COPY_EXCL = 1;
 const COPY_MODE = 2;
 const AT_EACCESS = 2;
+const OWN_CWD = '/proc/self/cwd';
 
 const ROOT_IDS = Object.freeze({ uid: 0, gid: 0 });
 const TIMES = FSTFLAGS.ATIM | FSTFLAGS.ATIM_NOW | FSTFLAGS.MTIM | FSTFLAGS.MTIM_NOW;
@@ -263,6 +264,7 @@ interface Filestat {
   dev?: number;
   filetype: number;
   id?: string;
+  inode?: string;
   size: bigint;
   ino: bigint;
   nlink?: bigint;
@@ -300,6 +302,7 @@ function filestatOf(path: string, s: SyncFsBridgeStat): Filestat {
     dev: s.dev,
     filetype: filetypeOf(s),
     ...(s.isDirectory && s.ino !== undefined ? { id: `${s.dev ?? 0}:${s.ino}` } : {}),
+    ...(s.ino && !s.pathIno ? { inode: `${s.dev ?? 0}:${s.ino}` } : {}),
     size: BigInt(s.size),
     ino: s.ino !== undefined ? BigInt(s.ino) : pathInode(path),
     ...(s.nlink !== undefined ? { nlink: BigInt(s.nlink) } : {}),
@@ -395,6 +398,8 @@ export class WasiHost {
   futexes: Futexes = atomicFutexes;
 
   private listening: number[] = [];
+
+  pwd: string | undefined;
 
   readonly o: WasiHostOptions;
   constructor(o: WasiHostOptions) {
@@ -965,6 +970,33 @@ export class WasiHost {
 
   workingDir(): string {
     return this.fds.cwd() ?? this.startCwd;
+  }
+
+  startPwd(asks: boolean): string | undefined {
+    const given = this.o.env.PWD;
+    if (asks && given !== undefined) return given;
+    try {
+      if (!asks && this.fds.removedCwd()) return OWN_CWD;
+      const here = this.workingDir();
+      return given === undefined || given === here || !this.leadsTo(given, here) ? here : given;
+    } catch {
+      return asks ? undefined : OWN_CWD;
+    }
+  }
+
+  private leadsTo(path: string, here: string): boolean {
+    if (!path.startsWith('/') || nameSize(path) >= PATH_MAX) return false;
+    if (path.split('/').some((part) => part === '.' || part === '..')) return false;
+    try {
+      const at = this.fds.resolve(3, this.checkedPath(3, path), undefined, true);
+      const found = this.pathFilestat(at, LOOKUP_SYMLINK_FOLLOW);
+      if (found.filetype !== FILETYPE.DIRECTORY) return false;
+      const { inode } = this.pathFilestat(here, LOOKUP_SYMLINK_FOLLOW);
+      if (inode !== undefined && inode === found.inode) return true;
+      return physical(this.o.fs, at, true, undefined, this.fds.magic) === here;
+    } catch {
+      return false;
+    }
   }
 
   umask(mask?: number): number {
@@ -1635,7 +1667,9 @@ export class WasiHost {
   private environ(): string[] {
     if (this.o.bare) return Object.entries(this.o.env).map(([k, v]) => `${k}=${v}`);
     const listen = this.listening.length > 0 ? { SLICC_LISTEN_FDS: this.listening.join(' ') } : {};
-    const env = { PWD: this.workingDir(), ...this.o.env, ...listen };
+    this.pwd ??= this.o.env.PWD ?? this.workingDir();
+    const env = { PWD: this.pwd, ...this.o.env, ...listen };
+    env.PWD = this.pwd;
     return Object.entries(env).map(([k, v]) => `${k}=${v}`);
   }
 
