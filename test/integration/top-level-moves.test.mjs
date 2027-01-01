@@ -59,14 +59,12 @@ for (const host of HOSTS) {
     await out('mv /into/empty /one');
     assert.equal(await look('/one'), before);
 
-    if (host.options.emscripten === 'kernel')
-      assert.equal(
-        await out(
-          'ino=$(stat -c %i /one); cd /one/in; exec 5< f; mv /one /two; /bin/pwd; cat <&5 f; [ $ino = $(stat -c %i /two) ] && echo same'
-        ),
-        '/two/in\ntext\nsame\n'
-      );
-    else await out('mv /one /two');
+    assert.equal(
+      await out(
+        'ino=$(stat -c %i /one); cd /one/in; exec 5< f; mv /one /two; /bin/pwd; cat <&5 f; [ $ino = $(stat -c %i /two) ] && echo same'
+      ),
+      '/two/in\ntext\nsame\n'
+    );
     const full = await sh('mkdir -p /full/f && mv -T /two /full');
     assert.equal(full.status, 1);
     assert.match(full.stderr, /not empty/);
