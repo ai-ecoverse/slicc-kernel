@@ -127,6 +127,8 @@ const IN_SUB = [
     '/p/sub/.',
     '/dev/null',
   ].flatMap((given) => both.map((program) => [`cd /p/sub && PWD=${given} ${program}`, '/p/sub'])),
+];
+const ASKS = [
   ...['asks', 'wasix-asks'].flatMap((program) => [
     [`cd /p && env -C sub ${program}`, '/p'],
     ...['', '.', '/nothere', '/plink/../sub'].map((given) => [
@@ -166,48 +168,64 @@ const MOVED = [
   ]),
 ];
 
+const SUB = 'mkdir -p /p/sub /p/other && ln -s /p/sub /plink && ln -s /p/other /olink';
+
+async function inSub({ sh, check }) {
+  await sh(`${SUB} && ln -s / /p/top`);
+  await check(IN_SUB);
+}
+
+async function usersAndMounts({ kernel, sh, check }) {
+  await sh(`${SUB} && mkdir -p /mnt/none /mnt/zero /mnt/folded /links
+    mkdir -m 700 /home/cone/own && ln -s /p/sub /home/cone/own/link
+    chown -hR cone /home/cone/own`);
+  const folded = Object.entries(tmpfs()).map(([name, call]) => [
+    name,
+    (path, ...rest) => call(typeof path === 'string' ? path.toLowerCase() : path, ...rest),
+  ]);
+  for (const [type, handlers] of [
+    ['none', without({})],
+    ['zero', without({ ino: 0 })],
+    ['folded', Object.fromEntries(folded)],
+  ])
+    await kernel.mount(
+      inProcessMount(
+        { type, source: 'none', target: `/mnt/${type}` },
+        { handlers, capabilities: {} }
+      )
+    );
+  await sh(`mkdir /mnt/{none,zero,folded}/{a,b}
+    for n in none zero; do ln -s /mnt/$n/a /links/$n-a; ln -s /mnt/$n/b /links/$n-b; done`);
+  await check(ASKS);
+  await check(
+    [
+      [OWN_LINK, '/home/cone/own/link'],
+      ['cd /home/cone/own && cd link && cd -P . && PWD=/p/other plain', '/p/sub'],
+    ],
+    'cone'
+  );
+  await check([[OWN_LINK, '/p/sub']], 'eve');
+  await check(ON_MOUNTS);
+}
+
+async function movedAndRemoved({ sh, check }) {
+  await sh('mkdir -p /p/sub /p/old /gone{0,1}{0,1} /r-{plain,threads}/short');
+  await check(MOVED);
+  const bytes = await sh(
+    `n=$'/p/d\\xe9' && mkdir "$n" && cd "$n" && PWD=/p plain | od -An -v -tx1`
+  );
+  assert.match(bytes.replace(/\s+/g, ' '), / 50 57 44 3d 2f 70 2f 64 e9 00 /);
+}
+
 for (const { name, options, skip } of [HOSTS[0], HOSTS[2]])
-  test(`a program that can't ask for its folder gets it in PWD (${name})`, {
-    timeout: 120_000,
-    skip,
-  }, async (t) => {
-    const { kernel, sh, check } = await booted(t, options);
-    await sh(`mkdir -p /p/sub /p/other /mnt/none /mnt/zero /mnt/folded /links /p/old /gone{0,1}{0,1} /r-{plain,threads}/short
-      ln -s /p/sub /plink && ln -s /p/other /olink && ln -s / /p/top
-      mkdir -m 700 /home/cone/own && ln -s /p/sub /home/cone/own/link
-      chown -hR cone /home/cone/own`);
-    const folded = Object.entries(tmpfs()).map(([name, call]) => [
-      name,
-      (path, ...rest) => call(typeof path === 'string' ? path.toLowerCase() : path, ...rest),
-    ]);
-    for (const [type, handlers] of [
-      ['none', without({})],
-      ['zero', without({ ino: 0 })],
-      ['folded', Object.fromEntries(folded)],
-    ])
-      await kernel.mount(
-        inProcessMount(
-          { type, source: 'none', target: `/mnt/${type}` },
-          { handlers, capabilities: {} }
-        )
-      );
-    await sh(`mkdir /mnt/{none,zero,folded}/{a,b}
-      for n in none zero; do ln -s /mnt/$n/a /links/$n-a; ln -s /mnt/$n/b /links/$n-b; done`);
-
-    await check(IN_SUB);
-    await check(
-      [
-        [OWN_LINK, '/home/cone/own/link'],
-        ['cd /home/cone/own && cd link && cd -P . && PWD=/p/other plain', '/p/sub'],
-      ],
-      'cone'
-    );
-    await check([[OWN_LINK, '/p/sub']], 'eve');
-    await check(ON_MOUNTS);
-    await check(MOVED);
-
-    const bytes = await sh(
-      `n=$'/p/d\\xe9' && mkdir "$n" && cd "$n" && PWD=/p plain | od -An -v -tx1`
-    );
-    assert.match(bytes.replace(/\s+/g, ' '), / 50 57 44 3d 2f 70 2f 64 e9 00 /);
-  });
+  for (const [title, rows] of [
+    ["a program that can't ask for its folder gets it in PWD", inSub],
+    [
+      'PWD on a mount and for another user; a program that can ask gets what was passed',
+      usersAndMounts,
+    ],
+    ['PWD in a folder that was moved or removed, and in one whose name is bytes', movedAndRemoved],
+  ])
+    test(`${title} (${name})`, { timeout: 120_000, skip }, async (t) => {
+      await rows(await booted(t, options));
+    });
