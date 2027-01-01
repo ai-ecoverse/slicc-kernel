@@ -89,120 +89,143 @@ async function booted(t, options) {
     assert.deepEqual([r.status, r.stderr], [0, ''], script);
     return r.stdout;
   };
-  const pwd = async (script, user) => {
-    const out = await sh(script, user);
-    assert.ok(out.endsWith('\0!'), script);
-    const found = out.split('\0').filter((entry) => entry.startsWith('PWD='));
-    assert.equal(found.length, 1, script);
-    return found[0].slice(4);
+  const check = async (rows, user) => {
+    const script = rows.map(([row], i) => `{ ${row}\n} 2>&1; printf '\n@%d %d\n' ${i} $?`);
+    const out = (await sh(script.join('\n'), user)).split(/\n@\d+ (\d+)\n/);
+    assert.equal(out.length, 2 * rows.length + 1, `rows ended early: ${out.at(-1)}`);
+    const got = rows.map(([row], i) => `${row}: ${pwdIn(out[2 * i], out[2 * i + 1])}`);
+    assert.deepEqual(
+      got,
+      rows.map(([row, want]) => `${row}: ${want}`)
+    );
   };
-  return { kernel, sh, pwd };
+  return { kernel, sh, check };
+}
+
+function pwdIn(out, status) {
+  const found = out.split('\0').filter((entry) => entry.startsWith('PWD='));
+  if (status === '0' && out.endsWith('\0!') && found.length === 1) return found[0].slice(4);
+  return `status ${status}: ${JSON.stringify(out)}`;
+}
+
+const both = ['plain', 'wasix'];
+const IN_SUB = [
+  ...['/p/sub', '/plink', '/p/top/p/sub', '/p//sub/', '/proc/self/cwd'].flatMap((given) =>
+    both.map((program) => [`cd /p/sub && PWD=${given} ${program}`, given])
+  ),
+  ...['', '-u PWD'].flatMap((given) =>
+    both.map((program) => [`cd /p && env -C sub ${given} ${program}`, '/p/sub'])
+  ),
+  ...[
+    '',
+    '.',
+    'sub',
+    '/nothere',
+    '/olink',
+    '/plink/../sub',
+    '/p/./sub',
+    '/p/sub/.',
+    '/dev/null',
+  ].flatMap((given) => both.map((program) => [`cd /p/sub && PWD=${given} ${program}`, '/p/sub'])),
+];
+const ASKS = [
+  ...['asks', 'wasix-asks'].flatMap((program) => [
+    [`cd /p && env -C sub ${program}`, '/p'],
+    ...['', '.', '/nothere', '/plink/../sub'].map((given) => [
+      `cd /p/sub && PWD=${given} ${program}`,
+      given,
+    ]),
+  ]),
+];
+const OWN_LINK = 'cd /p/sub && PWD=/home/cone/own/link plain';
+const ON_MOUNTS = [
+  ...['none', 'zero'].flatMap((mount) =>
+    [
+      [`/links/${mount}-a`, `/links/${mount}-a`],
+      [`/links/${mount}-b`, `/mnt/${mount}/a`],
+      [`/mnt/${mount}/b`, `/mnt/${mount}/a`],
+      ['/p/sub', `/mnt/${mount}/a`],
+    ].map(([given, want]) => [`cd /mnt/${mount}/a && PWD=${given} plain`, want])
+  ),
+  ['cd /mnt/folded/a && PWD=/mnt/folded/A plain', '/mnt/folded/A'],
+  ['cd /mnt/folded/a && PWD=/mnt/folded/B plain', '/mnt/folded/a'],
+];
+const MOVED = [
+  ['cd /p/old && mv /p/old /p/new && plain', '/p/new'],
+  ...[':', 'mkdir'].flatMap((again, i) =>
+    ['own', '/p/sub'].map((given, j) => {
+      const gone = `/gone${i}${j}`;
+      const removed = `cd ${gone} && rmdir ${gone} && ${again} ${gone}`;
+      return [`${removed} && PWD=${given === 'own' ? gone : given} plain`, '/proc/self/cwd'];
+    })
+  ),
+  ...['plain', 'threads'].map((program) => [
+    `cd /r-${program} && mkfifo in out
+      (cd short && PWD=/p exec ${program} wait < ../in > ../out) &
+      exec 3> in 4< out && head -c1 <&4 > ready && mv short a-much-longer-name
+      echo >&3; cat <&4`,
+    `/r-${program}/short`,
+  ]),
+];
+
+const SUB = 'mkdir -p /p/sub /p/other && ln -s /p/sub /plink && ln -s /p/other /olink';
+
+async function inSub({ sh, check }) {
+  await sh(`${SUB} && ln -s / /p/top`);
+  await check(IN_SUB);
+}
+
+async function usersAndMounts({ kernel, sh, check }) {
+  await sh(`${SUB} && mkdir -p /mnt/none /mnt/zero /mnt/folded /links
+    mkdir -m 700 /home/cone/own && ln -s /p/sub /home/cone/own/link
+    chown -hR cone /home/cone/own`);
+  const folded = Object.entries(tmpfs()).map(([name, call]) => [
+    name,
+    (path, ...rest) => call(typeof path === 'string' ? path.toLowerCase() : path, ...rest),
+  ]);
+  for (const [type, handlers] of [
+    ['none', without({})],
+    ['zero', without({ ino: 0 })],
+    ['folded', Object.fromEntries(folded)],
+  ])
+    await kernel.mount(
+      inProcessMount(
+        { type, source: 'none', target: `/mnt/${type}` },
+        { handlers, capabilities: {} }
+      )
+    );
+  await sh(`mkdir /mnt/{none,zero,folded}/{a,b}
+    for n in none zero; do ln -s /mnt/$n/a /links/$n-a; ln -s /mnt/$n/b /links/$n-b; done`);
+  await check(ASKS);
+  await check(
+    [
+      [OWN_LINK, '/home/cone/own/link'],
+      ['cd /home/cone/own && cd link && cd -P . && PWD=/p/other plain', '/p/sub'],
+    ],
+    'cone'
+  );
+  await check([[OWN_LINK, '/p/sub']], 'eve');
+  await check(ON_MOUNTS);
+}
+
+async function movedAndRemoved({ sh, check }) {
+  await sh('mkdir -p /p/sub /p/old /gone{0,1}{0,1} /r-{plain,threads}/short');
+  await check(MOVED);
+  const bytes = await sh(
+    `n=$'/p/d\\xe9' && mkdir "$n" && cd "$n" && PWD=/p plain | od -An -v -tx1`
+  );
+  assert.match(bytes.replace(/\s+/g, ' '), / 50 57 44 3d 2f 70 2f 64 e9 00 /);
 }
 
 for (const { name, options, skip } of [HOSTS[0], HOSTS[2]])
-  test(`a program that can't ask for its folder gets it in PWD (${name})`, {
-    timeout: 120_000,
-    skip,
-  }, async (t) => {
-    const { kernel, sh, pwd } = await booted(t, options);
-    await sh(`mkdir -p /p/sub /p/other && ln -s /p/sub /plink && ln -s /p/other /olink
-      ln -s / /p/top && mkdir -m 700 /home/cone/own && ln -s /p/sub /home/cone/own/link
-      chown -hR cone /home/cone/own`);
-
-    const inSub = (program, given) => pwd(`cd /p && env -C sub ${given} ${program}`);
-    for (const given of ['/p/sub', '/plink', '/p/top/p/sub', '/p//sub/', '/proc/self/cwd'])
-      for (const program of ['plain', 'wasix'])
-        assert.equal(await inSub(program, `PWD=${given}`), given);
-    for (const given of [
-      '',
-      '-u PWD',
-      'PWD=',
-      'PWD=.',
-      'PWD=sub',
-      'PWD=/nothere',
-      'PWD=/olink',
-      'PWD=/plink/../sub',
-      'PWD=/p/./sub',
-      'PWD=/p/sub/.',
-      'PWD=/dev/null',
-    ])
-      for (const program of ['plain', 'wasix'])
-        assert.equal(await inSub(program, given), '/p/sub', given);
-    for (const program of ['asks', 'wasix-asks']) {
-      assert.equal(await inSub(program, ''), '/p');
-      for (const given of ['', '.', '/nothere', '/plink/../sub'])
-        assert.equal(await inSub(program, `PWD=${given}`), given);
-    }
-
-    const link = 'cd /p/sub && PWD=/home/cone/own/link plain';
-    assert.equal(await pwd(link, 'cone'), '/home/cone/own/link');
-    assert.equal(await pwd(link, 'eve'), '/p/sub');
-    assert.equal(
-      await pwd('cd /home/cone/own && cd link && cd -P . && PWD=/p/other plain', 'cone'),
-      '/p/sub'
-    );
-
-    for (const [target, ino] of [
-      ['/mnt/none', {}],
-      ['/mnt/zero', { ino: 0 }],
-    ]) {
-      await sh(`mkdir -p ${target}`);
-      await kernel.mount(
-        inProcessMount(
-          { type: 'bare', source: 'none', target },
-          { handlers: without(ino), capabilities: {} }
-        )
-      );
-      await sh(
-        `mkdir ${target}/a ${target}/b && ln -s ${target}/a /to-a && ln -s ${target}/b /to-b`
-      );
-      for (const [given, want] of [
-        ['/to-a', '/to-a'],
-        ['/to-b', `${target}/a`],
-        [`${target}/b`, `${target}/a`],
-        ['/p/sub', `${target}/a`],
-      ])
-        assert.equal(await pwd(`cd ${target}/a && PWD=${given} plain`), want, `${target} ${given}`);
-      await sh('rm /to-a /to-b');
-    }
-    const folded = Object.entries(tmpfs()).map(([name, call]) => [
-      name,
-      (path, ...rest) => call(typeof path === 'string' ? path.toLowerCase() : path, ...rest),
-    ]);
-    await sh('mkdir /mnt/folded');
-    await kernel.mount(
-      inProcessMount(
-        { type: 'folded', source: 'none', target: '/mnt/folded' },
-        { handlers: Object.fromEntries(folded), capabilities: {} }
-      )
-    );
-    await sh('mkdir /mnt/folded/a /mnt/folded/b');
-    for (const [given, want] of [
-      ['A', 'A'],
-      ['B', 'a'],
-    ])
-      assert.equal(
-        await pwd(`cd /mnt/folded/a && PWD=/mnt/folded/${given} plain`),
-        `/mnt/folded/${want}`
-      );
-
-    assert.equal(await pwd('mkdir /p/old && cd /p/old && mv /p/old /p/new && plain'), '/p/new');
-    for (const again of [':', 'mkdir /gone'])
-      for (const given of ['/gone', '/p/sub']) {
-        const script = `mkdir /gone && cd /gone && rmdir /gone && ${again}; PWD=${given} plain`;
-        assert.equal(await pwd(script), '/proc/self/cwd', script);
-        await sh('rm -rf /gone');
-      }
-    const bytes = await sh(
-      `n=$'/p/d\\xe9' && mkdir "$n" && cd "$n" && PWD=/p plain | od -An -v -tx1`
-    );
-    assert.match(bytes.replace(/\s+/g, ' '), / 50 57 44 3d 2f 70 2f 64 e9 00 /);
-
-    for (const program of ['plain', 'threads']) {
-      const out = await pwd(`mkdir -p /r/short && cd /r && mkfifo in out
-        (cd short && PWD=/p exec ${program} wait < ../in > ../out) &
-        exec 3> in 4< out && head -c1 <&4 > ready && mv short a-much-longer-name
-        echo >&3; cat <&4; cd / && rm -r /r`);
-      assert.equal(out, '/r/short', program);
-    }
-  });
+  for (const [title, rows] of [
+    ["a program that can't ask for its folder gets it in PWD", inSub],
+    [
+      'PWD on a mount and for another user; a program that can ask gets what was passed',
+      usersAndMounts,
+    ],
+    ['PWD in a folder that was moved or removed, and in one whose name is bytes', movedAndRemoved],
+  ])
+    test(`${title} (${name})`, { timeout: 120_000, skip }, async (t) => {
+      await rows(await booted(t, options));
+    });
